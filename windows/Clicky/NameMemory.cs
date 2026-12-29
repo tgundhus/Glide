@@ -21,6 +21,9 @@ internal sealed class NameMemory
     internal const int Limit = 128;
     private readonly string file;
     private readonly SemaphoreSlim gate = new(1);
+    private readonly Lock state = new();
+    private int generation;
+    private bool paused;
     private volatile NameMapping[] entries = [];
     private static readonly byte[] Purpose = "Glide.NameMapping.v1"u8.ToArray();
     private static readonly Lazy<bool> WindowsSqlite = new(() =>
@@ -33,6 +36,17 @@ internal sealed class NameMemory
         Environment.SpecialFolder.LocalApplicationData), "Clicky", "names.db")) { }
 
     internal NameMemory(string file) => this.file = Path.GetFullPath(file);
+
+    internal void SetPaused(bool pause)
+    {
+        lock (state)
+        {
+            if (paused == pause) return;
+            paused = pause;
+            generation++;
+            entries = [];
+        }
+    }
 
     internal NameMapping[] Entries => (NameMapping[])entries.Clone();
     internal NameMapping[] ForWorkspace(string? workspace) => Array.FindAll(entries, item =>
@@ -70,6 +84,13 @@ internal sealed class NameMemory
 
     private async Task UpdateAsync(Change change, NameMapping[]? items = null)
     {
+        int requested;
+        lock (state)
+        {
+            if (paused && change == Change.Load) return;
+            if (paused) throw new InvalidOperationException("Saved names are paused in Anonymous mode.");
+            requested = generation;
+        }
         if (items is { Length: 0 }) return;
         if (items is { Length: > Limit }) throw new InvalidOperationException("The limit is 128 saved names.");
         if (items != null && change != Change.Remove && items.Any(mapping => !Valid(mapping)))
@@ -79,7 +100,7 @@ internal sealed class NameMemory
         try
         {
             // SQLite and DPAPI are synchronous. Never run either on the command bar thread.
-            entries = await Task.Run(() => Apply(change, items ?? [])).ConfigureAwait(false);
+            await Task.Run(() => Apply(change, items ?? [], requested)).ConfigureAwait(false);
         }
         catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException
             or CryptographicException or JsonException or InvalidDataException or TypeInitializationException
@@ -91,9 +112,17 @@ internal sealed class NameMemory
         finally { gate.Release(); }
     }
 
-    private NameMapping[] Apply(Change change, NameMapping[] items)
+    private void Apply(Change change, NameMapping[] items, int requested)
     {
-        if (change is not (Change.Save or Change.AddNew) && !File.Exists(file)) return [];
+        lock (state)
+        {
+            if (requested != generation) return;
+            if (change is not (Change.Save or Change.AddNew) && !File.Exists(file))
+            {
+                entries = [];
+                return;
+            }
+        }
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         _ = WindowsSqlite.Value;
         using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
@@ -151,8 +180,13 @@ internal sealed class NameMemory
                 rows.RemoveAt(index);
             }
         }
-        transaction.Commit();
-        return rows.Select(row => row.Mapping).ToArray();
+        // A pause invalidates queued work too, even after names are enabled again.
+        lock (state)
+        {
+            if (requested != generation) return;
+            transaction.Commit();
+            entries = rows.Select(row => row.Mapping).ToArray();
+        }
     }
 
     private static List<(long Id, NameMapping Mapping)> Read(SqliteCommand command)

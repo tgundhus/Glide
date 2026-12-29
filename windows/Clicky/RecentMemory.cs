@@ -100,6 +100,15 @@ internal sealed class RecentMemory
 
     internal Task LoadAsync() => UpdateAsync(Volatile.Read(ref generation));
 
+    internal void Unload()
+    {
+        lock (changes)
+        {
+            generation++;
+            snapshot = [];
+        }
+    }
+
     internal Task RememberAsync(string app, string scope, string name)
     {
         int session = Volatile.Read(ref generation);
@@ -131,7 +140,7 @@ internal sealed class RecentMemory
         await Gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (session != Volatile.Read(ref generation)) return;
+            if (!clear && session != Volatile.Read(ref generation)) return;
             // Check after queued writes. In A → B → A, B may still be saving when the second A arrives.
             if (observed != null && Consecutive(snapshot, observed)) return;
             var next = await Task.Run(() =>
@@ -157,7 +166,11 @@ internal sealed class RecentMemory
                     }
                 }
                 var after = items.OrderByDescending(item => item.Seen).Take(Limit).ToArray();
-                if (!before.SequenceEqual(after)) Write(after);
+                if (!before.SequenceEqual(after))
+                {
+                    lock (changes)
+                        if (generation == session) Write(after);
+                }
                 return after;
             }).ConfigureAwait(false);
             lock (changes)

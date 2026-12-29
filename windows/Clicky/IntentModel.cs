@@ -36,6 +36,21 @@ internal sealed class IntentModel : IDisposable
     private readonly Dictionary<string, (string Id, double Confidence)?> roleRanks = new(StringComparer.Ordinal);
     private readonly Queue<string> roleOrder = new();
     private long screenSession;
+    private bool anonymous;
+
+    internal void SetAnonymousMode(bool enabled)
+    {
+        lock (cacheGate)
+        {
+            if (anonymous == enabled) return;
+            anonymous = enabled;
+            suggestions.Clear();
+            insertionOrder.Clear();
+            roleRanks.Clear();
+            roleOrder.Clear();
+            ClearScreenRanks();
+        }
+    }
     private volatile VeyaEngine? engine;
     private volatile bool disposed;
 
@@ -94,12 +109,16 @@ internal sealed class IntentModel : IDisposable
             throw new InvalidOperationException("Please give one short request.");
 
         string fingerprint = Fingerprint(text);
+        long session;
         lock (cacheGate)
+        {
             if (suggestions.TryGetValue(fingerprint, out string? existing)) return existing;
+            session = screenSession;
+        }
 
         // Release the caller on cancellation. PredictAsync retains the gate until the
         // native call finishes, so neither another prediction nor Dispose can race it.
-        return await PredictAsync(text, fingerprint, cancellationToken)
+        return await PredictAsync(text, fingerprint, session, cancellationToken)
             .WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -110,7 +129,7 @@ internal sealed class IntentModel : IDisposable
         return Convert.ToHexString(digest);
     }
 
-    private async Task<string?> PredictAsync(string text, string fingerprint, CancellationToken cancellationToken)
+    private async Task<string?> PredictAsync(string text, string fingerprint, long session, CancellationToken cancellationToken)
     {
         await inferenceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -136,6 +155,7 @@ internal sealed class IntentModel : IDisposable
 
             lock (cacheGate)
             {
+                if (anonymous || session != screenSession) return suggestion;
                 if (suggestions.Count >= 64) suggestions.Remove(insertionOrder.Dequeue());
                 insertionOrder.Enqueue(fingerprint);
                 suggestions[fingerprint] = suggestion;
@@ -207,6 +227,7 @@ internal sealed class IntentModel : IDisposable
             lock (cacheGate)
             {
                 if (session != screenSession) return null;
+                if (anonymous) return rank;
                 if (screenRanks.Count >= 64) screenRanks.Remove(screenOrder.Dequeue());
                 screenOrder.Enqueue(key);
                 screenRanks[key] = rank;
@@ -226,19 +247,21 @@ internal sealed class IntentModel : IDisposable
         token.ThrowIfCancellationRequested();
         if (!Ready || roles.Length is < 1 or > 18 || !Valid(request, 120)) return null;
         string key = Fingerprint(request + "\0" + string.Join('\0', roles.Select(role => role.Id)));
+        long session;
         lock (cacheGate)
         {
             if (roleRanks.TryGetValue(key, out var hit)) return hit;
+            session = screenSession;
         }
 
-        return await PredictRolesAsync(request, roles, key, token).WaitAsync(token).ConfigureAwait(false);
+        return await PredictRolesAsync(request, roles, key, session, token).WaitAsync(token).ConfigureAwait(false);
 
         static bool Valid(string value, int limit) => !string.IsNullOrWhiteSpace(value) &&
             value.Length <= limit && !value.Any(char.IsControl);
     }
 
     private async Task<(string Id, double Confidence)?> PredictRolesAsync(
-        string text, (string Id, string Description)[] roles, string key, CancellationToken token)
+        string text, (string Id, string Description)[] roles, string key, long session, CancellationToken token)
     {
         await inferenceGate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -273,6 +296,7 @@ internal sealed class IntentModel : IDisposable
             (string Id, double Confidence)? rank = confident is [var only] ? only : null;
             lock (cacheGate)
             {
+                if (anonymous || session != screenSession) return rank;
                 if (roleRanks.Count >= 64) roleRanks.Remove(roleOrder.Dequeue());
                 roleOrder.Enqueue(key);
                 roleRanks[key] = rank;

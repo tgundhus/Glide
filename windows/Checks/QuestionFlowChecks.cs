@@ -299,6 +299,11 @@ internal static class QuestionFlowChecks
             await ExchangeAsync(followUp, true);
             panel.ApplyPreferences(local);
             await ExchangeAsync(followUp, true);
+            panel.ApplyPreferences(local with { AnonymousMode = true });
+            await ExchangeAsync(followUp, true);
+            await ExchangeAsync(followUp, true);
+            panel.ApplyPreferences(local);
+            await ExchangeAsync(followUp, true);
             panel.ApplyPreferences(local with { LocalModel = "different-model" });
             panel.ApplyPreferences(local);
             await ExchangeAsync(followUp, true);

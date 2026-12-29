@@ -67,6 +67,15 @@ internal static class RecentMemoryChecks
             now = now.AddMinutes(1);
             await cache.RememberAsync("teams", first, "Johan Berg");
             var reloaded = new RecentMemory(file, () => now);
+            cache.Unload();
+            if (cache.Count != 0 || cache.Find("teams", first, "").Length != 0)
+                throw new Exception("Pausing recent activity kept names in memory.");
+            Action? duringRead = null;
+            var paused = new RecentMemory(file, () => { duringRead?.Invoke(); return now; });
+            duringRead = paused.Unload;
+            await paused.LoadAsync();
+            duringRead = null;
+            if (paused.Count != 0) throw new Exception("Pausing activity let an in-flight read restore names.");
             await reloaded.LoadAsync();
             if (reloaded.Find("teams", first, "johan").First() is not { Name: "Johan Hansen", Count: 2 })
                 throw new Exception("Visit ranking was lost across restart.");

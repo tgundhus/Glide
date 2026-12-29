@@ -28,6 +28,17 @@ internal static class MailCacheChecks
                 new("Gmail", "Display <bad@example.org>"), new("Outlook", "bad@example.org\n")]);
             if (cache.Entries.Single() != gmail) throw new Exception("Invalid or duplicate mailbox persisted.");
             byte[] original = await File.ReadAllBytesAsync(file);
+            Action? duringWrite = null;
+            var paused = new MailCache(file, () => { duringWrite?.Invoke(); return now; });
+            await paused.LoadAsync();
+            duringWrite = paused.Unload;
+            await paused.RememberAsync([outlook]);
+            duringWrite = null;
+            byte[] afterPause = await File.ReadAllBytesAsync(file);
+            if (paused.Entries.Length != 0 || !original.SequenceEqual(afterPause))
+                throw new Exception("Pausing mail memory let a pending scan restore or write addresses.");
+            await paused.LoadAsync();
+            if (paused.Entries.Single() != gmail) throw new Exception("Pausing mail memory removed a saved mailbox.");
             string raw = Encoding.UTF8.GetString(original);
             if (raw.Contains(gmail.Address) || raw.Contains(gmail.Provider)) throw new Exception("Plaintext mailbox hint.");
             now = now.AddSeconds(15);

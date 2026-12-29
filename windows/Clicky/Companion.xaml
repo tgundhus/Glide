@@ -206,6 +206,9 @@
             <StackPanel x:Name="GeneralPage">
               <CheckBox x:Name="Follow" Content="Follow my cursor" Click="SaveFollow"/>
               <CheckBox x:Name="Spoken" Content="Read voice replies aloud" Click="SaveFollow"/>
+              <CheckBox x:Name="AnonymousModeToggle" Content="Anonymous mode" Click="ChangeAnonymousMode"
+                        ToolTip="{StaticResource ProviderHint}" ToolTipService.ShowsToolTipOnKeyboardFocus="True"
+                        AutomationProperties.HelpText="Glide won’t save or reuse names from chats or meetings. It may take longer to find people or ask you to clarify. Existing data stays saved. Recordings, transcripts and shared requests can still contain names."/>
               <!-- Preserve old opt-outs. Only offer recovery when a previous profile needs it. -->
               <Button x:Name="EnableContext" HorizontalAlignment="Left" Visibility="Collapsed" Click="EnableWindowContext"
                       Content="Enable window recognition" Style="{StaticResource Secondary}"
@@ -489,7 +492,7 @@
                             VerticalAlignment="Center" Style="{StaticResource Secondary}"/>
                     <StackPanel VerticalAlignment="Center">
                       <TextBlock Text="Meeting Assistant" FontWeight="SemiBold" ToolTip="{StaticResource ProviderHint}"
-                                 AutomationProperties.HelpText="Whisper Turbo and Sortformer run locally. Show the participant list for name suggestions. You choose which names to remember."/>
+                                 AutomationProperties.HelpText="Whisper Turbo and Sortformer run locally. Anonymous mode uses numbered speakers. Otherwise, you can choose to match names from the participant list."/>
                       <TextBlock x:Name="SpeakerInfo" Style="{StaticResource Note}" Margin="0,2,0,0"
                                  AutomationProperties.LiveSetting="Polite"/>
                     </StackPanel>
@@ -595,7 +598,7 @@
                 <ComboBox x:Name="MailDestination" SelectedValuePath="Tag" AutomationProperties.Name="Open mail and calendar with"/>
                 <TextBlock x:Name="MailDestinationHint" Style="{StaticResource Note}" Margin="0,4,0,10"/>
                 <StackPanel x:Name="MailboxList"/>
-                <DockPanel Margin="0,1,0,5">
+                <DockPanel x:Name="MailboxEditor" Margin="0,1,0,5">
                   <ComboBox x:Name="MailProvider" SelectedIndex="0" DockPanel.Dock="Left" Width="103" AutomationProperties.Name="Mail provider">
                     <ComboBoxItem Content="Gmail"/><ComboBoxItem Content="Outlook"/>
                   </ComboBox>
@@ -632,7 +635,7 @@
                 <TextBlock x:Name="Companions" Style="{StaticResource Note}" Margin="0,4,0,0" Text="Ask an assistant for your mailboxes and nicknames."/>
                 <Border BorderBrush="#383A41" BorderThickness="0,1,0,0" Margin="0,16,0,0" Padding="0,13,0,0">
                   <DockPanel>
-                    <Button Content="Add name" DockPanel.Dock="Right" Click="ToggleNames" Style="{StaticResource Secondary}"/>
+                    <Button x:Name="AddNameButton" Content="Add name" DockPanel.Dock="Right" Click="ToggleNames" Style="{StaticResource Secondary}"/>
                     <TextBlock Text="Remembered names" FontWeight="SemiBold" VerticalAlignment="Center"/>
                   </DockPanel>
                 </Border>

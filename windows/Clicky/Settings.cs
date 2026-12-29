@@ -45,7 +45,7 @@ public partial class Companion
         Settings.Visibility = Visibility.Visible;
         GeneralTab.IsChecked = true;
         RestoreGeneralSettings();
-        Terms.Text = preferences.Vocabulary;
+        Terms.Text = preferences.AnonymousMode ? "" : preferences.Vocabulary;
         SpeechEngines.SelectedIndex = VoiceMode.StartsWith("turbo-") ? 0 : VoiceMode == "fast" ? 2 : 1;
         Languages.SelectedValue = VoiceMode == "fast" ? "en" : VoiceMode.Replace("turbo-", "");
         Spoken.IsEnabled = speaker.Available;
@@ -208,6 +208,7 @@ public partial class Companion
     {
         Follow.IsChecked = preferences.Follow;
         Spoken.IsChecked = preferences.Spoken;
+        AnonymousModeToggle.IsChecked = preferences.AnonymousMode;
         ReviewVoice.IsChecked = preferences.ReviewVoice;
         ReviewVoice.Visibility = preferences.ReviewVoice ? Visibility.Visible : Visibility.Collapsed;
         EnableContext.Visibility = preferences.Context ? Visibility.Collapsed : Visibility.Visible;
@@ -238,6 +239,12 @@ public partial class Companion
         SetStatus();
     }
 
+    private void ChangeAnonymousMode(object sender, RoutedEventArgs args)
+    {
+        if (!Apply(preferences with { AnonymousMode = AnonymousModeToggle.IsChecked == true }))
+            RestoreGeneralSettings();
+    }
+
     private bool Apply(Preferences updated)
     {
         try
@@ -255,11 +262,12 @@ public partial class Companion
 
     internal void ApplyPreferences(Preferences updated)
     {
+        bool privacyChanged = updated.AnonymousMode != preferences.AnonymousMode;
         if (updated != preferences)
         {
             var old = preferences.ForQuestion();
             var next = updated.ForQuestion();
-            if (!updated.Context || !updated.HasProvider || old.Client != next.Client || old.Model != next.Model ||
+            if (privacyChanged || !updated.Context || !updated.HasProvider || old.Client != next.Client || old.Model != next.Model ||
                 old.Provider != next.Provider || old.Endpoint != next.Endpoint || old.EncryptedToken != next.EncryptedToken ||
                 old.Codex != next.Codex || old.Claude != next.Claude || preferences.Client != updated.Client)
             {
@@ -272,6 +280,27 @@ public partial class Companion
                 (previous?.Visual == true && updated.AutoAsk != preferences.AutoAsk)) ClearConversation();
         }
         preferences = updated;
+        if (privacyChanged)
+        {
+            if (updated.AnonymousMode) meetingBar?.DisableNames();
+            model.SetAnonymousMode(updated.AnonymousMode);
+            commands.Forget();
+            // Keep the unsent text being edited, without resuming an earlier provider prompt.
+            settingsDraft ??= providerQuestion;
+            providerQuestion = lastNamedApp = unfinishedSpeech = null;
+            awaitingDraft = null;
+            lastWorkflow = null;
+            pointed = null;
+            spokenQueue.Clear();
+            Asked.Text = Answer.Text = "";
+            Asked.ToolTip = null;
+            Terms.IsUndoEnabled = Request.IsUndoEnabled = !updated.AnonymousMode;
+            Terms.Text = updated.AnonymousMode ? "" : updated.Vocabulary;
+            AnonymousModeToggle.IsChecked = updated.AnonymousMode;
+            UpdateAnonymousNames();
+            UpdateAnonymousActivity();
+            UpdateInstalls();
+        }
         UpdateSharing();
         UpdateScreenGrant();
     }
@@ -311,6 +340,7 @@ public partial class Companion
 
     private void SaveTerms(object sender, RoutedEventArgs args)
     {
+        if (preferences.AnonymousMode) return;
         string[] words = Terms.Text.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         if (words.Any(word => !SpeechTerms.Allowed(word)))
         {
@@ -355,7 +385,7 @@ public partial class Companion
         bool changing = Selection != VoiceMode;
         bool turbo = Selection.StartsWith("turbo-");
         if (Selection == "fast") Languages.SelectedValue = "en";
-        VocabularyEditor.Visibility = Selection == "fast" ? Visibility.Collapsed : Visibility.Visible;
+        VocabularyEditor.Visibility = preferences.AnonymousMode || Selection == "fast" ? Visibility.Collapsed : Visibility.Visible;
         string voiceDescription = Selection switch
         {
             "auto" or "turbo-auto" when voice.UsesCpu && SpeechInstalled =>
@@ -382,7 +412,8 @@ public partial class Companion
         SpeakerInstall.Content = gettingSpeakers ? "Cancel" : action;
         SpeakerInstall.Style = (Style)FindResource(ready || gettingSpeakers ? "Secondary" : "Primary");
         SpeakerInstall.IsEnabled = gettingSpeakers || (install == null && !ready);
-        SpeakerInfo.Text = meetingInstallStatus ?? (ready ? "Ready · Say “Record my meeting”" : "Speaker names in local transcripts");
+        SpeakerInfo.Text = meetingInstallStatus ?? (preferences.AnonymousMode ? "Numbered speakers in Anonymous mode" :
+            ready ? "Ready · Say “Record my meeting”" : "Speaker names in local transcripts");
         bool installed = ReplyVoicePack.Installed;
         bool downloading = install != null && installing == ReplyInstall;
         ReplyInstall.Content = downloading ? "Cancel" : speaker.NeuralFailed ? "Repair" : installed ? "Installed" : "Get 149 MB";

@@ -46,18 +46,18 @@ internal sealed class SpeakerMemory
         app is "Teams" or "Slack" or "Zoom" or "Webex" or "Discord" &&
         Mailboxes.IsAddress(identity) && ValidName(rosterName);
 
-    internal string? Find(string app, string identity, string rosterName)
+    internal string? Find(string app, string identity, string rosterName, CancellationToken token = default)
     {
         if (!Valid(app, identity, rosterName)) return null;
         string account = Digest($"{app}\0{identity}");
         string roster = Digest(rosterName);
-        return Access().FirstOrDefault(entry => entry.Account == account && entry.Roster == roster)?.Name;
+        return Access(token: token).FirstOrDefault(entry => entry.Account == account && entry.Roster == roster)?.Name;
     }
 
-    internal bool Remember(string app, string identity, string rosterName, string name)
+    internal bool Remember(string app, string identity, string rosterName, string name, CancellationToken token = default)
     {
         if (!Valid(app, identity, rosterName) || !ValidName(name)) return false;
-        return Access(new Entry(Digest($"{app}\0{identity}"), Digest(rosterName), name, clock().ToUnixTimeSeconds())).Length > 0;
+        return Access(new Entry(Digest($"{app}\0{identity}"), Digest(rosterName), name, clock().ToUnixTimeSeconds()), token).Length > 0;
     }
 
     internal bool Clear()
@@ -73,19 +73,22 @@ internal sealed class SpeakerMemory
     private static bool Unavailable(Exception error) => error is IOException or UnauthorizedAccessException or
         InvalidDataException or CryptographicException or JsonException or System.Security.SecurityException;
 
-    private Entry[] Access(Entry? confirmation = null)
+    private Entry[] Access(Entry? confirmation = null, CancellationToken token = default)
     {
         lock (Gate)
         {
             try
             {
                 long now = clock().ToUnixTimeSeconds();
+                if (token.IsCancellationRequested) return [];
                 Entry[] saved = Read();
                 var current = saved.Where(entry => entry.Confirmed <= now && entry.Confirmed > now - Lifetime &&
                     entry.Account != confirmation?.Account);
                 if (confirmation != null) current = current.Prepend(confirmation);
                 Entry[] next = current.Take(Limit).ToArray();
-                if (confirmation != null || saved.Length != next.Length) Write(next);
+                if (token.IsCancellationRequested) return [];
+                if (confirmation != null || saved.Length != next.Length) Write(next, token);
+                if (token.IsCancellationRequested) return [];
                 return next;
             }
             catch (Exception error) when (Unavailable(error)) { return []; }
@@ -114,7 +117,7 @@ internal sealed class SpeakerMemory
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
-    private void Write(Entry[] entries)
+    private void Write(Entry[] entries, CancellationToken token)
     {
         if (entries.Length == 0) { File.Delete(file); return; }
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(entries);
@@ -126,7 +129,7 @@ internal sealed class SpeakerMemory
         try
         {
             File.WriteAllBytes(stage, encrypted);
-            File.Move(stage, file, overwrite: true);
+            if (!token.IsCancellationRequested) File.Move(stage, file, overwrite: true);
         }
         finally { File.Delete(stage); }
     }

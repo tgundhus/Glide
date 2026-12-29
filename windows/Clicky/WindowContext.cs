@@ -102,6 +102,7 @@ internal sealed class WindowContext : IDisposable
     private long capturedAt;
     private readonly HashSet<Destination> running = [];
     private Lookup? pending;
+    private bool anonymous;
     private bool disposed;
     private readonly WindowEvent onWindowChanged;
     private IntPtr eventHook;
@@ -117,7 +118,7 @@ internal sealed class WindowContext : IDisposable
     {
         internal readonly long Started = Environment.TickCount64;
         internal readonly CancellationTokenSource Stop = new(ReadTimeout);
-        internal readonly TaskCompletionSource Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource<WindowSnapshot?> Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     internal WindowContext() : this(IsCurrent, ReadWindow) { }
@@ -198,6 +199,16 @@ internal sealed class WindowContext : IDisposable
         }
     }
 
+    internal void SetAnonymousMode(bool enabled)
+    {
+        lock (sync)
+        {
+            if (anonymous == enabled) return;
+            anonymous = enabled;
+            SelectTarget(default);
+        }
+    }
+
     internal void Observe(Destination target)
     {
         lock (sync)
@@ -220,8 +231,9 @@ internal sealed class WindowContext : IDisposable
     // Native UIA calls can outlast cancellation. One slot is enough in normal use. A
     // second lets a new window respond even while the previous provider is stuck.
     // Beyond that, only the latest destination is remembered. Never queue more jobs.
-    private void StartRead()
+    private void StartRead(bool requested = false)
     {
+        if (anonymous && !requested) return;
         Destination target = destination;
         if (disposed || target == default || Fresh() || pending != null || running.Count >= 2 || !running.Add(target))
             return;
@@ -234,7 +246,7 @@ internal sealed class WindowContext : IDisposable
     {
         if (pending == null) return;
         pending.Stop.Cancel();
-        pending.Ready.TrySetResult();
+        pending.Ready.TrySetResult(null);
         pending = null;
     }
 
@@ -260,7 +272,7 @@ internal sealed class WindowContext : IDisposable
             }
             SelectTarget(target);
             if (Fresh()) return snapshot!;
-            StartRead();
+            StartRead(requested: true);
             lookup = pending;
         }
         if (lookup != null)
@@ -270,7 +282,16 @@ internal sealed class WindowContext : IDisposable
             long remaining = lookup.Started + ReadTimeout - Environment.TickCount64;
             if (remaining > 0)
             {
-                try { await lookup.Ready.Task.WaitAsync(TimeSpan.FromMilliseconds(remaining), token).ConfigureAwait(false); }
+                try
+                {
+                    var live = await lookup.Ready.Task.WaitAsync(TimeSpan.FromMilliseconds(remaining), token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    if (live != null)
+                    {
+                        lock (sync)
+                            if (!disposed && anonymous && destination == target && isCurrent(target)) return live;
+                    }
+                }
                 catch (TimeoutException) { }
             }
         }
@@ -297,19 +318,25 @@ internal sealed class WindowContext : IDisposable
             lock (sync)
             {
                 running.Remove(target);
+                WindowSnapshot? live = null;
                 if (pending == lookup)
                 {
                     pending = null;
                     if (result?.Target == target && !lookup.Stop.IsCancellationRequested
                         && Environment.TickCount64 - lookup.Started < ReadTimeout && isCurrent(target))
                     {
-                        snapshot = result;
-                        capturedAt = lookup.Started;
-                        expiry.Change(Lifetime, Timeout.Infinite);
+                        // Only the current request can see these controls in Anonymous mode.
+                        if (anonymous) live = result;
+                        else
+                        {
+                            snapshot = result;
+                            capturedAt = lookup.Started;
+                            expiry.Change(Lifetime, Timeout.Infinite);
+                        }
                     }
                 }
                 else StartRead();
-                lookup.Ready.TrySetResult();
+                lookup.Ready.TrySetResult(live);
                 lookup.Stop.Dispose();
             }
         }

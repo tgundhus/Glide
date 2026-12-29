@@ -24,7 +24,7 @@ public partial class Companion
     private QuestionThread? Conversation(Destination target)
     {
         if (previous == null) return null;
-        if (preferences.RecentChat && previous.Current(target, Environment.TickCount64)) return previous;
+        if (preferences.KeepConversation && previous.Current(target, Environment.TickCount64)) return previous;
         ClearConversation();
         return null;
     }
@@ -56,7 +56,8 @@ public partial class Companion
     private void UpdateSharing()
     {
         AutoAsk.IsChecked = preferences.AutoAsk;
-        RecentChat.IsChecked = preferences.RecentChat;
+        RecentChat.IsChecked = preferences.KeepConversation;
+        RecentChat.IsEnabled = !preferences.AnonymousMode;
         ShareWindow.IsChecked = preferences.ShareWindow && preferences.Context;
         ShareWindow.IsEnabled = preferences.Context;
         ShareScreen.IsChecked = preferences.ShareScreen && preferences.ShareWindow && preferences.Context;
@@ -70,7 +71,8 @@ public partial class Companion
 
     private void ChangeSharing(object sender, RoutedEventArgs args)
     {
-        if (!Apply(preferences with { AutoAsk = AutoAsk.IsChecked == true, RecentChat = RecentChat.IsChecked == true,
+        if (!Apply(preferences with { AutoAsk = AutoAsk.IsChecked == true,
+            RecentChat = preferences.AnonymousMode ? preferences.RecentChat : RecentChat.IsChecked == true,
             ShareWindow = preferences.Context ? ShareWindow.IsChecked == true : preferences.ShareWindow,
             ShareScreen = preferences.Context && ShareWindow.IsChecked == true ? ShareScreen.IsChecked == true : preferences.ShareScreen }))
             UpdateSharing();
@@ -280,7 +282,7 @@ public partial class Companion
         {
             bool fromScreen = image != null || (context != null && previous?.Visual == true);
             ClearConversation();
-            if (preferences.RecentChat && target == destination &&
+            if (preferences.KeepConversation && target == destination &&
                 (QuestionScope.MayAskAutomatically(text, target, image != null) || context != null))
             {
                 previous = QuestionThread.Remember(target, text, reply.Text, context, fromScreen, Environment.TickCount64);

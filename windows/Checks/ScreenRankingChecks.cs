@@ -51,6 +51,11 @@ internal static class ScreenRankingChecks
             await model.RankScreenAsync("put the cursor in the people search box",
                 "Mattermost", ["Focus the people search box"], default) is not { Index: 0 })
             throw new Exception("Veya failed to distinguish the Mattermost people picker and other requests.");
+        model.SetAnonymousMode(true);
+        if (model.CachedScreenRanks != 0 || await model.RankScreenAsync(request, "Studio", choices, default) is not { Index: 0 } ||
+            model.CachedScreenRanks != 0)
+            throw new Exception("Anonymous mode should rank live controls without reusing or retaining earlier results.");
+        model.SetAnonymousMode(false);
         model.ClearScreenRanks();
         Console.WriteLine($"Veya screen ranking passed. First {first:F1} ms, mean of 100 cache hits {cached:F4} ms.");
     }

@@ -56,9 +56,9 @@ internal sealed class SpeakerNames
         if (person != null && SpeakerMemory.ValidName(person.Name)) cues.Add(new(at, person, run));
     }
 
-    internal SpeakerMatch[] Resolve(SpeakerTurn[] turns, string app, SpeakerMemory memory)
+    internal SpeakerMatch[] Resolve(SpeakerTurn[] turns, string app, SpeakerMemory memory, CancellationToken cancel = default)
     {
-        if (turns.Length == 0 || cues.Count < 4) return [];
+        if (cancel.IsCancellationRequested || turns.Length == 0 || cues.Count < 4) return [];
         var ordered = turns.OrderBy(t => t.Start).ToArray();
         var votes = new Dictionary<int, List<Cue>>();
         int first = 0;
@@ -87,9 +87,10 @@ internal sealed class SpeakerNames
                     string.Equals(c.Person.Name, person.Name, StringComparison.OrdinalIgnoreCase) ||
                     person.Identity != null && string.Equals(c.Person.Identity, person.Identity, StringComparison.OrdinalIgnoreCase))))
                 continue;
-            string? alias = person.Identity == null ? null : memory.Find(app, person.Identity, person.Name);
+            if (cancel.IsCancellationRequested) return [];
+            string? alias = person.Identity == null ? null : memory.Find(app, person.Identity, person.Name, cancel);
             matches.Add(new(number, person.Name, person.Identity, alias));
         }
-        return matches.ToArray();
+        return cancel.IsCancellationRequested ? [] : matches.ToArray();
     }
 }

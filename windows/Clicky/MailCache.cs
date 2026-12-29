@@ -22,6 +22,8 @@ internal sealed class MailCache
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
     };
     private static readonly SemaphoreSlim Gate = new(1);
+    private readonly Lock changes = new();
+    private int generation;
     private readonly string file;
     private readonly Func<DateTimeOffset> clock;
     private volatile Hint[] snapshot = [];
@@ -56,12 +58,23 @@ internal sealed class MailCache
     internal Task ForgetAsync(string address) => UpdateAsync(forget: address);
     internal Task ClearAsync() => UpdateAsync(clear: true);
 
+    internal void Unload()
+    {
+        lock (changes)
+        {
+            generation++;
+            snapshot = [];
+        }
+    }
+
     private async Task UpdateAsync(MailShortcut[]? entries = null, string? forget = null, bool clear = false)
     {
+        int session = Volatile.Read(ref generation);
         await Gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            snapshot = await Task.Run(() =>
+            if (!clear && session != Volatile.Read(ref generation)) return;
+            var updated = await Task.Run(() =>
             {
                 if (clear)
                 {
@@ -97,14 +110,21 @@ internal sealed class MailCache
                 }
                 var next = known.Values.OrderByDescending(hint => hint.SeenMinute)
                     .ThenBy(hint => hint.Address, StringComparer.OrdinalIgnoreCase).Take(Limit).ToArray();
-                if (!next.SequenceEqual(previous)) Write(next);
+                if (!next.SequenceEqual(previous))
+                {
+                    lock (changes)
+                        if (generation == session) Write(next);
+                }
                 return next;
             }).ConfigureAwait(false);
+            lock (changes)
+                if (generation == session) snapshot = updated;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
             or CryptographicException or JsonException or System.Security.SecurityException)
         {
-            snapshot = [];
+            lock (changes)
+                if (generation == session) snapshot = [];
             if (clear) throw new InvalidOperationException("Glide couldn’t clear the mailbox cache. Check file access and try again.");
             throw new InvalidOperationException("Glide couldn’t read or update saved mailbox hints. Try clearing the cache.");
         }

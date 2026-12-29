@@ -29,7 +29,7 @@ public partial class Companion
 {
     private readonly AppCatalog apps = new();
     private Task? refreshing;
-    private MailShortcut[] Mail => preferences.Mail ?? [];
+    private MailShortcut[] Mail => MailDefaults.Approved(preferences);
     private AppShortcut[] Favorites => preferences.Favorites ?? [];
     private static readonly Regex OpenCommand = new(
         @"^(?:(?:can|could|would) you |(?:kan|kunne|vil) du )?(?:please |vennligst )?(?:open|launch|start|switch to|åpne|bytt til) (.+?)\??$");
@@ -102,6 +102,7 @@ public partial class Companion
 
     private void AddMailbox(object sender, RoutedEventArgs args)
     {
+        if (preferences.AnonymousMode) return;
         string address = Address.Text.Trim();
         if (!Mailboxes.IsAddress(address)) { Problem.Text = "Enter a single email address."; return; }
         string provider = MailProvider.SelectedIndex == 0 ? "Gmail" : "Outlook";
@@ -110,6 +111,7 @@ public partial class Companion
 
     private bool SaveMail(MailShortcut[] additions)
     {
+        if (preferences.AnonymousMode) return false;
         var updated = Mail.Concat(additions).DistinctBy(item => (item.Provider, item.Address.ToLowerInvariant())).ToArray();
         if (!Apply(preferences with { Mail = updated })) return false;
         Problem.Text = "Ask Glide to open Gmail or Outlook.";
@@ -137,7 +139,8 @@ public partial class Companion
         void ShowPage(int index)
         {
             const int pageSize = 5;
-            Review(candidates.Length == 0 ? "No matching inbox. Check your addresses in Settings." :
+            Review(candidates.Length == 0 ? preferences.AnonymousMode ? "Saved inboxes are paused in Anonymous mode." :
+                "No matching inbox. Check your addresses in Settings." :
                 candidates.Length > pageSize ? $"Choose an inbox · {index + 1}–{Math.Min(index + pageSize, candidates.Length)} of {candidates.Length}" :
                 "Open an inbox in your browser");
             foreach (var item in candidates.Skip(index).Take(pageSize))
@@ -292,7 +295,7 @@ public partial class Companion
             await Launch(matches[0], token);
             return true;
         }
-        bool remember = fromRole && !exact;
+        bool remember = !preferences.AnonymousMode && fromRole && !exact;
         Review(handoff.Success ? $"Copy this to the clipboard and open {name}?\n“{handoff.Groups[2].Value}”" :
             control != null ? "Open the app or use the control in this window?" :
             inferred && matches.Length == 1 ? $"Open {matches[0]} as your {role?.Label}?" :
@@ -307,7 +310,7 @@ public partial class Companion
         foreach (string match in matches)
             Choice(handoff.Success ? $"Copy and open {match}" : control == null ? match : $"Open {match}",
                 () => Work("Opening app", current => remember ? RememberAndLaunch(match, role!.Aliases[0], current) : Launch(match, current)));
-        if (!handoff.Success && !exact && matches.Length == 1 && !Same(name, matches[0]))
+        if (!preferences.AnonymousMode && !handoff.Success && !exact && matches.Length == 1 && !Same(name, matches[0]))
             OfferMapping("app", name, matches[0]);
         Choice("Cancel", Cancel);
         return true;

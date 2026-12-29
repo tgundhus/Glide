@@ -19,7 +19,7 @@ public partial class Companion
     private Destination appTarget;
     private string? appUsageError;
     private Task appLoad = Task.CompletedTask, recentLoad = Task.CompletedTask;
-    private bool RememberingApps => preferences.Context && preferences.RememberApps;
+    private bool RememberingApps => !preferences.AnonymousMode && preferences.Context && preferences.RememberApps;
     private string[] RecentApps => RememberingApps
         ? appUsage.Find("app", "", "").Where(item => apps.Exact(item.Name) != null).Select(item => item.Name).ToArray()
         : [];
@@ -30,6 +30,29 @@ public partial class Companion
         if (Remembering) recentLoad = LoadRecentAsync();
         QueueAppUsage(RememberingApps ? Destination.Capture(IntPtr.Zero, default) : default);
         if (RememberingApps) appLoad = LoadAppUsageAsync();
+    }
+
+    internal void UpdateAnonymousActivity()
+    {
+        StopMailRefresh();
+        ResetImport();
+        Address.Clear();
+        Address.IsUndoEnabled = ImportText.IsUndoEnabled = !preferences.AnonymousMode;
+        recentError = appUsageError = cacheWarning = null;
+        if (preferences.AnonymousMode)
+        {
+            QueueRecent(default);
+            QueueAppUsage(default);
+            recent.Unload();
+            appUsage.Unload();
+            mailCache.Unload();
+        }
+        if (handle != IntPtr.Zero)
+        {
+            StartMemory();
+            _ = LoadMailAsync();
+        }
+        ShowApps();
     }
 
     private void QueueAppUsage(Destination target)
@@ -62,9 +85,14 @@ public partial class Companion
 
     private void ShowMemoryStatus()
     {
-        RememberAppUsage.IsChecked = preferences.RememberApps;
-        RememberAppUsage.IsEnabled = preferences.Context || preferences.RememberApps;
-        ClearAppUsage.Visibility = preferences.RememberApps || appUsageError != null ? Visibility.Visible : Visibility.Collapsed;
+        RememberAppUsage.IsChecked = !preferences.AnonymousMode && preferences.RememberApps;
+        RememberAppUsage.IsEnabled = !preferences.AnonymousMode && (preferences.Context || preferences.RememberApps);
+        ClearAppUsage.Visibility = !preferences.AnonymousMode && (preferences.RememberApps || appUsageError != null) ? Visibility.Visible : Visibility.Collapsed;
+        if (preferences.AnonymousMode)
+        {
+            RecentNotice.Text = "Anonymous mode pauses app, chat and site history.";
+            return;
+        }
         if (appUsageError != null || recentError != null) { RecentNotice.Text = appUsageError ?? recentError; return; }
         if (!preferences.Context)
         {
@@ -87,6 +115,7 @@ public partial class Companion
 
     private async void SetAppUsage(object sender, RoutedEventArgs args)
     {
+        if (preferences.AnonymousMode) return;
         bool enabled = RememberAppUsage.IsChecked == true && preferences.Context;
         if (!Apply(preferences with { RememberApps = enabled })) { ShowRecent(); return; }
         appUsageError = null;
@@ -118,7 +147,11 @@ public partial class Companion
             "vis siste apper" or "nylige apper" or "vis nylige apper";
         if (!latest && phrase is not ("frequent apps" or "my usual apps" or "most used apps" or
             "show my most used apps" or "mest brukte apper" or "vis ofte brukte apper" or "hvilke apper bruker jeg mest")) return false;
-        if (!RememberingApps) { Note("Enable Remember apps I use under Settings → Apps."); return true; }
+        if (!RememberingApps)
+        {
+            Note(preferences.AnonymousMode ? "App history is paused in Anonymous mode." : "Enable Remember apps I use under Settings → Apps.");
+            return true;
+        }
         await appLoad.WaitAsync(token);
         if (refreshing != null) await AwaitCatalogAsync(refreshing, token);
         if (!RememberingApps) return true;

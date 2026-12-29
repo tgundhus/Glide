@@ -107,7 +107,29 @@ internal static class MeetingChecks
         // A stale target without a bound leave control fails before any hardware opens.
         record.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         if (!panel.Answer.Text.Contains("same call")) throw new Exception("Stale meeting accepted.");
+        panel.ApplyPreferences(new Preferences(Spoken: false, AnonymousMode: true));
+        panel.ReviewRecording(source, no: false, transcript: true, speakers: true);
+        if (Choice("Record") == null || Choice("Record with names") != null || Choice("Numbers only") != null ||
+            !panel.Answer.Text.Contains("speaker numbers") || panel.Answer.Text.Contains("participant list"))
+            throw new Exception("Anonymous mode should keep speaker numbers without offering roster matching.");
+        panel.ReviewRecording(source, no: true, transcript: true, speakers: false);
+        if (Choice("Ta opp") == null || panel.Answer.Text.Contains("navn"))
+            throw new Exception("Anonymous mode suggested installing a name feature.");
         panel.Hide();
+        var review = new MeetingBar();
+        var unused = new SpeakerMemory(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "unused.bin"));
+        SpeakerMatch[] names = [new(1, "Kari Nord", "kari@example.org", "Kari")];
+        review.OfferNames("Teams", names, unused);
+        review.NamesButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (review.NameRows.Items.Count != 1 || review.NamesPanel.Visibility != Visibility.Visible)
+            throw new Exception("Synthetic speaker review did not open.");
+        review.DisableNames();
+        review.OfferNames("Teams", names, unused); // A late match must not restore the panel.
+        review.NamesButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (review.NameRows.ItemsSource != null || review.NamesPanel.Visibility != Visibility.Collapsed ||
+            review.NamesButton.Visibility != Visibility.Collapsed || unused.HasFile)
+            throw new Exception("Anonymous mode retained a meeting identity.");
+        review.Close();
         Console.WriteLine("Meeting commands, source review, stale target, stop and call loss passed.");
         await MeetingTargetChecks.RunAsync();
         MeetingRosterChecks.Run();

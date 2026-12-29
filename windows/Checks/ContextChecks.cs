@@ -112,6 +112,19 @@ internal static class ContextChecks
             throw new Exception("A stale window or duplicate refresh affected current results.");
         if (await index.GetAsync(chat, default) != result || reads != 2) throw new Exception("Context cache miss.");
         CheckSpeechTerms(result, names);
+        index.SetAnonymousMode(true);
+        if (index.Peek(chat) != null) throw new Exception("Anonymous mode kept a prefetched chat.");
+        index.Observe(editor);
+        index.Observe(chat);
+        for (int attempt = 1; attempt <= 2; attempt++)
+        {
+            var live = await index.GetAsync(chat, default);
+            if (live.Contacts is not ["Ada Example"] || index.Peek(chat) != null || reads != 2 + attempt)
+                throw new Exception("Anonymous mode must inspect only on request and never reuse a chat.");
+        }
+        index.SetAnonymousMode(false);
+        if (index.Peek(chat) != null || (await index.GetAsync(chat, default)).Contacts.Length != 1 || index.Peek(chat) == null)
+            throw new Exception("Recognition did not resume with a fresh snapshot.");
         if (result.Related("Where are the channels here?") is not ["Find channels"] ||
             result.Related("What's the weather today?").Length != 0)
             throw new Exception("Control suggestions must relate to the current question.");

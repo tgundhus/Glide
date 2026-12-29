@@ -46,6 +46,10 @@ public partial class Companion : Window, IDisposable
         InitializeComponent();
         draftEditor = editor ?? new MattermostEditor(this);
         preferences = initial;
+        model.SetAnonymousMode(initial.AnonymousMode);
+        context.SetAnonymousMode(initial.AnonymousMode);
+        nameMemory.SetPaused(initial.AnonymousMode);
+        Request.IsUndoEnabled = !initial.AnonymousMode;
         ShowRecent();
         shortcuts = bindings!;
         Build.Text = VersionLabel;
@@ -137,7 +141,7 @@ public partial class Companion : Window, IDisposable
         UpdateModels();
         Open();
         if (preferences.FirstLaunch) ShowGuide();
-        _ = LoadNamesAsync();
+        UpdateAnonymousNames();
         _ = LoadMailAsync();
         _ = RefreshAppsAsync();
         if (!preferences.FirstLaunch && (shortcuts.TypeKey == null || shortcuts.TalkKey == null))

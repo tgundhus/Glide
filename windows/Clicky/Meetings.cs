@@ -96,9 +96,16 @@ public partial class Companion
             return;
         }
         bool transcript = WhisperVoice.TurboInstalled;
-        bool speakers = transcript && SpeakerPack.Installed;
+        ReviewRecording(source, no, transcript, transcript && SpeakerPack.Installed);
+    }
+
+    internal void ReviewRecording(MeetingTarget source, bool no, bool transcript, bool speakers)
+    {
+        bool offerNames = speakers && !preferences.AnonymousMode;
         string result = !transcript ? (no ? "Kun lyd. Installer Whisper Turbo for tekst." : "Audio only. Get Whisper Turbo for transcripts.")
-            : speakers ? (no ? "Vis deltakerlisten for å foreslå navn lokalt." : "Show the participant list for local name suggestions.")
+            : offerNames ? (no ? "Vis deltakerlisten for å foreslå navn lokalt." : "Show the participant list for local name suggestions.")
+            : speakers ? (no ? "Anonym modus bruker talernumre." : "Anonymous mode uses speaker numbers.")
+            : preferences.AnonymousMode ? (no ? "Lokal tekst med Mic og Call." : "Local transcript with Mic and Call labels.")
             : no ? "Lokal tekst. Installer Meeting Assistant for navn." : "Local transcript. Install Meeting Assistant for names.";
         Review((no ? $"Ta opp {source.App} og mikrofonen? Mikrofonen tas opp selv når du er dempet i appen. Spør alle først."
             : $"Record {source.App} and your mic? The mic stays live when muted in the app. Ask everyone first.") + "\n" + result);
@@ -117,12 +124,12 @@ public partial class Companion
             var bar = new MeetingBar();
             meetingBar = bar;
             bar.Closed += (_, _) => { if (meetingBar == bar) meetingBar = null; };
-            bar.Begin(source, transcript, speakers, no, names);
+            bar.Begin(source, transcript, speakers, no, names && !preferences.AnonymousMode);
             Request.Clear();
             Hide();
         });
-        Choice(speakers ? (no ? "Ta opp med navn" : "Record with names") : (no ? "Ta opp" : "Record"), () => Begin(speakers), true);
-        if (speakers)
+        Choice(offerNames ? (no ? "Ta opp med navn" : "Record with names") : (no ? "Ta opp" : "Record"), () => Begin(offerNames), true);
+        if (offerNames)
             Choice(no ? "Kun nummer" : "Numbers only", () => Begin(false));
         if (!speakers)
             Choice(no ? "Nedlastinger" : "Downloads", () =>

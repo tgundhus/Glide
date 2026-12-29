@@ -92,9 +92,10 @@ internal partial class MeetingBar : Window
                 Elapsed.Text = time.ToString(time.TotalHours >= 1 ? @"h\:mm\:ss" : @"mm\:ss");
             };
             clock.Start();
-            var evidence = new SpeakerNames();
-            var observing = names && transcript && speakers
-                ? Task.Run(() => evidence.WatchAsync(source.ParticipantsAsync, () => capture.Elapsed, stop.Token))
+            using var observe = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, cancelNames.Token);
+            if (names && transcript && speakers && !observe.IsCancellationRequested) evidence = new SpeakerNames();
+            var observing = evidence != null
+                ? Task.Run(() => evidence?.WatchAsync(source.ParticipantsAsync, () => capture.Elapsed, observe.Token) ?? Task.CompletedTask)
                 : Task.CompletedTask;
             try
             {
@@ -113,7 +114,7 @@ internal partial class MeetingBar : Window
             if (!capture.HasCallAudio) Warn("No call audio detected.", "Ingen lyd fra samtalen.");
             if (!capture.HasMicrophoneAudio) Warn("No mic audio detected.", "Ingen lyd fra mikrofonen.");
             if (transcript && (capture.HasCallAudio || capture.HasMicrophoneAudio))
-                await TranscribeAsync(speakers && capture.HasCallAudio, names ? evidence : null, source.App);
+                await TranscribeAsync(speakers && capture.HasCallAudio, source.App);
             else Label.Text = no ? "Opptak lagret" : "Recording saved";
         }
         catch (OperationCanceledException)
@@ -133,6 +134,7 @@ internal partial class MeetingBar : Window
             clock.Stop();
             Running = false;
             opening = null;
+            evidence = null;
             if (!closed)
             {
                 Light.Fill = (Brush)FindResource(Warning.IsVisible ? "Muted" : "Accent");
@@ -165,7 +167,7 @@ internal partial class MeetingBar : Window
         return false;
     }
 
-    private async Task TranscribeAsync(bool speakers, SpeakerNames? evidence, string app)
+    private async Task TranscribeAsync(bool speakers, string app)
     {
         var token = cancelText.Token;
         SetAction(no ? "Avbryt" : "Cancel");
@@ -190,10 +192,11 @@ internal partial class MeetingBar : Window
         int[] used = await Task.Run(() => MeetingTranscript.WriteAsync(folder, turns, progress, token), token);
         Elapsed.Text = "";
         Label.Text = no ? "Transkripsjon klar" : "Transcript ready";
-        if (evidence == null || used.Length == 0 || closed) return;
-        var matches = await Task.Run(() => evidence.Resolve(turns, app, SpeakerMemory.Local));
+        if (evidence == null || used.Length == 0 || closed || token.IsCancellationRequested) return;
+        var matches = await Task.Run(() => evidence?.Resolve(turns, app, SpeakerMemory.Local, cancelNames.Token) ?? []);
+        if (closed || token.IsCancellationRequested || cancelNames.IsCancellationRequested) return;
         var rows = used.Select(id => matches.FirstOrDefault(m => m.Number == id) ?? new SpeakerMatch(id, "", null, null));
-        if (!closed) OfferNames(app, rows.ToArray(), SpeakerMemory.Local);
+        OfferNames(app, rows.ToArray(), SpeakerMemory.Local);
     }
 
     private void Warn(string english, string norwegian)
@@ -254,6 +257,7 @@ internal partial class MeetingBar : Window
         clock.Stop();
         stop.Cancel();
         cancelText.Cancel();
+        DisableNames();
         // The capture worker has no UI dependencies. Flush WAV headers even on tray Quit.
         if (opening != null)
         {

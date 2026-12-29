@@ -243,7 +243,12 @@ public partial class Companion
     private async Task ReviewRecipientAsync(Destination target, MattermostRequest draft, string? workspace,
         CancellationToken token, bool requireReview = false, Action<bool>? onVerified = null)
     {
-        var snapshot = Same(target.Name ?? "", "Mattermost") ? context.Peek(target) : null;
+        WindowSnapshot? snapshot = null;
+        if (Same(target.Name ?? "", "Mattermost"))
+        {
+            snapshot = preferences.AnonymousMode ? await context.GetAsync(target, token) : context.Peek(target);
+            token.ThrowIfCancellationRequested();
+        }
         workspace ??= snapshot?.Workspace;
         var saved = nameMemory.ForWorkspace(workspace);
         var pinned = saved.FirstOrDefault(item => item.Workspace != null && item.Scope == "Mattermost" &&
@@ -268,7 +273,7 @@ public partial class Companion
         if (!names.Any(name => Same(name, draft.Recipient)))
             Choice($"Look for {draft.Recipient}", () => Work("Finding chat…", current =>
                 ResolveDraftAsync(target, draft, workspace, current, requireReview: requireReview, onVerified: onVerified)));
-        if (names.Length == 1 && !Same(names[0], draft.Recipient))
+        if (!preferences.AnonymousMode && names.Length == 1 && !Same(names[0], draft.Recipient))
             Choice($"Remember {names[0]}…", () => Work("Verifying the chat…", current =>
                 ResolveDraftAsync(target, draft with { Recipient = names[0] }, workspace, current, draft.Recipient, true, onVerified)));
         Choice("Cancel", Cancel);

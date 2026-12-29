@@ -17,7 +17,7 @@ public partial class Companion
     private RecentActivity? recentHint;
     private string? recentError;
     private bool recentDeferred;
-    private bool Remembering => preferences.RememberRecent && preferences.Context;
+    private bool Remembering => !preferences.AnonymousMode && preferences.RememberRecent && preferences.Context;
 
     private void QueueRecent(Destination target)
     {
@@ -60,14 +60,15 @@ public partial class Companion
 
     private void ShowRecent()
     {
-        RememberHistory.IsChecked = preferences.RememberRecent;
-        RememberHistory.IsEnabled = preferences.Context || preferences.RememberRecent;
-        ClearRecent.Visibility = preferences.RememberRecent || recentError != null ? Visibility.Visible : Visibility.Collapsed;
+        RememberHistory.IsChecked = !preferences.AnonymousMode && preferences.RememberRecent;
+        RememberHistory.IsEnabled = !preferences.AnonymousMode && (preferences.Context || preferences.RememberRecent);
+        ClearRecent.Visibility = !preferences.AnonymousMode && (preferences.RememberRecent || recentError != null) ? Visibility.Visible : Visibility.Collapsed;
         ShowMemoryStatus();
     }
 
     private async void SetRecent(object sender, RoutedEventArgs args)
     {
+        if (preferences.AnonymousMode) return;
         bool enabled = RememberHistory.IsChecked == true && preferences.Context;
         if (!Apply(preferences with { RememberRecent = enabled })) { ShowRecent(); return; }
         recentError = null;
@@ -134,6 +135,8 @@ public partial class Companion
 
     private async Task<bool> RecallAsync(string text, Destination target, CancellationToken token)
     {
+        void ExplainHistory() => Note(preferences.AnonymousMode ? "Chat and site history is paused in Anonymous mode." :
+            "Enable Remember people and sites under Settings → Apps.");
         if (text.Length is < 6 or > 160) return false;
         string phrase = Commands.StripCourtesy(Commands.Normalize(text));
         if (await RecallAppsAsync(phrase, token)) return true;
@@ -141,7 +144,7 @@ public partial class Companion
             "go back to my last teams chat" or "åpne siste teams-chat" or "åpne siste chat i teams" or
             "åpne siste chat på teams" or "åpne siste samtale i teams" or "åpne siste samtale på teams")
         {
-            if (!Remembering) { Note("Enable Remember people and sites under Settings → Apps."); return true; }
+            if (!Remembering) { ExplainHistory(); return true; }
             await recentLoad.WaitAsync(token);
             if (!Remembering) return true;
             var current = target == recentTarget ? recentHint : null;
@@ -174,7 +177,7 @@ public partial class Companion
         bool latest = phrase is "åpne siste nettside" or "åpne forrige nettside" or "open last site" or "open my last site";
         bool sites = phrase is "vis siste nettsider" or "recent sites" or "show recent sites" or "vis ofte brukte nettsider";
         if (!people.Success && !latest && !sites) return false;
-        if (!Remembering) { Note("Enable Remember people and sites under Settings → Apps."); return true; }
+        if (!Remembering) { ExplainHistory(); return true; }
         await recentLoad.WaitAsync(token);
         if (!Remembering) return true;
         string app = people.Success ? people.Groups[1].Value : "web";

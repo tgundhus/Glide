@@ -15,6 +15,8 @@ All API keys live on a Cloudflare Worker proxy — nothing sensitive ships in th
 
 ### Windows
 
+Anonymous mode in General pauses name, mailbox, activity, speech hint, conversation and routing memory. Invalidate pending writes when the mode changes. Use live controls only for the current request and keep existing files and opt-ins intact. Stop roster matching for the remainder of a recording when anonymity is enabled. Audio, transcript text and provider sharing are separate.
+
 Keep meeting recording local and opt-in. Bind one verified native call and recheck before capture. Use process-tree loopback and a separate microphone, never whole-system audio. Preserve the visible stop control while the main bar is hidden. Never send recordings, transcripts or speaker labels to a provider. Test with synthetic speech and process-local silence unless the user explicitly requests a live recording.
 
 Speaker naming requires an installed local pack and an explicit choice to record with names. Only observe the bound call's visible participant rows during recording. Keep cues in memory and correlate repeated exclusive speaking signals with fresh audio segments. Use the encrypted speaker cache only for individually confirmed aliases, and require a fresh match on the app, roster name and explicit account address. Never build voiceprints or reuse speaker numbers between calls.
@@ -91,9 +93,9 @@ Windows source paths below are relative to `windows/` except for the Worker.
 | `Clicky/FirstUse.cs`, `Clicky/InstallationCheck.cs` | ~70, ~65 | First-run controls, local test report and isolated package checks |
 | `Glide.iss`, `package-glide.ps1`, `verify-release.ps1` | ~76, ~230, ~90 | Per-user offline installer, portable ZIP and isolated verification |
 | `package-runtime.ps1`, `package-notices.ps1`, `Notices/`, `START HERE.txt` | ~50, ~110, text, ~115 | Native dependencies, offline licenses and tester guide |
-| `Checks/FirstUseChecks.cs`, `Checks/BundledVoiceChecks.cs` | ~45, ~110 | First-run UI, report privacy and offline voice installation tests |
+| `Checks/FirstUseChecks.cs`, `Checks/BundledVoiceChecks.cs` | ~70, ~110 | First-run UI, anonymous mode, report privacy and offline voice installation tests |
 | `Clicky/Companion.xaml`, `Clicky/Companion.xaml.cs` | ~700, ~400 | Bar, keyboard, settings views and model startup |
-| `Clicky/Settings.cs`, `Clicky/Shortcuts.cs` | ~520, ~235 | Preferences, installation controls and hold or active listening voice activation and conflict-safe hotkey changes |
+| `Clicky/Settings.cs`, `Clicky/Shortcuts.cs` | ~550, ~235 | Preferences, anonymous mode, installation controls and hold or active listening voice activation and conflict-safe hotkey changes |
 | `Clicky/SpeechEndpoint.cs`, `Checks/SpeechEndpointChecks.cs` | ~80, ~210 | Pause and silence detection for active listening; checks for pauses, spoken site names and one continuous simulated recording (`--check-active-listening`) |
 | `Clicky/Interaction.cs`, `Clicky/Commands.cs` | ~860, ~335 | Request lifecycle, the active listening session, English and Norwegian shortcuts before discovery, spoken request repair, local decisions and review |
 | `Clicky/Questions.cs`, `Clicky/QuestionScope.cs` | ~285, ~85 | AutoAsk, screen question routing, preview, sharing, verified capture and reply |

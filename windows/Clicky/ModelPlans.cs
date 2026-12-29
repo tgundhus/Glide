@@ -70,33 +70,42 @@ public partial class Companion
             SetStatus();
             return true;
         }
-        return await ShowModelPlanAsync(target, text, reply, token, chosen: false, mail);
+        return await ShowModelPlanAsync(target, text, reply, token, mail);
     }
 
-    private async Task<bool> ShowModelPlanAsync(Destination target, string text, string reply, CancellationToken token, bool chosen,
-        bool mail = false)
+    private async Task<bool> ShowModelPlanAsync(Destination target, string text, string reply, CancellationToken token,
+        bool mail = false, NameMapping[]? choices = null)
     {
-        var plan = ModelPlan.Compile(reply, target, apps, preferences, nameMemory.Entries, mail);
+        var names = choices ?? nameMemory.Entries;
+        var plan = ModelPlan.Compile(reply, target, apps, preferences, names, mail);
         if (plan == null)
         {
-            if (mail || ModelPlan.Undecided(reply, apps, nameMemory.Entries) is not { } role) return false;
+            if (mail || ModelPlan.Undecided(reply, apps, names) is not { } role) return false;
             pendingTarget = target;
-            Review($"Which {role.Label} should I open? I’ll remember it.");
+            Review($"Which {role.Label} should I open?" + (preferences.AnonymousMode ? "" : " I’ll remember it."));
             foreach (string match in AppRoles.Installed(role, apps))
                 Choice(match, () => Work("Planning", async current =>
                 {
-                    try
+                    var mapping = new NameMapping("app", role.Aliases[0], match);
+                    NameMapping[] selected;
+                    if (preferences.AnonymousMode) selected = [.. names, mapping];
+                    else
                     {
-                        await nameMemory.SaveAsync(new NameMapping("app", role.Aliases[0], match));
-                        nameError = null;
+                        try
+                        {
+                            await nameMemory.SaveAsync(mapping);
+                            nameError = null;
+                            selected = nameMemory.Entries;
+                        }
+                        catch (InvalidOperationException error) { nameError = error.Message; Note(error.Message); return; }
                     }
-                    catch (InvalidOperationException error) { nameError = error.Message; Note(error.Message); return; }
-                    if (!await ShowModelPlanAsync(target, text, reply, current, chosen: true)) Note("No verifiable plan came back. Nothing ran.");
+                    current.ThrowIfCancellationRequested();
+                    if (!await ShowModelPlanAsync(target, text, reply, current, choices: selected)) Note("No verifiable plan came back. Nothing ran.");
                 }));
             Choice("Cancel", Cancel);
             return true;
         }
-        if (chosen && plan.Steps is [{ Kind: StepKind.Open }])
+        if (choices != null && plan.Steps is [{ Kind: StepKind.Open }])
         {
             // The user just picked this app, and opening it is the whole plan.
             await ExecutePlanAsync(plan, text, target, token);

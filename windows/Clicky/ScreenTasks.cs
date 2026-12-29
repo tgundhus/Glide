@@ -174,7 +174,7 @@ public partial class Companion
         var result = await NavigateScreenAsync(target, text, surface ?? new ScreenSurface(content: true), ask ??
             ((instructions, payload, check) => ScreenTransport.AskAsync(connection, instructions, payload, check)),
             new(model.RankScreenAsync, context.Peek(target)?.Related(text) ?? []),
-            screenGrant == connection && CanAutoPlan(target, text, model.Ready) ? screenRoutes : null,
+            !preferences.AnonymousMode && screenGrant == connection && CanAutoPlan(target, text, model.Ready) ? screenRoutes : null,
             label => ShowStep(0, 1, label), token);
         token.ThrowIfCancellationRequested();
         if (result != null) FinishScreenTask(result, start);

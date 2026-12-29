@@ -10,6 +10,23 @@ public partial class Companion
 {
     private string? nameError;
 
+    private void UpdateAnonymousNames()
+    {
+        bool anonymous = preferences.AnonymousMode;
+        nameMemory.SetPaused(anonymous);
+        context.SetAnonymousMode(anonymous);
+        nameError = null;
+        Heard.IsUndoEnabled = Correct.IsUndoEnabled = !anonymous;
+        if (anonymous)
+        {
+            CloseNames();
+            voice.Hint = "";
+            voice.SetCurrentHint("");
+        }
+        ShowNames();
+        if (!anonymous && handle != IntPtr.Zero) _ = LoadNamesAsync();
+    }
+
     private async Task LoadNamesAsync()
     {
         try { await nameMemory.LoadAsync(); }
@@ -26,6 +43,9 @@ public partial class Companion
 
     private string? SpellingHints(bool refresh)
     {
+        // The product allowlist contains no personal terms or live contact names.
+        if (preferences.AnonymousMode)
+            return SpeechTerms.Prompt(null, null, apps.NamesInStart, [], "", "");
         string? channel = preferences.Context ? MessagePolicy.Channel(destination.Name) : null;
         bool mattermost = channel == "Mattermost";
         var snapshot = mattermost ? context.Peek(destination) : null;
@@ -37,8 +57,15 @@ public partial class Companion
 
     private void ShowNames()
     {
-        var entries = nameMemory.Entries;
         NamesList.Children.Clear();
+        AddNameButton.IsEnabled = !preferences.AnonymousMode;
+        if (preferences.AnonymousMode)
+        {
+            NameStatus.Text = "Paused in Anonymous mode.";
+            NameStatus.Visibility = Visibility.Visible;
+            return;
+        }
+        var entries = nameMemory.Entries;
         NameStatus.Text = nameError ?? (entries.Length == 0 ?
             "Save an app nickname or a contact’s correct spelling." : "");
         NameStatus.Visibility = NameStatus.Text == "" ? Visibility.Collapsed : Visibility.Visible;
@@ -56,6 +83,7 @@ public partial class Companion
 
     private void ToggleNames(object sender, RoutedEventArgs args)
     {
+        if (preferences.AnonymousMode) return;
         if (NameEditor.IsVisible) CloseNames();
         else
         {
@@ -74,6 +102,7 @@ public partial class Companion
 
     private async void AddName(object sender, RoutedEventArgs args)
     {
+        if (preferences.AnonymousMode) return;
         if (NameScope.SelectedItem is not ComboBoxItem { Tag: string scope }) return;
         var entry = new NameMapping(scope, Heard.Text.Trim(), Correct.Text.Trim());
         if (entry.Scope == "contact" && !SpeechTerms.Allowed(entry.Name))
@@ -99,13 +128,14 @@ public partial class Companion
 
     private void OfferMapping(string scope, string heard, string name, string? workspace = null)
     {
+        if (preferences.AnonymousMode) return;
         var entry = new NameMapping(scope, heard, name) { Workspace = workspace };
         if (nameMemory.Entries.Contains(entry) || heard.Length > 80) return;
         var token = active.Token;
         Button save = null!;
         save = Option($"Remember “{heard}”", async () =>
         {
-            if (token.IsCancellationRequested) return;
+            if (token.IsCancellationRequested || preferences.AnonymousMode) return;
             try
             {
                 await nameMemory.SaveAsync(entry);

@@ -124,17 +124,18 @@ internal sealed record MailTarget(string Key, WorkflowApp? Desktop = null, MailS
     internal static MailTarget[] Resolve(MailPlan plan, Preferences user, AppCatalog apps)
     {
         var desktop = WorkflowApp.NewOutlook(apps);
-        var approved = user.Mail ?? [];
-        var chosen = MailDefaults.Resolve(user.MailDefault, approved);
+        var approved = MailDefaults.Approved(user);
+        string key = MailDefaults.ActiveKey(user);
+        var chosen = MailDefaults.Resolve(key, approved);
         bool Matches(MailShortcut item) => plan.Provider == "" ||
             item.Provider == (plan.Provider == "Google" ? "Gmail" : "Outlook");
         static MailTarget Saved(MailShortcut item) => new(MailDefaults.Key(item), Account: item);
         if (chosen != null && Matches(chosen)) return [Saved(chosen)];
-        if (plan.Provider == "" || user.MailDefault == plan.Provider || plan.Provider == "Outlook" && user.MailDefault == "OutlookWeb")
+        if (plan.Provider == "" || key == plan.Provider || plan.Provider == "Outlook" && key == "OutlookWeb")
         {
-            if (user.MailDefault is "Google" or "OutlookWeb") return [new(user.MailDefault)];
-            if (user.MailDefault == "Outlook") return desktop == null ? [] : [new("Outlook", desktop)];
-            if (user.MailDefault != "" && chosen == null) return [];
+            if (key is "Google" or "OutlookWeb") return [new(key)];
+            if (key == "Outlook") return desktop == null ? [] : [new("Outlook", desktop)];
+            if (key != "" && chosen == null) return [];
         }
         var accounts = approved.Where(Matches).Select(Saved).ToArray();
         if (accounts.Length != 0) return accounts;

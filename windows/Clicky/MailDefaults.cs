@@ -8,6 +8,10 @@ namespace Clicky;
 
 internal static class MailDefaults
 {
+    internal static MailShortcut[] Approved(Preferences settings) => settings.AnonymousMode ? [] : settings.Mail ?? [];
+    internal static string ActiveKey(Preferences settings) =>
+        settings.AnonymousMode && settings.MailDefault is { Length: 64 } ? "" : settings.MailDefault;
+
     // Bind the preference to the saved provider and address, never to a list position or a cached hint.
     internal static string Key(MailShortcut item) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(item.Provider + "\0" + item.Address.ToLowerInvariant())));
@@ -41,21 +45,22 @@ public partial class Companion
         Add("OutlookWeb", "Outlook on the web");
         foreach (var item in Mail)
             Add(MailDefaults.Key(item), $"{item.Provider}  {item.Address}");
-        MailDestination.SelectedValue = preferences.MailDefault;
+        MailDestination.SelectedValue = MailDefaults.ActiveKey(preferences);
         MailDestination.SelectionChanged += ChangeMailDefault;
         ShowMailDestinationHint();
     }
 
     private void ChangeMailDefault(object sender, SelectionChangedEventArgs args)
     {
-        if (MailDestination.SelectedValue is not string key || key == preferences.MailDefault) return;
+        if (MailDestination.SelectedValue is not string key || key == MailDefaults.ActiveKey(preferences)) return;
         if (!MailDefaults.Valid(key, Mail) || !Apply(preferences with { MailDefault = key }))
             ShowMailDefaults();
         else ShowMailDestinationHint();
     }
 
-    private void ShowMailDestinationHint() => MailDestinationHint.Text = preferences.MailDefault switch
+    private void ShowMailDestinationHint() => MailDestinationHint.Text = MailDefaults.ActiveKey(preferences) switch
     {
+        "" when preferences.AnonymousMode => "Glide uses new Outlook if installed.",
         "" when Mail.Length == 0 => "Glide uses new Outlook if installed. Save an inbox below to use it instead.",
         "" when Mail.Length == 1 => "Glide uses your saved inbox and its calendar.",
         "" => "Glide asks which account to open. Choose a default here to skip that step.",

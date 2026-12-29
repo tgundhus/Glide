@@ -50,6 +50,18 @@ internal static class NameMemoryChecks
             if (!memory.ForWorkspace(scoped.Workspace).Contains(scoped) ||
                 memory.ForWorkspace(scoped.Workspace).Contains(second) || memory.ForWorkspace(null).Contains(scoped))
                 throw new Exception("The wrong workspace supplied a saved username.");
+            memory.SetPaused(true);
+            await memory.LoadAsync();
+            if (memory.Entries.Length != 0 || memory.ForWorkspace(scoped.Workspace).Length != 0)
+                throw new Exception("Anonymous mode exposed a remembered name.");
+            await Reject(memory.SaveAsync(scoped with { Name = "@changed" }));
+            await Reject(memory.AddNewAsync([new("contact", "Alex", "Alex Example")]));
+            await Reject(memory.RemoveAsync(scoped));
+            await Reject(memory.ClearAsync());
+            memory.SetPaused(false);
+            await memory.LoadAsync();
+            if (memory.Entries.Length != 4 || !memory.ForWorkspace(scoped.Workspace).Contains(scoped))
+                throw new Exception("Anonymous mode changed the names stored on this PC.");
             var personal = new NameMapping("contact", corrected.Alias, "Øyvind Hansen");
             await memory.SaveAsync(personal);
             await memory.LoadAsync();

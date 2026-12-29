@@ -373,8 +373,11 @@ internal static class Program
             if (Preferences.Read(path) is not { AutoDraft: true, RememberAccounts: false, FirstLaunch: true, AutoAsk: true, ShareWindow: true })
                 throw new Exception("A fresh profile did not use the expected privacy defaults.");
             File.WriteAllText(path, "{\"RememberAccounts\":true,\"AutoDraft\":false}");
-            if (Preferences.Read(path) is not { AutoDraft: false, RememberAccounts: true, FirstLaunch: false, AutoAsk: true, ShareWindow: true })
+            if (Preferences.Read(path) is not { AutoDraft: false, RememberAccounts: true, FirstLaunch: false, AutoAsk: true, ShareWindow: true, AnonymousMode: false })
                 throw new Exception("Existing preferences were not preserved.");
+            File.WriteAllText(path, "{\"AnonymousMode\":true,\"RememberAccounts\":true,\"RecentChat\":true}");
+            if (Preferences.Read(path) is not { AnonymousMode: true, RememberAccounts: true, RecentChat: true, KeepConversation: false })
+                throw new Exception("Restarting in Anonymous mode must pause memory without overwriting saved choices.");
             File.WriteAllText(path, "{\"AutoAsk\":false,\"ShareWindow\":false}");
             if (Preferences.Read(path) is not { AutoAsk: false, ShareWindow: false, Context: true })
                 throw new Exception("A saved choice to disable sharing was ignored.");
@@ -385,7 +388,7 @@ internal static class Program
                 "{\"Vocabulary\":null}", "{\"Codex\":{\"Path\":null}}" })
             {
                 File.WriteAllText(path, invalid);
-                if (Preferences.Read(path) is not { Context: false, RememberAccounts: false, AutoDraft: false, ReviewVoice: true, AutoAsk: false, ShareWindow: false })
+                if (Preferences.Read(path) is not { Context: false, RememberAccounts: false, AutoDraft: false, ReviewVoice: true, AutoAsk: false, ShareWindow: false, AnonymousMode: true })
                     throw new Exception("A failed preference read re-enabled background behavior.");
             }
         }

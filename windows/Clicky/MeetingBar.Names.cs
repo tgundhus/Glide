@@ -33,10 +33,23 @@ internal partial class MeetingBar
 
     private string meetingApp = "";
     private SpeakerMemory? speakerMemory;
+    private readonly CancellationTokenSource cancelNames = new();
+    private SpeakerNames? evidence;
     private bool savingNames;
+
+    // Turning privacy back off cannot re-enable names for a call already in progress.
+    internal void DisableNames()
+    {
+        cancelNames.Cancel();
+        evidence = null;
+        speakerMemory = null;
+        NameRows.ItemsSource = null;
+        NamesPanel.Visibility = NamesButton.Visibility = Visibility.Collapsed;
+    }
 
     internal void OfferNames(string app, SpeakerMatch[] matches, SpeakerMemory memory)
     {
+        if (cancelNames.IsCancellationRequested) return;
         meetingApp = app;
         speakerMemory = memory;
         NameRows.ItemsSource = matches.Select(m => new NameRow(m, no)).ToArray();
@@ -51,12 +64,14 @@ internal partial class MeetingBar
 
     private void ToggleNames(object sender, RoutedEventArgs args)
     {
+        if (cancelNames.IsCancellationRequested) return;
         NamesPanel.Visibility = NamesPanel.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
     }
 
     internal static async Task<bool> SaveCopyAsync(string folder, string app, SpeakerMemory memory,
         IEnumerable<NameRow> rows, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         var labels = new Dictionary<int, string>();
         var confirmed = new List<(SpeakerMatch Person, string Name)>();
         foreach (var row in rows)
@@ -72,28 +87,33 @@ internal partial class MeetingBar
         await MeetingTranscript.WriteNamedAsync(folder, labels, token).ConfigureAwait(false);
         bool saved = true;
         foreach (var (person, name) in confirmed)
-            saved &= memory.Remember(app, person.Identity!, person.Name, name);
+        {
+            token.ThrowIfCancellationRequested();
+            saved &= memory.Remember(app, person.Identity!, person.Name, name, token);
+        }
         return saved;
     }
 
     private async void SaveNameCopy(object sender, RoutedEventArgs args)
     {
-        if (savingNames || speakerMemory == null || NameRows.ItemsSource is not NameRow[] rows) return;
+        var token = cancelNames.Token;
+        if (savingNames || token.IsCancellationRequested || speakerMemory is not { } memory || NameRows.ItemsSource is not NameRow[] rows) return;
         savingNames = true;
         NamesPanel.IsEnabled = NamesButton.IsEnabled = false;
         NameError.Visibility = Visibility.Collapsed;
         try
         {
-            bool saved = await Task.Run(() => SaveCopyAsync(folder, meetingApp, speakerMemory, rows, cancelText.Token));
-            if (closed) return;
+            bool saved = await Task.Run(() => SaveCopyAsync(folder, meetingApp, memory, rows, token), token);
+            if (token.IsCancellationRequested) return;
             NamesPanel.Visibility = NamesButton.Visibility = Visibility.Collapsed;
             NameRows.ItemsSource = null;
             Label.Text = no ? "Kopi med navn lagret" : "Named copy saved";
             if (!saved) Warn("Couldn’t remember every name.", "Kunne ikke huske alle navnene.");
         }
-        catch (OperationCanceledException) when (closed) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception error) when (error is ArgumentException or InvalidDataException or IOException or UnauthorizedAccessException)
         {
+            if (token.IsCancellationRequested) return;
             NameError.Text = error is ArgumentException
                 ? (no ? "Bruk ulike navn med bokstaver." : "Use distinct names with letters.")
                 : (no ? "Sjekk transkripsjonen. Glide overskriver ikke filer." : "Check the transcript. Glide won’t overwrite files.");

@@ -33,7 +33,13 @@ internal static class SpeakerMemoryChecks
                 cache.Remember("Teams", email, roster, new string('x', 81)) || cache.HasFile)
                 throw new Exception("An unscoped or malformed speaker alias was stored.");
 
+            using var pause = new System.Threading.CancellationTokenSource();
+            var interrupted = new SpeakerMemory(file, () => { pause.Cancel(); return now; });
+            if (interrupted.Remember("Teams", email, roster, alias, pause.Token) || cache.HasFile)
+                throw new Exception("Enabling Anonymous mode during a confirmation saved a new speaker.");
             if (!cache.Remember("Teams", email, roster, alias)) throw new Exception("Speaker confirmation failed.");
+            if (cache.Find("Teams", email, roster, pause.Token) != null)
+                throw new Exception("A stale request retrieved a speaker in Anonymous mode.");
             var reopened = new SpeakerMemory(file, () => now);
             if (!reopened.HasNames || reopened.Find("Teams", email.ToUpperInvariant(), "TEST PERSON") != alias ||
                 reopened.Find("Slack", email, roster) != null || reopened.Find("Teams", email, "New Person") != null ||

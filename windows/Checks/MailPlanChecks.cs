@@ -104,6 +104,12 @@ internal static class MailPlanChecks
             MailTarget.Resolve(sample, automatic with { Mail = [google] }, catalog)[0].Account != google)
             throw new Exception("An ambiguous account, unapproved handler or stale default was used.");
         var explicitGoogle = MailPlan.Parse("Go to Google Calendar") ?? throw new Exception("Missing explicit provider.");
+        var anonymous = multiple with { AnonymousMode = true, MailDefault = MailDefaults.Key(office) };
+        if (MailTarget.Resolve(sample, anonymous, catalog) is not [{ Desktop: not null, Account: null }] ||
+            MailTarget.Resolve(explicitGoogle, anonymous, catalog) is not [{ Key: "Google", Account: null }] ||
+            MailTarget.Resolve(sample, anonymous with { MailDefault = "Google" }, catalog) is not [{ Key: "Google", Account: null }] ||
+            MailTarget.Resolve(sample, anonymous with { AnonymousMode = false }, catalog) is not [{ Account: var restored }] || restored != office)
+            throw new Exception("Anonymous mode must pause account choices without discarding them or disabling generic mail apps.");
         var destination = MailTarget.Resolve(explicitGoogle, multiple with { MailDefault = "Outlook" }, catalog).Single();
         if (destination.Account != google || destination.Url("today", new(2026, 10, 1)) !=
             "https://calendar.google.com/calendar/r/day/2026/10/1?authuser=alias%2Bone%40example.org")

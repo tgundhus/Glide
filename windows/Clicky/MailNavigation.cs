@@ -22,8 +22,9 @@ public partial class Companion
         }
         long lookup = Stopwatch.GetTimestamp();
         var settings = preferences;
+        bool automatic = MailDefaults.ActiveKey(settings) == "";
         var choices = MailTarget.Resolve(plan, settings, apps);
-        if (refreshing != null && (choices.Length == 0 || choices is [{ Key: "OutlookWeb" }] && settings.MailDefault == ""))
+        if (refreshing != null && (choices.Length == 0 || choices is [{ Key: "OutlookWeb" }] && automatic))
         {
             await AwaitCatalogAsync(refreshing, token);
             choices = MailTarget.Resolve(plan, settings, apps);
@@ -52,7 +53,7 @@ public partial class Companion
         {
             pendingTarget = before;
             Review("Choose where to open mail and calendar.");
-            if (settings.MailDefault == "")
+            if (automatic)
             {
                 Choice("Gmail and Google Calendar", () => Start(plan, new("Google")));
                 Choice("Outlook on the web", () => Start(plan, new("OutlookWeb")));

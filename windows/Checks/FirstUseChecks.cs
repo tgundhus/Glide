@@ -42,6 +42,19 @@ internal static class FirstUseChecks
                 throw new Exception("Test report lacked build data or included private details.");
             Click(panel.TestReport);
             if (panel.ReportPanel.IsVisible) throw new Exception("Could not close test report.");
+            var anonymous = settings with { AnonymousMode = true, RememberRecent = true, RememberApps = true, RememberAccounts = true };
+            panel.ApplyPreferences(anonymous);
+            if (!panel.AnonymousModeToggle.IsVisible || panel.AnonymousModeToggle.IsChecked != true ||
+                panel.RecentChat.IsEnabled || panel.RememberHistory.IsEnabled || panel.RememberAppUsage.IsEnabled ||
+                panel.MailboxEditor.Visibility != Visibility.Collapsed || panel.MailboxList.Children.Count != 0 ||
+                panel.AddNameButton.IsEnabled || panel.AssistantSetup.IsEnabled || panel.Terms.Text.Length != 0 ||
+                panel.VocabularyEditor.Visibility != Visibility.Collapsed || panel.Request.IsUndoEnabled)
+                throw new Exception("Anonymous mode exposed personal hints or a way to save new names.");
+            panel.ApplyPreferences(settings);
+            if (panel.AnonymousModeToggle.IsChecked != false || !panel.RecentChat.IsEnabled ||
+                panel.RecentChat.IsChecked != true || panel.Terms.Text != settings.Vocabulary ||
+                !panel.AddNameButton.IsEnabled || !panel.Request.IsUndoEnabled)
+                throw new Exception("Pausing personalization overwrote existing preferences.");
             panel.ModelsTab.IsChecked = true;
             if (!panel.ModelsPage.IsVisible || panel.GeneralPage.IsVisible)
                 throw new Exception("Model settings were not reachable.");

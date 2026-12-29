@@ -26,7 +26,9 @@ public partial class Companion
 
     private async Task DetectAssistantsAsync()
     {
-        runningAssistants = await Task.Run(() =>
+        if (preferences.AnonymousMode) return;
+        int revision = cacheRevision;
+        var detected = await Task.Run(() =>
         {
             var running = new List<string>();
             foreach (var name in AssistantApps.Append("Grok Bot"))
@@ -41,11 +43,22 @@ public partial class Companion
             }
             return running.ToArray();
         });
-        if (!disposed) UpdateAssistants();
+        if (disposed || revision != cacheRevision) return;
+        runningAssistants = detected;
+        UpdateAssistants();
     }
 
     private void UpdateAssistants()
     {
+        AssistantSetup.IsEnabled = !preferences.AnonymousMode;
+        if (preferences.AnonymousMode)
+        {
+            runningAssistants = [];
+            assistantHint = "";
+            Companions.ToolTip = null;
+            Companions.Text = "Imports are paused in Anonymous mode.";
+            return;
+        }
         var assistants = RecognizeAssistants(apps.NamesInStart.Concat(Favorites.Select(f => f.Name)).Concat(runningAssistants));
         assistantHint = assistants.Length == 0 ? "your assistant" : string.Join(" or ", assistants.Take(2));
         Companions.Text = $"Ask {assistantHint} for your mailboxes and nicknames.";
@@ -85,6 +98,7 @@ public partial class Companion
 
     private async void FindMail(object sender, RoutedEventArgs args)
     {
+        if (preferences.AnonymousMode) return;
         using var scan = accountScan = new CancellationTokenSource();
         FindAccounts.IsEnabled = false;
         ReviewCached.IsEnabled = false;
@@ -129,6 +143,7 @@ public partial class Companion
 
     private void StartImport(object sender, RoutedEventArgs args)
     {
+        if (preferences.AnonymousMode) return;
         accountScan?.Cancel();
         Problem.Text = "";
         UpdateAssistants();
@@ -153,6 +168,7 @@ public partial class Companion
 
     private void ReviewImport(object sender, RoutedEventArgs args)
     {
+        if (preferences.AnonymousMode) return;
         try
         {
             var data = Baseline.Parse(ImportText.Text, apps.NamesInStart.ToArray(), Mail, nameMemory.Entries);
@@ -168,6 +184,7 @@ public partial class Companion
 
     internal void Preview(Baseline data, bool fromAssistant)
     {
+        if (preferences.AnonymousMode) return;
         reviewingImport = fromAssistant;
         Problem.Text = "";
         AppOverview.Visibility = PromptPage.Visibility = Visibility.Collapsed;
@@ -214,6 +231,8 @@ public partial class Companion
 
     private async void AcceptImport(object sender, RoutedEventArgs args)
     {
+        if (preferences.AnonymousMode) return;
+        int revision = cacheRevision;
         var items = Suggestions.Children.OfType<CheckBox>().Where(item => item.IsChecked == true).Select(item => item.Tag).ToArray();
         var names = items.OfType<NameMapping>().ToArray();
         var mail = items.OfType<MailShortcut>().ToArray();
@@ -224,6 +243,7 @@ public partial class Companion
             if (names.Length > 0)
             {
                 await nameMemory.AddNewAsync(names);
+                if (revision != cacheRevision || disposed) return;
                 nameError = null;
                 ShowNames();
             }

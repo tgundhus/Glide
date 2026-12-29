@@ -20,7 +20,7 @@ The bar stays under your grip as you drag it. The floating companion follows jus
 
 | Settings | What you can change |
 |---|---|
-| General | Manage the pointer and spoken replies. View a test report, clear session data or quit. |
+| General | Manage the pointer, spoken replies and [Anonymous mode](#anonymous-mode). View a test report, clear session data or quit. |
 | Shortcuts | Choose **Hold** or **Active listening**. Active listening starts on one press, runs each command when you pause and keeps listening while it works. Press again to stop. The mode saves immediately. To rebind, select **Ask Glide** or **Talk to Glide**, press new keys and select **Save keys**. |
 | AI provider | Choose a client, model server, gateway or Glide only. Control [automatic questions](#questions-and-screenshots), screenshot sharing and [screen planning](#screen-planning) separately. |
 | Downloads | Choose a speech model and language, add spelling hints, install Veya or download meeting speaker labels. |
@@ -99,6 +99,14 @@ Keep the app in front. Try **Plan on screen bring up the person chooser for a ne
 **Limits.** A screen plan stays in one window, accepts up to 600 characters and runs for up to two minutes. It can point, select a tab, focus a field, expand or collapse a control, or open the Mattermost people picker. The provider cannot supply code, keystrokes, coordinates or text to insert. Switching windows, pressing **Esc** or failing to verify a change stops the run. Check the last reported action before retrying.
 
 Glide checks each new step locally before asking the provider. Within an automatic planning session, a completed, verified route can be reused for the same request, window and control states. Glide keeps up to 64 hashed choices in memory and finds the control again before acting. A changed screen or a failed run cannot authorize replay. Clear the session or disable the option to forget these routes.
+
+## Anonymous mode
+
+Turn on **Settings → General → Anonymous mode** to pause personal memory. Glide stops learning names and using saved contacts, aliases, spelling hints, inboxes, recent apps, sites and conversation history. It can still check the active window to carry out a request. Finding a person can take longer or require their full name.
+
+Meeting Assistant skips participant matching and uses numbered speakers when available. Turning the switch on during a recording stops name matching for the rest of that meeting. Audio capture continues until you stop it.
+
+The switch survives a restart. Switching it off restores the existing saved preferences. Previous files stay on disk. Recordings, transcript text and anything you share with a provider can still contain names. To keep requests on this computer, select **Glide only** under **AI provider**.
 
 ## Local memory
 

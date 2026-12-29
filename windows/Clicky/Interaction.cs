@@ -681,11 +681,13 @@ public partial class Companion
         if (suggested != null)
         {
             Choice("Run once", () => Work("Running", token => Perform(target, suggested, token)), true);
-            Choice("Run & remember", () => Work("Running", async token =>
-            {
-                await Perform(target, suggested, token);
-                commands.Remember(target.Name ?? "", text, suggested);
-            }));
+            if (!preferences.AnonymousMode)
+                Choice("Run & remember", () => Work("Running", async token =>
+                {
+                    await Perform(target, suggested, token);
+                    token.ThrowIfCancellationRequested();
+                    commands.Remember(target.Name ?? "", text, suggested);
+                }));
             Choice("Change", () => AskAction(target, text, null));
             if (!vendor && CanPlan(target, text))
                 Choice("Plan on screen", () => OfferScreenTask(target, text, requested: true));

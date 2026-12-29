@@ -14,7 +14,8 @@ public partial class Companion
     private string? cacheWarning;
     private long lastOutlookFocus;
     private int cacheRevision;
-    private MailShortcut[] CachedMail => preferences.RememberAccounts
+    private bool RememberingMail => !preferences.AnonymousMode && preferences.RememberAccounts;
+    private MailShortcut[] CachedMail => RememberingMail
         ? mailCache.Entries.Select(item => Mailboxes.Hint(item.Address, item.Provider)).ToArray() : [];
     private MailShortcut[] RecentMail => Unsaved(CachedMail);
     private MailShortcut[] KnownMail => [.. Mail, .. RecentMail];
@@ -31,7 +32,7 @@ public partial class Companion
 
     private async Task LoadMailAsync()
     {
-        if (!preferences.RememberAccounts) return;
+        if (!RememberingMail) return;
         int revision = cacheRevision;
         try { await mailCache.LoadAsync(); cacheWarning = null; }
         catch (InvalidOperationException e) { cacheWarning = e.Message; }
@@ -42,7 +43,7 @@ public partial class Companion
 
     private void OnOutlookFocused()
     {
-        if (disposed || !preferences.Context || !preferences.RememberAccounts ||
+        if (disposed || !preferences.Context || !RememberingMail ||
             Environment.TickCount64 - lastOutlookFocus < 10000) return;
         lastOutlookFocus = Environment.TickCount64;
         _ = RefreshOutlookAsync(includeWindow: true, focused: Destination.Capture(IntPtr.Zero, default));
@@ -50,7 +51,7 @@ public partial class Companion
 
     private async Task RefreshOutlookAsync(bool includeWindow = false, Destination? focused = null)
     {
-        if (disposed || !preferences.RememberAccounts || mailRefresh != null) return;
+        if (disposed || !RememberingMail || mailRefresh != null) return;
         using var refresh = mailRefresh = new CancellationTokenSource();
         try
         {
@@ -68,7 +69,7 @@ public partial class Companion
 
     private async Task RememberMailAsync(MailShortcut[] items)
     {
-        if (!preferences.RememberAccounts || items.Length == 0 || disposed) return;
+        if (!RememberingMail || items.Length == 0 || disposed) return;
         try { await mailCache.RememberAsync(items); cacheWarning = null; }
         catch (InvalidOperationException e) { cacheWarning = e.Message; }
         if (!disposed) UpdateMailStatus();
@@ -76,14 +77,17 @@ public partial class Companion
 
     private void UpdateMailStatus()
     {
-        RememberMail.IsChecked = preferences.RememberAccounts;
+        RememberMail.IsChecked = RememberingMail;
+        FindAccounts.Visibility = MailboxEditor.Visibility = MailOptionsButton.Visibility =
+            preferences.AnonymousMode ? Visibility.Collapsed : Visibility.Visible;
         int count = RecentMail.Length;
         ReviewCached.Content = $"Review {count}";
         ReviewCached.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
         // A failed deletion can leave a file behind while remembering is off.
         // Let users retry without opting back into account discovery.
-        ClearMail.IsEnabled = !preferences.RememberAccounts || CachedMail.Length > 0 || cacheWarning != null;
-        MailHint.Text = cacheWarning ?? (count > 0
+        ClearMail.IsEnabled = !preferences.AnonymousMode && (!RememberingMail || CachedMail.Length > 0 || cacheWarning != null);
+        MailHint.Text = preferences.AnonymousMode ? "Saved inboxes and account discovery are paused in Anonymous mode." :
+            cacheWarning ?? (count > 0
             ? "Recent addresses help Glide recognize inbox names."
             : "Check Outlook and browser profiles on this PC.");
     }
@@ -98,6 +102,7 @@ public partial class Companion
 
     private async void SetRememberMail(object sender, RoutedEventArgs args)
     {
+        if (preferences.AnonymousMode) return;
         if (!Apply(preferences with { RememberAccounts = RememberMail.IsChecked == true }))
         {
             UpdateMailStatus();
@@ -131,6 +136,7 @@ public partial class Companion
 
     private void PreviewMail(MailShortcut[] entries, bool recent)
     {
+        if (preferences.AnonymousMode) return;
         if (entries.Length == 0)
         {
             Problem.Text = "No new addresses. Use Find accounts to scan again.";
@@ -148,14 +154,21 @@ public partial class Companion
 
     private async Task ShowOutlookAccountsAsync(CancellationToken token, bool scanWindow)
     {
+        if (preferences.AnonymousMode)
+        {
+            Note("Account discovery is paused in Anonymous mode.");
+            return;
+        }
         int revision = cacheRevision;
         SetStatus(scanWindow ? "Checking the Outlook window…" : "Checking Outlook…");
         var scan = scanWindow ? await OutlookScan.RunAsync(token) : null;
         var profiles = await Mailboxes.OutlookAsync(token);
         var found = profiles.Concat(scan?.Headings ?? []).DistinctBy(item => item.Address, StringComparer.OrdinalIgnoreCase).ToArray();
         token.ThrowIfCancellationRequested();
-        if (revision == cacheRevision) await RememberMailAsync(found);
+        if (revision != cacheRevision) return;
+        await RememberMailAsync(found);
         token.ThrowIfCancellationRequested();
+        if (revision != cacheRevision) return;
 
         var all = found.Concat(CachedMail).DistinctBy(item => item.Address, StringComparer.OrdinalIgnoreCase).ToArray();
         var available = Unsaved(all);
