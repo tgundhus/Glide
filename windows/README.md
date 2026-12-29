@@ -170,6 +170,12 @@ Voice runs on release in Hold mode. In Active listening, press the shortcut once
 
 **Apps → Remembered names → Add name** lets you map a nickname or transcription error to a contact spelling or an exact Start app name. An approved app alias takes priority over partial matches. Conflicting exact matches and close spellings prompt a choice. Remove entries individually under **Remembered names**. Glide loads up to 128 approved mappings into memory from `%LOCALAPPDATA%\Clicky\names.db`. Windows DPAPI protects each SQLite record for the current user. The database contains no message history.
 
+## Compare local app suggestions
+
+Run `Glide.Checks.exe --benchmark-roles` with a local Veya model installed. This optional benchmark asks the app selector about 24 English and 24 Norwegian requests. Each language has 18 mail, calendar and chat requests and six unrelated questions. It repeats each request with the options reversed inside each group, keeping the fallback option last. It reports wrong suggestions separately from decisions to abstain.
+
+These are synthetic inputs. The benchmark bypasses cached answers, exact matches, the command parser and Windows automation. Warm timings cover the original order. No applications are launched and no prompts go to a provider.
+
 ## Try it
 
 | Request | Expected behavior |

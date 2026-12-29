@@ -194,6 +194,7 @@ Windows source paths below are relative to `windows/` except for the Worker.
 | `Checks/SpeechBenchmark.cs` | ~145 | Offline synthetic English speech accuracy and latency benchmark; `--speech-hear` prints the transcript and route of any phrase |
 | `Checks/AppCatalogChecks.cs`, `Checks/DesktopChecks.cs`, `Checks/MailboxChecks.cs` | ~55, ~95, ~140 | App aliases, UI Automation, mailbox discovery and scan contention |
 | `Checks/CommandJourneyChecks.cs`, `Checks/ContextLatencyChecks.cs` | ~110, ~115 | Command precedence, mailbox choices, stalled readers and workspace ambiguity |
+| `Checks/RoleBenchmark.cs` | ~70 | Optional English and Norwegian role inference benchmark, including option order sensitivity |
 | `Checks/InstallerChecks.cs`, `Checks/ModelChecks.cs`, `Checks/VoiceChecks.cs` | ~115, ~85, ~345 | Offline model, installer and synthetic voice checks |
 | `Checks/ReplyChecks.cs`, `Checks/ReplyLanguageChecks.cs`, `Checks/ReplyVoicePackChecks.cs` | ~145, ~65, ~140 | Offline reply benchmark, boundaries, language changes, integrity and repair |
 | `Checks/ReplyPhonemeChecks.cs`, `Checks/ReplySynthesisChecks.cs` | ~40, ~45 | Pronunciation, bounded PCM and switching voices |

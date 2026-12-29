@@ -51,6 +51,12 @@ internal static class Program
                     application.Shutdown(0);
                     return;
                 }
+                if (args is ["--benchmark-roles"])
+                {
+                    await RoleBenchmark.RunAsync();
+                    application.Shutdown(0);
+                    return;
+                }
                 if (args is ["--check-roles"])
                 {
                     await AppRoleChecks.RunAsync();
