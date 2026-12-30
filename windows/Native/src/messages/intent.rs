@@ -180,10 +180,15 @@ fn literal(body: &str, send: bool) -> Result<&str, &'static str> {
     } else {
         if body.contains(['«','»','“','”','"']) ||
             pattern!(r"^(?:om|if|whether|hvis|ask|tell|spør(?:re)?|si til)\b").is_match(body) ||
+            // A correction can arrive inside the same utterance as the send.
+            // Reject the whole request without guessing a new recipient or body.
             send && pattern!(
-                r"\b(?:cancel|never mind|hold on|wait|stop|not|no|don['’]?t|never|instead|unless|only if|if he|if she|if they|",
-                r"ikke|nei|aldri|vent|avbryt|stopp|glem det|i stedet|isteden|bare hvis|hvis han|hvis hun|hvis de|",
-                r"scratch that|make that a draft|(?:just|only) draft|bare (?:et )?utkast|kun (?:et )?utkast|",
+                r"\b(?:cancel|never\s*mind|hold\s+(?:on|off)|forget\s+(?:it|that)|wait|stop|not|no|don['’]?t|never|instead|unless|only if|if he|if she|if they|",
+                r"ikke|ikkje|nei|aldri|vent|avbryt|stopp|angre|(?:glem|dropp|stryk)\s+(?:det|den)|la\s+(?:det\s+)?være|i stedet|isteden|bare hvis|hvis han|hvis hun|hvis de|",
+                r"(?:scratch|make)\s+that|i\s+meant?|actually\s+to|wrong\s+(?:person|recipient|contact|chat)|",
+                r"jeg\s+(?:mente|mener)|eg\s+(?:meinte|meiner)|feil\s+(?:person|mottaker|kontakt|chat)|",
+                r"(?:just|only)\s+draft|draft\s+only|(?:as|make\s+it|keep\s+it|leave\s+it)\s+(?:a\s+)?draft|(?:in|to)\s+drafts|",
+                r"(?:bare|kun|som)\s+(?:(?:et|en)\s+)?(?:utkast|kladd)|",
                 r"sende?|message|dm|forward|submit|videresend)\b|\b(?:and|then|og|så|deretter),? +(?:open|click|delete|press|share|write|tell|ask|text|reply|call|skriv|åpne|klikk|slett|trykk|del|spør(?:re)?|svar|ring)\b|",
                 r"[ ,]+", location!(),app!(),r"[.!?]*$"
             ).is_match(body) {return Err(UNCLEAR)}

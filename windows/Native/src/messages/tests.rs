@@ -269,6 +269,61 @@ fn unsafe_or_unclear_requests_stay_local() {
 }
 
 #[test]
+fn unquoted_send_corrections_cannot_become_message_text() {
+    for text in [
+        "Send to Johan Moen on Teams: Hi, I meant Alex Smith",
+        "Send to Johan Moen on Teams: Hi I  mean Alex Smith",
+        "Send to Johan Moen on Teams: Hi, wrong recipient!",
+        "Send til Johan Moen på Teams: Hei, jeg mente Alex Smith",
+        "Send til Johan Moen på Teams: Hei jeg mener Alex Smith",
+        "Send til Johan Moen på Teams: Hei! Feil mottaker.",
+        "Send to Johan Moen on Teams: Hi, save it as a draft",
+        "Send to Johan Moen on Teams: Hi. Draft only!",
+        "Send to Johan Moen on Teams: Hi, actually make it a draft",
+        "Send til Johan Moen på Teams: Hei, bare lagre som utkast",
+        "Send til Johan Moen på Teams: Hei, la den stå som en kladd",
+        "Send to Johan Moen on Teams: Hi, nevermind.",
+        "Send to Johan Moen on Teams: Hi, forget it.",
+        "Send til Johan Moen på Teams: Hei, dropp det.",
+        "Send til Johan Moen på Teams: Hei, la være!",
+        "Send til Johan Moen på Teams: Hei, ikkje send likevel!",
+        "Send to Johan Moen on Teams: “Hi”, I meant Alex Smith",
+        "Send til Johan Moen på Teams: «Hei», bare lagre som utkast",
+    ] {
+        assert!(matches(text), "{text}");
+        assert!(intent::parse(text).is_err(), "{text}");
+        assert!(intent::suggest(text, Some(Channel::Teams), |_| panic!()).is_none());
+    }
+}
+
+#[test]
+fn explicit_quotes_and_ordinary_draft_references_preserve_literal_text() {
+    for (input, expected) in [
+        (
+            "“I meant Alex Smith. Forget it.”",
+            "I meant Alex Smith. Forget it.",
+        ),
+        ("«Hei, bare lagre som utkast»", "Hei, bare lagre som utkast"),
+        (
+            "The draft is ready for review.",
+            "The draft is ready for review.",
+        ),
+        ("Utkastet er klart.", "Utkastet er klart."),
+        (
+            "The cancellation is confirmed.",
+            "The cancellation is confirmed.",
+        ),
+    ] {
+        let text = format!("Send to Johan Moen on Teams: {input}");
+        let req = intent::parse(&text).unwrap();
+        assert_eq!(req.app, Some(Channel::Teams));
+        assert_eq!(req.recipient, "Johan Moen");
+        assert!(req.send);
+        assert_eq!(req.body.as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn indirect_speech_needs_an_editable_literal_and_a_fresh_submission() {
     let text = "Kan du sende melding til Sondre og spørre om han har noen planer for jul?";
     assert!(intent::parse(text).is_err());
