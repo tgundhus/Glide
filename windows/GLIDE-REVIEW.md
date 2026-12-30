@@ -1,48 +1,50 @@
-# Glide for Windows · beta 9 review
+# Glide for Windows · beta 45 release review
 
-17 December 2026 · Windows x64 · Private test build
+**Scope** covers the Windows 11 x64 Rust application, isolated execution helper, local Veya worker, voice and meeting packs, optional providers and per-user installer.
 
-**Decision** — Ready for supervised testing with consenting users. Keep automatic sending out of the speech evaluation. A transcription can identify a person correctly and still change what the user wanted to say.
+**Release status** remains a private beta. The criteria below describe what to demonstrate on the final package. They do not claim that live applications, speech quality, speaker attribution or performance have passed. A comparison against [OpenAI’s Skydive demonstration](https://openai.com/index/meet-skydive/) requires a controlled head-to-head exercise on the same tasks and hardware.
 
-## What changed
+## What to verify
 
-- **Bilingual speech.** Glide formerly preferred an English Windows voice even for Norwegian text. It now considers the latest speech metadata, command wording and actual reply. Clear Norwegian replies use a Norwegian voice. No matching voice leaves a readable answer. Automatic language detection is the initial choice for accelerated Whisper. A manual choice takes precedence. CPU-only users can avoid the large cost of detection by selecting one language.
-- **Local synthesis.** The optional 149 MB download contains [Talesyntese](https://huggingface.co/rhasspy/piper-voices/tree/614fc090ceb399b07c52e6c9e4c8cc6523a44b9f/no/no_NO/talesyntese/medium), [Alba](https://huggingface.co/rhasspy/piper-voices/tree/614fc090ceb399b07c52e6c9e4c8cc6523a44b9f/en/en_GB/alba/medium), eSpeak NG and notices. A separate process verifies the pack, warms both voices and returns bounded PCM over local pipes. Starting a new recording interrupts playback. The default audio path does not create recordings on disk.
-- **Provider readiness.** The app checks the vendor executable on every request. It reuses positive sign-in results for up to 15 seconds, invalidates them on changes and runs independent capability checks together. Manual model choices stay pinned. The automatic Codex path rereads the local catalog on each request and uses the client default if the catalog is unusable or older than a day. This machine listed [Luna](https://developers.openai.com/api/docs/models/gpt-6-luna). Claude uses its [Haiku alias](https://code.claude.com/docs/en/model-config). These are preferences based on available information. No private question was sent to competing models to compare their speed.
-- **First answer.** Claude clients supporting partial results and streaming chat gateways can start speech at the first complete sentence. Already heard words cannot be retracted if the stream later fails. Codex waits for its complete answer. A preview never executes an action.
-- **Repeated actions.** A previously verified route can skip both Veya ranking and an external planning turn. Each step still depends on live target and effect checks. Conflicting identities, a changed target and an unverified action must stop the route.
-- **Optional Windows gateway.** The updated Worker supports automatic selection for OpenAI and Gemini, with explicit opt-in for dynamic OpenRouter routing. Only the local code and test doubles were exercised. No remote deployment was made. Older Workers need a fixed model ID.
+| Area | Exercise | Evidence required |
+|---|---|---|
+| Package | Verify the bilingual archive, matching helpers, installer and real local model. Try a fresh installation and an upgrade from a separate test profile. | Record the package hash, build version, CPU and verification result. A missing or mismatched helper must stop execution. |
+| Command bar | Use the keyboard and tray. Move across monitors with different scaling, visit the taskbar briefly, cancel a request and change shortcuts. | No lost focus, duplicate tray icons, hidden stop controls or stale registrations. Cancel preserves the saved profile. |
+| Local decisions | Try Calculator, a website, an unavailable app, ambiguous names and a mail/calendar sequence in English and Norwegian. Repeat with warm caches and a changed foreground window. | Correct local route or a useful refusal. No provider traffic for recognized local actions. Recheck live evidence after every switch. |
+| Message safety | Use disposable test conversations in Teams, Mattermost and detached Battle.net chats. Include duplicate first names, delayed controls, existing drafts, focus changes and ambiguous speech. | Exact recipient and literal text. An ordinary write remains a draft. Use simulated sends during speech evaluation. A real send requires separate explicit authorization. |
+| Provider and screen scope | Try a text follow-up, a verified game window, a different reviewable app and a protected window. Change the provider or active window while awaiting a response. | Only the intended scope is shared. No stale answer, whole-monitor image, unintended retry or execution from an answer. |
+| Privacy | Toggle anonymous mode during a pending history update. Disable window recognition. Clear history and speaker names separately. | Personal memory pauses and previous opt-ins survive. A pending write cannot restore cleared records. No voiceprints or background collection of people and domains. |
+| Speech | Compare hold and toggle, transcript review, local English and Norwegian replies, cancellation and a missing voice pack. | Commands stay ordered. Glide does not transcribe itself. Missing synthesis leaves readable text. |
+| Meetings | Start with synthetic audio. For live acceptance, use consenting speakers in two Teams calls and two Slack huddles. Include overlapping speakers and an unavailable roster. | Only the bound call and microphone are recorded. Names require fresh evidence. Uncertain speakers stay numbered. No audio, transcript or identity is sent to a provider. |
 
-## Measurements on this PC
+Use the [build and verification guide](README.md#build-and-verify) to produce the candidate. Keep tests isolated from personal mailboxes, provider accounts and live contacts. Use synthetic content and redact names, messages, addresses, tokens and screenshots from shared reports.
 
-| Measurement | Result | Interpretation |
-| --- | --- | --- |
-| Codex follow-up readiness, median | 310 → 267 ms | 14% less local setup time |
-| Claude follow-up readiness, median | 438 → 275 ms | 37% less local setup time |
-| Norwegian and English voice warm-up | 1.45 s and 1.22 s | Once per fresh speech worker, in the background |
-| First synthesized greeting after warm-up | 62 ms Norwegian, 60 ms English | Audio generation before device buffering |
-| Packaged executable with cold speech worker | 2.61 s | Three complete synthesized responses, Norwegian → English → Norwegian |
-| Whisper Turbo Auto, Norwegian test phrase | 451 ms on Vulkan, 11.37 s on CPU | Single synthetic sample under each backend |
-| Veya screen ranking | 94 ms initial, 0.011 ms mean on 100 cache hits | Installed checkpoint, simulated controls |
-| Verified two-step repeat | 2 provider calls → 0 | Simulated initial run and repeat, with live-state checks in the test |
-| Warm Rust round trip | 0.054 ms median, 0.074 ms p95 | Pipe ping only, excludes UI Automation and application delay |
+## Known limits
 
-Readiness timings used seven follow-ups without submitting any question. Network generation time, human microphone accuracy, speaker latency and live completion time in Teams were outside these measurements. Type **Vis ytelse** or **Show timings** in Glide for the current session’s stage timings. The first-audio timer begins when Glide asks to speak.
+- Recognition and verification depend on Windows accessibility metadata and timing in the foreground application. A visible calendar count can cover only part of the day. A browser accepting a URL and a button accepting a press are both weaker evidence than a verified end result.
+- Eligible model proposals are limited to navigation the local compiler can validate. Suggestions need review and cannot supply arbitrary commands, coordinates or private message text.
+- A direct chat must expose enough evidence to verify the person and editor. Parsing a service name alone does not establish support for safe delivery. A failed send check must leave the result uncertain and prevent automatic replay.
+- Whisper runs on the local CPU and requires AVX2, FMA and F16C. Automatic language detection adds work and may misclassify short utterances. Vosk offers a smaller English-only option. A fixed Whisper language is worth testing when names are frequently misheard.
+- Meeting names depend on visible participant indicators and confirmed app identities. A remembered alias cannot identify a person by voice. Real cross-call accuracy still requires consented testing.
 
-## Accuracy and verification
+## Performance and accuracy
 
-- With the two voice packs and Whisper Turbo installed, run `Glide.Checks.exe --check-replies` from a development build to exercise pronunciation, model switching, cancellation and two greetings. Whisper recovered both greetings in the expected language and with all words intact.
-- Run `Glide.Checks.exe --bilingual-benchmark` for a harder comparison. The same 12 Norwegian and 6 English synthetic clips went through Turbo Auto twice. Without hints the run yielded **17/18 languages, 12/18 exact word sequences** and a median of 290 ms. With fixed spelling hints the result was **17/18 languages, 13/18 exact word sequences** and 308 ms. Case and punctuation are ignored. The second run recovered “Lars Christian” and “Mattermost”. “Hei, hvordan går det?” was misidentified even with extra silence. A separate request misheard Teams. The synthesized audio varies between runs.
-- The separate fixed-English test scored 39/42 normalized transcripts, 42/42 expected routes and no reversed negations. The local shortcut suite passed 46 positive and 27 rejection cases. Veya identified 11 of 12 bilingual navigation pairs and abstained on all eight negative cases.
-- Windows release checks, Rust checks and Worker typecheck and tests passed. The app and installer hashes were checked, then portable startup, missing-executor rejection, installer extraction into a Unicode path, file parity, Veya inference and Whisper startup on default and CPU backends were exercised. Interactive desktop tests and real messages were excluded. The build is unsigned.
+Record end-to-end elapsed time from Enter or voice release to the first visible result, first audible answer and verified completion. In toggle mode record the end of the utterance and segmentation delay separately. Report median and p95 for cold and warm runs, with the sample count, hardware, active model, app version and failure count. Separate local decision time, Windows automation, recognition, provider startup, generation and audio playback.
 
-## Competing with Skydive
+For speech evaluation, collect 200 consented English and Norwegian utterances across dialects, room noise, short commands, names and mixed-language labels. Use separate development and evaluation speakers. Score exact names, negation, intent, word error rate and time to result. Include a blind listening comparison with native speakers. For real workflows, count verified completions, incorrect destinations, interventions and ambiguous outcomes.
 
-The review covered the Windows companion and settings, capture and recognition, speech playback, local memory, Veya routing, Rust execution, planning, provider clients, Windows Worker and packaging. Claude Opus 5.5 independently reviewed a high-level architecture description. It received no source, chat history, screen contents or audio. Its largest concerns were serialized work, fresh client processes on each request, speech quality and missing end-to-end timing.
+### Earlier measurements for comparison
 
-[OpenAI’s Skydive demonstration](https://openai.com/index/meet-skydive/) is a reference for the experience. There was no controlled head-to-head test. The next release decision should depend on four measurements.
+The following figures came from the **17 December 2026 beta 9 review** on one PC. They help select regression cases. They are not beta 45 results or release thresholds.
 
-1. **Can it understand real Norwegian?** Collect 200 consented English and Norwegian utterances with dialects, short commands, room noise, names and mixed-language app labels. Separate the development and evaluation speakers. Compare recognition engines on exact names, negation, intent, word errors and time to result. Run a blind listening comparison with native speakers.
-2. **Can it finish real work?** Exercise Teams, Mattermost, Outlook and a browser with test accounts. Include duplicate names, delayed pickers, channel changes, existing drafts and focus loss. Score verified completions, wrong-target actions and unnecessary interventions. A single wrong recipient should block wider rollout.
-3. **Can it answer quickly across vendors?** Measure key release to first audible output and to verified completion, cold and warm, with p50 and p95 by backend. Compare a restricted reusable connection against fresh CLI processes with synthetic data. Require isolation between requests and invalidate sessions on sign-out or provider changes before enabling reuse.
-4. **Does information stay within the intended boundary?** Verify network traffic using synthetic secrets before any sharing decision. Test hostile text in on-screen labels and chat previews. Inspect signed builds, installer upgrades and third-party distribution obligations before public release.
+| Earlier measurement | Interpretation |
+|---|---|
+| Codex 267 ms and Claude 275 ms median follow-up readiness | Seven follow-ups per setup with no submitted questions. Excludes model generation and network latency. |
+| 62 ms Norwegian and 60 ms English for a warm synthesized greeting | Excludes device buffering. A fresh speech worker had additional startup cost. |
+| 94 ms first Veya ranking and 0.011 ms mean over 100 cache hits | Simulated controls. A cached ranking does not verify the current target. |
+| 0.054 ms median and 0.074 ms p95 helper round trip | Pipe ping only. Excludes the target app and Windows automation. |
+| 17/18 languages, 12/18 exact transcripts without spelling hints and 13/18 with hints | Synthetic bilingual clips. “Hei, hvordan går det?” was misidentified. Include this phrase and real names in the next evaluation. |
+
+## Wider release decision
+
+Block wider distribution on a wrong recipient, an unintended send, an unreviewed consequential action, an out-of-scope capture or a repeated uncertain write. Check publisher signing, installer updates and redistribution notices before public distribution. Record any untested live scenario explicitly. A fast local ranking or a successful package check alone cannot establish real-world reliability.

@@ -1,0 +1,307 @@
+use super::{Step::*, parse};
+
+#[test]
+fn mail_and_calendar_are_scoped_to_complete_requests() {
+    for text in [
+        "Open my email and check my calendar for today.",
+        "Could you open my e-mail, then check my schedule today?",
+        "Åpne e-posten min og sjekk kalenderen min i dag",
+        "Kan du åpne innboksen min og så vise meg dagens kalender?",
+    ] {
+        assert_eq!(
+            parse(text),
+            Some(vec![Mail, Calendar { today: true }]),
+            "{text}"
+        );
+    }
+    for text in [
+        "Open my mail",
+        "Pull up my inbox, please.",
+        "I need to check my mail",
+        "Vis meg eposten min",
+    ] {
+        assert_eq!(parse(text), Some(vec![Mail]), "{text}");
+    }
+    for text in [
+        "Go to calendar",
+        "Åpne kalenderen min",
+        "What's on my calendar?",
+        "I want to see my calendar",
+    ] {
+        assert_eq!(parse(text), Some(vec![Calendar { today: false }]), "{text}");
+    }
+    for text in [
+        "Do I have any meetings today?",
+        "Hva har jeg i kalenderen i dag?",
+        "Check my calendar for today",
+    ] {
+        assert_eq!(parse(text), Some(vec![Calendar { today: true }]), "{text}");
+    }
+    for text in [
+        "Open Outlook and check my calendar",
+        "Go to calendar in Teams",
+        "Open Teams and go to calendar",
+        "Open my calendar tomorrow",
+        "Sjekk kalenderen min i morgen",
+        "Open Gmail and check my calendar in Outlook",
+        "Open my work e-mail",
+        "Open my mail and check Peter's calendar",
+        "Open my inbox for user@example.org",
+    ] {
+        assert_eq!(parse(text), None, "{text}");
+    }
+}
+
+#[test]
+fn bilingual_common_actions_and_windows() {
+    for (text, step) in [
+        ("Open the calculator", Launch("calculator".into())),
+        (
+            "Could you please open up the calculator for me?",
+            Launch("calculator".into()),
+        ),
+        (
+            "Vennligst åpne Filutforskeren",
+            Launch("file explorer".into()),
+        ),
+        (
+            "Okay so, um, open Spotify for me please.",
+            Launch("Spotify".into()),
+        ),
+        ("Jeg vil åpne Notisblokk", Launch("notepad".into())),
+        (
+            "Could you bring Outlook back up for me?",
+            Focus("Outlook".into()),
+        ),
+        ("Bring the Edge window into focus", Focus("Edge".into())),
+        ("Gå tilbake til Outlook", Focus("Outlook".into())),
+        ("Go back to the previous page", Browser("back".into())),
+        ("Kan du gå til neste fane?", Browser("next_tab".into())),
+        (
+            "Alright, zoom in a little, please.",
+            Browser("zoom_in".into()),
+        ),
+        ("Click on the Downloads button", Click("Downloads".into())),
+        ("Klikk Sport-lenken", Click("Sport".into())),
+        ("Hvor er Innstillinger?", Point("Innstillinger".into())),
+        ("Show me the Share button.", Point("Share".into())),
+    ] {
+        assert_eq!(parse(text), Some(vec![step]), "{text}");
+    }
+}
+
+#[test]
+fn no_six_step_limit_or_partial_plans() {
+    assert_eq!(
+        parse("Open Calculator, Notepad and Paint"),
+        Some(vec![
+            Launch("calculator".into()),
+            Launch("notepad".into()),
+            Launch("Paint".into())
+        ])
+    );
+    assert_eq!(
+        parse("Åpne Kalkulator og Notisblokk"),
+        Some(vec![Launch("calculator".into()), Launch("notepad".into())])
+    );
+    assert_eq!(
+        parse("Next tab then previous tab then next tab then previous tab then next tab then previous tab then zoom in").unwrap().len(), 7
+    );
+    for text in [
+        "Open Calculator then",
+        "Åpne Spotify eller Notisblokk",
+        "Open Calculator and delete all my mail",
+        "Open Calculator then something else",
+        "Open Notepad then click Save",
+        "Open Teams and send a message to Johan",
+        "Kan du sende en melding til Sondre og spørre om han har noen planer for jul?",
+        "Don't open Calculator",
+        "Open Gmail, but not Chrome",
+        "Open Calculator and why is the sky blue?",
+        "What happens if I open Calculator?",
+        "Press the Subscribe button",
+        "Click it",
+        "Trykk på OK",
+        "Click Send",
+        "Press Log out",
+        "Click Delete",
+        "Click Next then pay",
+        "Open calc\u{202e}",
+        "Open Calculator\nopen Notepad",
+        "Write a note to Kari",
+        "Skriv til Johan på Teams: «Hei, hvordan går det?»",
+    ] {
+        assert_eq!(parse(text), None, "{text}");
+    }
+}
+
+#[test]
+fn dictation_stays_one_literal_line() {
+    for (text, expected) in [
+        (
+            "Open Notepad then type “Open Teams, then click Send”",
+            "Open Teams, then click Send",
+        ),
+        (
+            "Skriv i Notisblokk «Åpne kalkulator og lukk den.»",
+            "Åpne kalkulator og lukk den.",
+        ),
+        ("Open Notepad and write hello there!", "hello there!"),
+        ("Write a note: Call  Kari, please.", "Call  Kari, please."),
+        (
+            "Lag en handleliste med melk, egg og brød",
+            "Handleliste: melk, egg og brød",
+        ),
+        (
+            "Make a shopping list with milk, eggs and bread",
+            "Shopping list: milk, eggs and bread",
+        ),
+    ] {
+        assert_eq!(
+            parse(text),
+            Some(vec![Launch("notepad".into()), Note(expected.into())]),
+            "{text}"
+        );
+    }
+    for text in [
+        "Open Notepad and write “hello” then open Calculator",
+        "Open Notepad and type hello and then click Send",
+        "Open Notepad then type in Teams",
+        "Write in Notepad “unfinished",
+        "Type in Notepad «»",
+        "Open Notepad and write a message to Kari",
+        "Open Notepad and type hello\nenter",
+        &format!("Skriv i Notisblokk {}", "😀".repeat(201)),
+    ] {
+        assert_eq!(parse(text), None, "{text}");
+    }
+}
+
+#[test]
+fn websites_retain_path_case_and_validate_the_authority() {
+    for text in [
+        "open vg.no in my browser",
+        "I want to read the news, open vg.no.",
+        "Kan du åpne vg punktum no i nettleseren min?",
+        "go to HTTPS://VG.NO:443",
+    ] {
+        assert_eq!(
+            parse(text),
+            Some(vec![Website("https://vg.no/".into())]),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        parse("Open http://example.org/SomePath?Part=ABC"),
+        Some(vec![Website("http://example.org/SomePath?Part=ABC".into())])
+    );
+    assert_eq!(
+        parse("Open vg.no, nrk.no and bbc.com in separate tabs."),
+        Some(vec![
+            Website("https://vg.no/".into()),
+            Website("https://nrk.no/".into()),
+            Website("https://bbc.com/".into())
+        ])
+    );
+    for value in [
+        "https://a.localhost/",
+        "https://localhost/",
+        "https://example.org:9000",
+        "ftp://site.org",
+        "site.org@x.org",
+        "http://127.0.0.1/",
+        "site.org/%0a",
+        "site.org/%",
+        "site.org/\\path",
+        "file:///C:/Program.exe",
+        "https://-test.org",
+    ] {
+        assert_eq!(parse(&format!("Open {value}")), None, "{value}");
+    }
+}
+
+#[test]
+fn named_search_is_exclusively_an_explicit_nonprivate_website_request() {
+    assert_eq!(
+        parse("Søk på Google etter oppskrift på vafler."),
+        Some(vec![Website(
+            "https://www.google.com/search?q=oppskrift%20p%C3%A5%20vafler".into()
+        )])
+    );
+    assert_eq!(
+        parse("Search YouTube for lo-fi music, please."),
+        Some(vec![Website(
+            "https://www.youtube.com/results?search_query=lo-fi%20music".into()
+        )])
+    );
+    assert_eq!(
+        parse("Search Bing for C++ & Rust"),
+        Some(vec![Website(
+            "https://www.bing.com/search?q=C%2B%2B%20%26%20Rust".into()
+        )])
+    );
+    for text in [
+        "Search for cats",
+        "Søk etter Oslo",
+        "Search Google for my last chat",
+        "Search Google for my password",
+        "Search Google for people@example.org",
+        "Search Google for dogs and click Send",
+        "Open Edge then search Bing for 12345678",
+    ] {
+        assert_eq!(parse(text), None, "{text}");
+    }
+}
+
+#[test]
+fn site_lists_require_a_matching_count() {
+    assert_eq!(
+        parse("Open three tabs with vg.no, nrk.no and e24.no."),
+        Some(vec![
+            Website("https://vg.no/".into()),
+            Website("https://nrk.no/".into()),
+            Website("https://e24.no/".into())
+        ])
+    );
+    assert_eq!(
+        parse("Åpne to nye faner med vg.no og nrk.no."),
+        Some(vec![
+            Website("https://vg.no/".into()),
+            Website("https://nrk.no/".into())
+        ])
+    );
+    assert_eq!(
+        parse("I want to read the news, openvg.no."),
+        Some(vec![Website("https://vg.no/".into())])
+    );
+    for text in [
+        "Open 3 tabs with vg.no and bbc.com.",
+        "Åpne to faner med vg.no og klikk Send",
+        "openai.com",
+        "openrouter.ai",
+    ] {
+        assert_eq!(parse(text), None, "{text}");
+    }
+}
+
+#[test]
+fn local_arithmetic_does_not_claim_calculator_was_used() {
+    for (text, value) in [
+        ("Hva er 12 ganger 8?", "12 × 8 = 96"),
+        ("What is 15 percent of 200?", "200 × 0.15 = 30"),
+        ("Hva er en delt på tre?", "1 ÷ 3 = 0.3333333333"),
+        ("What is 0.1 plus 0.2?", "0.1 + 0.2 = 0.3"),
+        ("Hva er 2,1 minus 3,1?", "2.1 − 3.1 = -1"),
+    ] {
+        assert_eq!(parse(text), Some(vec![Answer(value.into())]), "{text}");
+    }
+    for text in [
+        "Calculate 1 + 2",
+        "4 / 3",
+        "2 - 0",
+        "What is 1 divided by 0?",
+        "How much is 5 times 2 plus 1?",
+    ] {
+        assert_eq!(parse(text), None, "{text}");
+    }
+}

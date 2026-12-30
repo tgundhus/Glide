@@ -2,30 +2,28 @@ use crate::{Failure, Target, catalog, favorite, launch, require_unelevated};
 use regex::Regex;
 use serde::Deserialize;
 use std::sync::LazyLock;
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::{
     Foundation::{ERROR_SUCCESS, HANDLE, HWND},
     Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
     Storage::Packaging::Appx::{GetApplicationUserModelId, GetPackageFamilyName},
     System::Threading::{
-        AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
     UI::{
         Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, IsWindowEnabled, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-            SendInput, VIRTUAL_KEY,
+            INPUT, INPUT_0, INPUT_KEYBOARD, IsWindowEnabled, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+            KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
         },
         WindowsAndMessaging::{
-            FindWindowExW, GA_ROOTOWNER, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowInfo, MSG,
-            PM_NOREMOVE, PeekMessageW,
-            GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow,
-            ShowWindowAsync, WINDOWINFO, WS_CHILD, WS_EX_TOOLWINDOW,
+            FindWindowExW, GA_ROOTOWNER, GetAncestor, GetClassNameW, GetForegroundWindow,
+            GetWindowInfo, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, PM_NOREMOVE,
+            PeekMessageW, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+            WINDOWINFO, WS_CHILD, WS_EX_TOOLWINDOW,
         },
     },
-};
-use windows::Win32::Foundation::PROPERTYKEY;
-use windows::Win32::UI::Shell::PropertiesSystem::{
-    IPropertyStore, SHGetPropertyStoreForWindow,
 };
 use windows::core::{BSTR, GUID, Owned, PCWSTR, PWSTR, w};
 
@@ -317,8 +315,8 @@ pub(crate) fn focus(origin: &Target, target: &Target, app: App) -> Result<(), Fa
     }
     // SAFETY: Both processes remain pinned and the foreground origin was just rechecked.
     // Respect the OS foreground lock. The client separately verifies the resulting HWND/PID.
-    // SAFETY: The destination is the verified top-level window of the requested app.
     if unsafe { IsIconic(target.hwnd()) }.as_bool() {
+        // SAFETY: Restore only the verified top-level window of the requested app.
         let _ = unsafe { ShowWindowAsync(target.hwnd(), SW_RESTORE) };
     }
     if !bring_forward(target.hwnd()) {

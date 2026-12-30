@@ -123,8 +123,13 @@ pub(crate) fn write(target: &Target, label: &str, text: &str, append: bool) -> R
     if !empty(&before) {
         // Setting the value of a rich editor would flatten what is already in it, so only a plain edit box is added to.
         // SAFETY: The field was resolved on this thread.
-        let plain = unsafe { field.CurrentControlType() }.is_ok_and(|kind| kind == UIA_EditControlTypeId);
-        if !append || !plain || before.contains(['\n', '\r']) || before.encode_utf16().count() > 2000 {
+        let plain =
+            unsafe { field.CurrentControlType() }.is_ok_and(|kind| kind == UIA_EditControlTypeId);
+        if !append
+            || !plain
+            || before.contains(['\n', '\r'])
+            || before.encode_utf16().count() > 2000
+        {
             return Err(Failure::NoteOccupied);
         }
         text = joined(&before, &text);

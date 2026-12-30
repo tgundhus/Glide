@@ -1,0 +1,487 @@
+//! Opt-in, local ranking hints. Observations never supply executable targets.
+//! Stored display names and DNS hosts are only returned to explicit local queries.
+mod people;
+mod sites;
+mod stamp;
+mod store;
+mod watch;
+
+use crate::{
+    catalog::{self, Catalog, Target, windows_live::MemoryIndex},
+    profile::Profile,
+};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    sync::{
+        Arc, LazyLock, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+};
+
+const LIMIT: usize = 128;
+const DAY: u64 = 86400 * stamp::SECOND;
+const VISIT: u64 = 300 * stamp::SECOND;
+const LIFETIME: u64 = 30 * DAY;
+const ERROR: &str = "Couldn't load recent activity. Check the privacy settings.";
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+// Serialize publication with clearing and keep two independently opted-in snapshots.
+static CACHE: Mutex<[Option<Vec<Item>>; 2]> = Mutex::new([None, None]);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Rules {
+    anonymous: bool,
+    apps: bool,
+    recent: bool,
+}
+impl Rules {
+    fn read(p: &Value) -> Self {
+        let flag = |name: &str, default: bool| {
+            p.get(name)
+                .map_or(default, |f| f.as_bool().unwrap_or(false))
+        };
+        let anonymous = !p.is_object()
+            || p.get("AnonymousMode")
+                .is_some_and(|a| a.as_bool() != Some(false));
+        let context = !anonymous && flag("Context", true);
+        Self {
+            anonymous,
+            apps: context && flag("RememberApps", false),
+            recent: context && flag("RememberRecent", false),
+        }
+    }
+    fn allowed(self, apps: bool) -> bool {
+        if apps { self.apps } else { self.recent }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct Item {
+    app: String,
+    scope: String,
+    name: String,
+    count: u32,
+    #[serde(with = "stamp")]
+    seen: u64,
+}
+impl Item {
+    fn new(app: &str, scope: &str, name: &str, seen: u64) -> Self {
+        Self {
+            app: app.to_owned(),
+            scope: scope.to_ascii_uppercase(),
+            name: name.to_owned(),
+            count: 1,
+            seen,
+        }
+    }
+    fn valid(&self) -> bool {
+        static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"(?i)(?:^|[ .-])(?:(?:password|passord|token|secret|api[ -]?key|bearer|otp|credential|localhost)(?:[ .-]|$)|sk-)|[a-z0-9]{24}|\d{6}|\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap()
+        });
+        static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"(?i)password|passord|passkey|credential|authenticator|bitwarden|keepass|lastpass|vault|secret|token|privat|incognito|inkognito|api[ -]?key|bearer|localhost|\botp\b").unwrap()
+        });
+        static APP: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"^[\pL0-9][\pL\pM0-9]*(?:[ -][\pL0-9][\pL\pM0-9]*)*(?:\+{1,2}| \([\pL0-9]+\))?$",
+            )
+            .unwrap()
+        });
+        static PERSON: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^\pL[\pL\pM]*(?:[ '’\-]\pL[\pL\pM]*){0,6}$").unwrap());
+        if !(1..=10000).contains(&self.count)
+            || self.name.is_empty()
+            || self.name.len() > 1024
+            || SENSITIVE.is_match(&self.name)
+        {
+            return false;
+        }
+        let short = self.name.encode_utf16().count() <= 80;
+        match self.app.as_str() {
+            "app" => {
+                self.scope.is_empty()
+                    && short
+                    && APP.is_match(&self.name)
+                    && self.name.chars().any(char::is_alphabetic)
+                    && !PRIVATE.is_match(&self.name)
+                    && !MemoryIndex::restricted(&self.name)
+            }
+            "web" => self.scope.is_empty() && sites::domain(&self.name),
+            "teams" | "slack" | "mattermost" => {
+                self.scope.len() == 64
+                    && self.scope.bytes().all(|c| c.is_ascii_hexdigit())
+                    && short
+                    && PERSON.is_match(&self.name)
+            }
+            _ => false,
+        }
+    }
+    fn fresh(&self, now: u64) -> bool {
+        now.checked_sub(self.seen).is_some_and(|age| age < LIFETIME)
+    }
+    fn same(&self, other: &Self) -> bool {
+        self.app == other.app
+            && self.scope.eq_ignore_ascii_case(&other.scope)
+            && self.name.to_lowercase() == other.name.to_lowercase()
+    }
+    fn rank(&self, now: u64) -> f64 {
+        (1. + f64::from(self.count).log2())
+            / (1. + now.saturating_sub(self.seen) as f64 / (7 * DAY) as f64)
+    }
+}
+
+fn remember(items: &mut Vec<Item>, mut item: Item) -> bool {
+    let now = item.seen;
+    if !item.valid() {
+        return false;
+    }
+    if let Some(latest) = items.iter().find(|i| i.app == item.app)
+        && latest.same(&item)
+        && now.saturating_sub(latest.seen) < VISIT
+    {
+        return false;
+    }
+    if let Some(i) = items.iter().position(|i| i.same(&item)) {
+        let last = items.remove(i);
+        item.count = (last.count + u32::from(now.saturating_sub(last.seen) >= VISIT)).min(10000);
+    }
+    items.insert(0, item);
+    items.truncate(LIMIT);
+    true
+}
+
+// Recheck the stored flags before every background observation and again at
+// the atomic publication boundary. No profile or provider secret enters a job.
+fn enabled(apps: bool) -> bool {
+    Profile::read().is_ok_and(|p| Rules::read(&p.value).allowed(apps))
+}
+fn cached(
+    slot: &mut Option<Vec<Item>>,
+    apps: bool,
+    now: u64,
+    permitted: impl Fn() -> bool,
+) -> Result<&mut Vec<Item>, ()> {
+    if slot.is_none() {
+        let mut items = store::read(apps)?;
+        items.sort_by_key(|i| std::cmp::Reverse(i.seen));
+        *slot = Some(items);
+    }
+    let list = slot.as_mut().ok_or(())?;
+    let before = list.len();
+    list.retain(|i| i.fresh(now));
+    if before != list.len() {
+        store::write(apps, list, permitted)?;
+    }
+    Ok(list)
+}
+
+#[derive(Default)]
+struct Session {
+    index: RwLock<Arc<MemoryIndex>>,
+    observing: AtomicBool,
+}
+impl Session {
+    fn index(&self) -> Arc<MemoryIndex> {
+        self.index.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn record(&self, version: u64, app: &str, scope: &str, name: &str) {
+        let apps = app == "app";
+        let valid = || version == GENERATION.load(Ordering::Acquire) && enabled(apps);
+        let Ok(mut cache) = CACHE.lock() else {
+            return;
+        };
+        if !valid() {
+            return;
+        }
+        let slot = &mut cache[usize::from(apps)];
+        let now = stamp::now();
+        let Ok(items) = cached(slot, apps, now, valid) else {
+            *slot = None;
+            return;
+        };
+        if remember(items, Item::new(app, scope, name, now))
+            && store::write(apps, items, valid).is_err()
+        {
+            *slot = None;
+        }
+    }
+    fn app(&self, version: u64, target: &Target) {
+        if version == GENERATION.load(Ordering::Acquire)
+            && enabled(true)
+            && let Some(name) = self.index().display_name(target)
+        {
+            self.record(version, "app", "", &name);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Memory {
+    rules: Rules,
+    session: Arc<Session>,
+    watcher: Option<watch::Watcher>,
+}
+impl Memory {
+    pub fn configure(&mut self, profile: &Value) {
+        let next = Rules::read(profile);
+        if self.rules == next {
+            return;
+        }
+        self.watcher = None;
+        self.clear();
+        self.rules = next;
+        if self.rules.apps {
+            self.watcher = watch::start(self.session.clone());
+        }
+    }
+
+    // Publish from the indexing thread so opted-in foreground observations work
+    // even before the first command. A new settings session has its own index.
+    pub fn indexer(&self) -> impl FnOnce(&Catalog) + Send + 'static + use<> {
+        let target = self.rules.apps.then(|| Arc::downgrade(&self.session));
+        move |catalog| {
+            if let Some(session) = target.and_then(|target| target.upgrade()) {
+                let index = Arc::new(catalog.memory_index());
+                *session.index.write().unwrap_or_else(|e| e.into_inner()) = index;
+            }
+        }
+    }
+
+    // Only explicit user interactions reach the UIA reader. The event listener
+    // has no route to browser or chat metadata.
+    pub fn observe(&mut self, target: &Target) {
+        let rules = self.rules;
+        if (!rules.apps && !rules.recent)
+            || target.pid == 0
+            || target.pid == std::process::id()
+            || target.window == 0
+            || self.session.observing.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let session = self.session.clone();
+        let target = target.clone();
+        let version = GENERATION.load(Ordering::Acquire);
+        if thread::Builder::new()
+            .name("Glide active app".into())
+            .spawn(move || {
+                if rules.apps {
+                    session.app(version, &target);
+                }
+                if rules.recent
+                    && version == GENERATION.load(Ordering::Acquire)
+                    && enabled(false)
+                    && catalog::foreground().as_ref() == Some(&target)
+                {
+                    if let Some(domain) = sites::observe(&target) {
+                        session.record(version, "web", "", &domain);
+                    } else if let Some((app, scope, name)) = people::observe(&target) {
+                        session.record(version, &app, &scope, &name);
+                    }
+                }
+                session.observing.store(false, Ordering::Release);
+            })
+            .is_err()
+        {
+            self.session.observing.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn query(&mut self, text: &str) -> Option<String> {
+        let (app, frequent) = question(text)?;
+        let apps = app == "app";
+        if self.rules.anonymous {
+            return Some("Recent activity is paused in Anonymous mode.".into());
+        }
+        if !self.rules.allowed(apps) || !enabled(apps) {
+            return Some(
+                if apps {
+                    "Enable app history in Privacy."
+                } else {
+                    "Enable chat and site history in Privacy."
+                }
+                .into(),
+            );
+        }
+        let version = GENERATION.load(Ordering::Acquire);
+        let permitted = || version == GENERATION.load(Ordering::Acquire) && enabled(apps);
+        let Ok(mut cache) = CACHE.lock() else {
+            return Some(ERROR.into());
+        };
+        if !permitted() {
+            return Some("Recent activity is paused.".into());
+        }
+        let now = stamp::now();
+        let slot = &mut cache[usize::from(apps)];
+        let Ok(items) = cached(slot, apps, now, permitted) else {
+            *slot = None;
+            return Some(ERROR.into());
+        };
+        let index = self.session.index();
+        let mut found: Vec<_> = items
+            .iter()
+            .filter(|i| i.app == app && (!apps || index.contains(&i.name)))
+            .collect();
+        if frequent {
+            found.sort_by(|a, b| b.rank(now).total_cmp(&a.rank(now)));
+        }
+        let names = found
+            .iter()
+            .take(5)
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if !permitted() {
+            return Some("Recent activity is paused.".into());
+        }
+        Some(if names.is_empty() {
+            "No recent matches yet.".into()
+        } else {
+            names
+        })
+    }
+
+    // Pause or clear-session must never erase prior opt-ins or saved history.
+    pub fn clear(&mut self) {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut c) = CACHE.lock() {
+            *c = [None, None];
+        }
+    }
+    pub fn clear_saved() -> Result<(), String> {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+        let mut cache = CACHE.lock().map_err(|_| ERROR)?;
+        *cache = [None, None];
+        store::clear().map_err(|_| "Couldn't clear recent activity. Check file access.".into())
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        self.watcher = None;
+        self.clear();
+    }
+}
+
+fn question(text: &str) -> Option<(&'static str, bool)> {
+    static PEOPLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"^(?:hvem (?:snakket|pratet|chattet) jeg (?:sist )?med (?:på|i)|who did i (?:last )?(?:chat|talk) (?:to|with) (?:in|on)|recent contacts in|siste kontakter i) (teams|slack|mattermost)$").unwrap()
+    });
+    if text.len() > 180 || text.chars().any(char::is_control) {
+        return None;
+    }
+    let normalized = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    let phrase = normalized.strip_prefix("please ").unwrap_or(&normalized);
+    match phrase {
+        "recent apps"
+        | "show recent apps"
+        | "show my recent apps"
+        | "siste apper"
+        | "vis siste apper"
+        | "nylige apper"
+        | "vis nylige apper" => Some(("app", false)),
+        "frequent apps"
+        | "my usual apps"
+        | "most used apps"
+        | "show my most used apps"
+        | "mest brukte apper"
+        | "vis ofte brukte apper"
+        | "hvilke apper bruker jeg mest" => Some(("app", true)),
+        "vis siste nettsider"
+        | "recent sites"
+        | "recent websites"
+        | "show recent sites"
+        | "show recent websites"
+        | "vis nylige nettsider" => Some(("web", false)),
+        "frequent sites" | "most visited sites" | "vis ofte brukte nettsider" => {
+            Some(("web", true))
+        }
+        _ => match &PEOPLE.captures(phrase)?[1] {
+            "teams" => Some(("teams", false)),
+            "slack" => Some(("slack", false)),
+            "mattermost" => Some(("mattermost", false)),
+            _ => None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn consent_is_independent_and_fail_closed() {
+        let p = json!({"RememberApps":true});
+        assert!(Rules::read(&p).apps && !Rules::read(&p).recent);
+        for flag in ["AnonymousMode", "Context"] {
+            let mut profile = json!({"RememberApps":true,"RememberRecent":true});
+            profile[flag] = json!(flag == "AnonymousMode");
+            assert!(!Rules::read(&profile).apps && !Rules::read(&profile).recent);
+        }
+        assert!(!Rules::read(&json!({"RememberApps":true,"AnonymousMode":null})).apps);
+        assert!(!Rules::read(&json!({})).apps);
+    }
+    #[test]
+    fn never_save_an_address_a_title_or_a_secret() {
+        let digest = "B".repeat(64);
+        for (category, text) in [
+            ("web", "a.example.org/secret"),
+            ("web", "intranet.local"),
+            ("app", "Password Manager"),
+            ("app", "Notes - draft.txt"),
+            ("teams", "First Last <person@example.org>"),
+        ] {
+            assert!(
+                !Item::new(
+                    category,
+                    if category == "teams" { &digest } else { "" },
+                    text,
+                    10
+                )
+                .valid()
+            );
+        }
+        assert!(Item::new("teams", &digest, "Åse Olsen", 1).valid());
+    }
+    #[test]
+    fn visit_coalescing_expiry_and_capacity() {
+        let mut entries = Vec::new();
+        assert!(remember(&mut entries, Item::new("app", "", "Notepad", 1)));
+        assert!(!remember(&mut entries, Item::new("app", "", "Notepad", 2)));
+        assert!(remember(
+            &mut entries,
+            Item::new("app", "", "Notepad", 1 + VISIT)
+        ));
+        assert_eq!(entries[0].count, 2);
+        assert!(!entries[0].fresh(1 + VISIT + LIFETIME));
+        assert!(!entries[0].fresh(VISIT));
+        for i in 0..LIMIT + 5 {
+            remember(
+                &mut entries,
+                Item::new(
+                    "web",
+                    "",
+                    &format!("site{i}.demo.org"),
+                    2 + VISIT + i as u64,
+                ),
+            );
+        }
+        assert_eq!(entries.len(), LIMIT);
+    }
+    #[test]
+    fn exact_local_commands_only() {
+        assert_eq!(question("Vis nylige apper."), Some(("app", false)));
+        assert_eq!(
+            question("Who did I chat with on Teams?"),
+            Some(("teams", false))
+        );
+        assert_eq!(question("show recent sites"), Some(("web", false)));
+        assert_eq!(question("Write a note saying show recent sites"), None);
+    }
+}

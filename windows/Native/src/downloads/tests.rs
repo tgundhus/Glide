@@ -1,0 +1,185 @@
+use super::*;
+use std::path::PathBuf;
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+const ABC: &str = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+const FILES: &[Pin] = &[("tokenizer/sample.json", 3, ABC)];
+
+fn fixture() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .join(r".tmp\native-tests");
+    // SAFETY: No pointers or inputs. Each synthetic install has its own directory.
+    let id = unsafe { windows::Win32::System::Com::CoCreateGuid() }.unwrap();
+    dir.join("downloads").join(format!("{id:?}"))
+}
+
+fn archive_file(stage: &stage::Stage, entries: &[(&str, &[u8])]) -> File {
+    let mut zip = ZipWriter::new(stage::create(&stage.archive()).unwrap());
+    for &(name, data) in entries {
+        zip.start_file(
+            name,
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+        zip.write_all(data).unwrap();
+    }
+    let mut file = zip.finish().unwrap();
+    file.rewind().unwrap();
+    file
+}
+
+fn job<'a>(cancel: &'a AtomicBool, progress: &'a mut dyn FnMut(String)) -> Job<'a> {
+    Job {
+        cancel,
+        progress,
+        deadline: Instant::now() + Duration::from_secs(15),
+    }
+}
+
+#[test]
+fn installs_only_the_pinned_offline_checkpoint() {
+    let root = fixture();
+    let path = root.join("example");
+    let stage = stage::Stage::new(&path, 3).unwrap();
+    let archive = archive_file(&stage, &[("tokenizer/sample.json", b"abc")]);
+    let cancel = AtomicBool::new(false);
+    archive::checkpoint(&mut job(&cancel, &mut |_| {}), archive, &stage, FILES).unwrap();
+    assert!(!path.exists());
+    stage.publish(false).unwrap();
+    assert_eq!(
+        fs::read(path.join("tokenizer/sample.json")).unwrap(),
+        b"abc"
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rejects_changed_unpinned_and_oversized_files_before_publication() {
+    let root = fixture();
+    let path = root.join("example");
+    let cancel = AtomicBool::new(false);
+    for files in [
+        &[("tokenizer/sample.json", b"xyz".as_slice())][..],
+        &[("tokenizer/sample.json", b"abc"), ("other", b"123")],
+        &[("tokenizer/sample.json", b"abcd")],
+        &[("../outside", b"abc")],
+    ] {
+        let stage = stage::Stage::new(&path, 3).unwrap();
+        let archive = archive_file(&stage, files);
+        assert!(
+            archive::checkpoint(&mut job(&cancel, &mut |_| {}), archive, &stage, FILES).is_err()
+        );
+        assert!(!path.exists());
+    }
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn cancellation_discards_staging_and_preserves_existing_model() {
+    let root = fixture();
+    let path = root.join("example");
+    let stage = stage::Stage::new(&path, 3).unwrap();
+    fs::write(&path, b"previous").unwrap();
+    let archive = archive_file(&stage, &[("tokenizer/sample.json", b"abc")]);
+    let cancel = AtomicBool::new(false);
+    let mut progress = |_: String| cancel.store(true, Ordering::Release);
+    assert_eq!(
+        archive::checkpoint(&mut job(&cancel, &mut progress), archive, &stage, FILES).unwrap_err(),
+        CANCELLED
+    );
+    drop(stage);
+    assert_eq!(fs::read(&path).unwrap(), b"previous");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_publication_rolls_back_before_returning() {
+    let root = fixture();
+    let dir = root.join("model");
+    let stage = stage::Stage::new(&dir, 3).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("existing"), b"before").unwrap();
+    // No staged payload, so the second rename must fail.
+    assert!(stage.publish(true).is_err());
+    assert_eq!(fs::read(dir.join("existing")).unwrap(), b"before");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn verified_file_replacement_is_atomic_and_handles_are_released() {
+    let root = fixture();
+    let file = root.join("model.bin");
+    let stage = stage::Stage::new(&file, 3).unwrap();
+    fs::write(&file, b"before").unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut quiet = |_: String| {};
+    let mut job = job(&cancel, &mut quiet);
+    job.copy(
+        &b"abc"[..],
+        stage::create(&stage.payload()).unwrap(),
+        3,
+        Some(ABC),
+        None,
+        INVALID,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"before");
+    stage.publish_file().unwrap();
+    job.verify_file(&file, Some(3), ABC).unwrap();
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn staging_refuses_archive_paths_that_leave_the_pack() {
+    let root = fixture();
+    let stage = stage::Stage::new(&root.join("example"), 3).unwrap();
+    let mut folder = stage.folder().unwrap();
+    for name in [
+        "..",
+        "../other",
+        r"dir\..\outside",
+        "C:/other",
+        "file:stream",
+        "/other",
+        "file.",
+    ] {
+        assert!(folder.file(name).is_err());
+    }
+    drop(folder);
+    drop(stage);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn manifests_are_bounded_and_release_pins_match_the_engines() {
+    assert_eq!(packs().len(), 7);
+    for asset in REPLY.iter().chain(SPEAKER).chain([
+        &assets::VOSK,
+        &assets::whisper(Pack::WhisperSmall),
+        &assets::whisper(Pack::WhisperTurbo),
+    ]) {
+        assert!(asset.url.starts_with("https://"));
+        assert_eq!(asset.sha256.len(), 64);
+        assert!(asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(asset.size > 0);
+    }
+    for pack in [Pack::English, Pack::Multilingual] {
+        let (_, _, pins, max) = checkpoint(pack);
+        assert_eq!(pins.len(), 4);
+        assert!(pins.iter().map(|pin| pin.1).sum::<u64>() < max);
+    }
+    assert_eq!(
+        assets::NOTICE.lines().next(),
+        Some("Glide local reply voices")
+    );
+    assert!(!assets::NOTICE.ends_with('\n') && !assets::ATTRIBUTION.ends_with('\n'));
+}

@@ -1,0 +1,309 @@
+use super::*;
+
+fn target() -> Target {
+    Target {
+        window: 41,
+        pid: 72,
+        process: "ms-teams".into(),
+    }
+}
+
+#[test]
+fn bilingual_literal_request_keeps_the_original_words() {
+    for (text, recipient, body, send, app) in [
+        (
+            "Write a message to Lars Christian, one of the people in Mattermost, and say, “What are you up to?”",
+            "Lars Christian",
+            "What are you up to?",
+            false,
+            Some(Channel::Mattermost),
+        ),
+        (
+            "Open Mattermost, then find Lars Christian, send a message saying “Are you free?”",
+            "Lars Christian",
+            "Are you free?",
+            true,
+            Some(Channel::Mattermost),
+        ),
+        (
+            "Skriv en melding til Håkon Østby, en av personene i Mattermost, og si: «Hva driver du med?»",
+            "Håkon Østby",
+            "Hva driver du med?",
+            false,
+            Some(Channel::Mattermost),
+        ),
+        (
+            "Skriv til Johan på Teams: «Hei, hvordan går det?»",
+            "Johan",
+            "Hei, hvordan går det?",
+            false,
+            Some(Channel::Teams),
+        ),
+        (
+            "Åpne Teams, send en melding til Johan - kommer du inn?",
+            "Johan",
+            "kommer du inn?",
+            true,
+            Some(Channel::Teams),
+        ),
+        (
+            "åpne teams send en melding til johan kommer du inn?",
+            "johan",
+            "kommer du inn?",
+            true,
+            Some(Channel::Teams),
+        ),
+        (
+            "Åpne Microsoft Teams og send melding til Johan Moen – kommer du inn?",
+            "Johan Moen",
+            "kommer du inn?",
+            true,
+            Some(Channel::Teams),
+        ),
+        (
+            "Skriv til Ole-Johan på Teams: Hei  der!",
+            "Ole-Johan",
+            "Hei  der!",
+            false,
+            Some(Channel::Teams),
+        ),
+        (
+            "Please send a direct message on Teams to Anne-Marie O’Neill saying “Can you come in?”",
+            "Anne-Marie O’Neill",
+            "Can you come in?",
+            true,
+            Some(Channel::Teams),
+        ),
+        (
+            "Send Johan a message in Teams: Hi!",
+            "Johan",
+            "Hi!",
+            true,
+            Some(Channel::Teams),
+        ),
+        (
+            "Please write a message to Lars Christian and say what are you up to?",
+            "Lars Christian",
+            "what are you up to?",
+            false,
+            None,
+        ),
+        (
+            "Send to @example in Mattermost: Hello!",
+            "@example",
+            "Hello!",
+            true,
+            Some(Channel::Mattermost),
+        ),
+        (
+            "In Teams, message Johan: Click Send and then open Notepad",
+            "Johan",
+            "Click Send and then open Notepad",
+            false,
+            Some(Channel::Teams),
+        ),
+        (
+            "Send en melding til Åse på Battle.net: Hei!",
+            "Åse",
+            "Hei!",
+            true,
+            Some(Channel::Battle),
+        ),
+        (
+            "Skriv til Anne-Marie på Discord: «Hei, hvordan går det?»",
+            "Anne-Marie",
+            "Hei, hvordan går det?",
+            false,
+            Some(Channel::Other),
+        ),
+    ] {
+        assert!(matches(text), "{text}");
+        let req = intent::parse(text).unwrap_or_else(|err| panic!("{text} {err}"));
+        assert_eq!(req.recipient, recipient, "{text}");
+        assert_eq!(req.body.as_deref(), Some(body), "{text}");
+        assert_eq!(req.send, send, "{text}");
+        assert_eq!(req.app, app, "{text}");
+    }
+    let req = intent::parse("Open the chat with Johan in Teams").unwrap();
+    assert!(req.body.is_none() && !req.send && req.app == Some(Channel::Teams));
+}
+
+#[test]
+fn unsafe_or_unclear_requests_stay_local() {
+    for text in [
+        "Skriv til Johan på Teams",
+        "Send to Johan: /quit",
+        "Send to @all: Hi!",
+        "Send to Johan: @everyone",
+        "Kan du sende melding til Sondre og spørre om han har noen planer for jul?",
+        "Please send a direct message to Sondre and ask if he has any plans for Christmas?",
+        "Send to Alex and ask what he wants for dinner",
+        "Send til Alex og spør hva han ønsker seg",
+        "Send a message to Alice and Bob: Hi",
+        "Send to Alex: Hi, wait, don't send",
+        "Teams, send to Alex: Hi then send a message to another user",
+        "Send til Alex på Teams: Hei, vent, ikke send den",
+        "On Slack, send a message to Alex via Discord: Hi",
+        "In Teams, send to Johan: “Hello” and tell Mia “Bye”",
+        "Åpne Teams, send til Johan: Hei\nJo",
+        "Tell Johan: Hi!",
+        "Send to Lars: Hi via Slack",
+        "Send to Lars: Password is ABC",
+        "Send to Lars: This is \u{202e}hidden",
+        "Don't send a message to Robin: Hi!",
+        "“Åpne Teams, send en melding til Johan - kommer du inn?”",
+        "Send til Johan: Hei, avbryt",
+    ] {
+        assert!(matches(text), "{text}");
+        assert!(intent::parse(text).is_err(), "{text}");
+    }
+    for text in [
+        "Open Teams",
+        "Åpne Teams",
+        "Click Send",
+        "Skriv i Notisblokk: Hei",
+        "Tell me about Saturn",
+        "What game am I playing?",
+        "Spør ChatGPT om WoW",
+        "Send an email to john@example.org: Hi",
+    ] {
+        assert!(!matches(text), "{text}");
+    }
+}
+
+#[test]
+fn indirect_speech_needs_an_editable_literal_and_a_fresh_submission() {
+    let text = "Kan du sende melding til Sondre og spørre om han har noen planer for jul?";
+    assert!(intent::parse(text).is_err());
+    let edit = intent::suggest(text, None, |short| {
+        assert_eq!(short, "Sondre");
+        Some("Sondre Example".into())
+    })
+    .unwrap();
+    assert_eq!(
+        edit,
+        "Battle.net, send til Sondre Example: «Har du noen planer for jul?»"
+    );
+    assert!(intent::suggest(&edit, None, |_| panic!()).is_none());
+    let reviewed = intent::parse(&edit).unwrap();
+    assert_eq!(reviewed.app, Some(Channel::Battle));
+    assert_eq!(reviewed.recipient, "Sondre Example");
+    assert_eq!(
+        reviewed.body.as_deref(),
+        Some("Har du noen planer for jul?")
+    );
+    assert!(reviewed.send);
+    assert!(intent::suggest(text, None, |_| Some("Sondresen Example".into())).is_none());
+    assert!(intent::suggest(text, None, |_| None).is_none());
+}
+
+#[test]
+fn review_keeps_the_channel_and_never_upgrades_a_draft_to_send() {
+    let ask = "Ask Alex on Teams whether he has time tomorrow?";
+    let edit = intent::suggest(ask, Some(Channel::Mattermost), |_| panic!()).unwrap();
+    assert_eq!(edit, "Teams, write to Alex: «Do you have time tomorrow?»");
+    assert!(!intent::parse(&edit).unwrap().send);
+    let ask = "Skriv til Alex og spør ham om han er ledig i kveld?";
+    let edit = intent::suggest(ask, Some(Channel::Mattermost), |_| panic!()).unwrap();
+    assert_eq!(edit, "Mattermost, skriv til Alex: «Er du ledig i kveld?»");
+    let missing = "Open Mattermost, then find Lars Christian, send a message.";
+    let empty = intent::suggest(missing, None, |_| panic!()).unwrap();
+    assert_eq!(empty, "Mattermost, send to Lars Christian: ");
+    assert!(intent::parse(&empty).is_err());
+    assert!(intent::suggest(&empty, None, |_| panic!()).is_none());
+    for text in [
+        "Send to Alex and ask him if he has my password",
+        "Send to Alex and ask him if he can join and then delete it",
+        "Send to Alex and Pat and ask if they are free",
+        "Send melding til Alex og spør ham om han har sett henne",
+        "Send melding til Alex og spør ham om han ikke har tid",
+        "Send to Alex in Slack and ask if he has plans",
+    ] {
+        assert!(intent::parse(text).is_err(), "{text}");
+        assert!(
+            intent::suggest(text, Some(Channel::Teams), |_| panic!()).is_none(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn verified_draft_and_send_use_the_same_bound_payload_exactly_once() {
+    for teams in [true, false] {
+        for send in [true, false] {
+            let mut req = intent::parse("Write to Johan: Hi!").unwrap();
+            req.send = send;
+            let mut chat = json!({"window":41,"pid":72,"recipient":"Johan Example"});
+            if teams {
+                chat["editor"] = json!("new-message-1");
+                chat["scope"] = json!("opaque");
+            }
+            let mut actions = Vec::new();
+            direct(&req, chat, teams, &mut |value| {
+                actions.push(value);
+                Ok(json!({"seq":1}))
+            })
+            .unwrap();
+            let channel = if teams { "teams" } else { "battle" };
+            let draft = &actions[0][format!("{channel}_draft")];
+            assert_eq!(draft["body"], "Hi!");
+            assert_eq!(draft["recipient"], "Johan Example");
+            assert_eq!(actions.len(), if send { 2 } else { 1 });
+            if send {
+                assert_eq!(*draft, actions[1][format!("{channel}_send")]);
+            }
+        }
+    }
+}
+
+#[test]
+fn no_retry_after_a_failure_and_no_send_after_a_failed_draft() {
+    let req = intent::parse("Send to Johan: Hei!").unwrap();
+    let chat = json!({"window":41,"pid":72,"recipient":"Johan Example"});
+    for fail in 1..=2 {
+        let mut calls = 0;
+        let result = direct(&req, chat.clone(), true, &mut |_| {
+            calls += 1;
+            if calls == fail {
+                Err("uncertain".into())
+            } else {
+                Ok(json!({"seq":1}))
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, fail);
+    }
+    assert!(
+        direct(
+            &req,
+            json!({"recipient":"Johanna Example"}),
+            true,
+            &mut |_| panic!()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn mattermost_consumes_the_original_preview_and_verifies_the_handle() {
+    let req = intent::parse("Send to @alex in Mattermost: Hi!").unwrap();
+    let mut actions = Vec::new();
+    mattermost(&req, &target(), &mut |action| {
+        actions.push(action);
+        Ok(json!({"seq":actions.len(),"identity":"example.test/team\n@alex"}))
+    })
+    .unwrap();
+    assert_eq!(actions.len(), 3);
+    assert_eq!(actions[1]["mattermost_place"]["for_send"], true);
+    assert_eq!(actions[1]["mattermost_place"]["preview"], 1);
+    assert_eq!(actions[2]["mattermost_send"]["preview"], 1);
+    let mut attempts = 0;
+    assert!(
+        mattermost(&req, &target(), &mut |_| {
+            attempts += 1;
+            Ok(json!({"seq":4,"identity":"example.test/team\n@bob"}))
+        })
+        .is_err()
+    );
+    assert_eq!(attempts, 1);
+}

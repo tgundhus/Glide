@@ -196,11 +196,28 @@ mod tests {
     #[test]
     fn any_plain_visible_name_is_eligible() {
         let bounds = [-120, -300, -80, -284];
-        for label in ["Search", "ZOOM IN", "Delete", "Send (Ctrl-Enter)", "Søk", "Lagre som…"] {
+        for label in [
+            "Search",
+            "ZOOM IN",
+            "Delete",
+            "Send (Ctrl-Enter)",
+            "Søk",
+            "Lagre som…",
+        ] {
             assert_eq!(clickable_label(label, bounds).ok().as_deref(), Some(label));
         }
-        for label in ["", "Settings ", " Settings", "New tab\0", "Hidden\u{202e}label", &"x".repeat(101)] {
-            assert!(matches!(clickable_label(label, bounds), Err(Failure::Denied)));
+        for label in [
+            "",
+            "Settings ",
+            " Settings",
+            "New tab\0",
+            "Hidden\u{202e}label",
+            &"x".repeat(101),
+        ] {
+            assert!(matches!(
+                clickable_label(label, bounds),
+                Err(Failure::Denied)
+            ));
         }
     }
 

@@ -1,0 +1,722 @@
+//! Local spoken answers. Only the isolated reply worker sees the text. The host
+//! controls playback, so stopping speech never has to wait for a model load.
+use crate::{
+    executor,
+    synth::{Language, MAX_AUDIO, MAX_BYTES, MAX_UNITS, RATE},
+};
+use regex::Regex;
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{Read, Write},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Condvar, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Media::Audio::*,
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    },
+    System::Threading::CREATE_NO_WINDOW,
+};
+
+const POLL: Duration = Duration::from_millis(8);
+const RENDER_TIMEOUT: Duration = Duration::from_secs(12);
+const IDLE: Duration = Duration::from_secs(120);
+
+// Keep ReplyLanguage's whole-word rules. Quoted labels and URLs often use
+// another language and the spelling of a person's name isn't a language hint.
+fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
+    use Language::*;
+    static WORDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"«[^«»]*»|“[^“”]*”|‘[^‘’]*’|"[^"]*"|\B'[^']*'\B|\x60[^\x60]*\x60|(?:https?://|\w+[.@]\w)\S*|windows hello\b|microsoft to do\b|(?P<word>\w+)"#).unwrap()
+    });
+    static NO: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+        "hva hvem hvor hvordan hvilken hvilket hvilke hvorfor når kva kven kor korleis kvifor forstår
+        jeg eg dere meg deg mitt ditt vil kunne skal blir dette ikke ikkje og eller til fra nå også
+        gjerne bare takk tusen hei heisann hjelp hjelpe hyggelig nei heter heiter klokken klokka datoen
+        kveld gjør gjøre gjere betyr svar svare svaret snakker snakke norsk engelsk forklare åpne opne
+        klart selvfølgelig sjølvsagt spørsmål ferdig åpnet finnes funnet skjermen
+        vennligst vær snill velg avbryt stopp tilbake tillbake frem fram neste forrige fane fanen
+        opp ned oppover nedover inn ut litt rull skroll oppdater siden søk vis skriv sjekk
+        hallo ja dag morgen kan du vi min din er var har det den med på så".split_whitespace().collect()
+    });
+    static EN: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+        "what who where how which why when whose can could would should will do does did have has
+        you your my me we this that these those the it is are not and or with from to
+        please thanks thank hello hi hey help welcome yes sure today means answer speak try use english
+        good morning evening ready absolutely question select show find search write check
+        stop cancel back forward next previous tab page up down out little reload refresh switch
+        done opened selected buttons visible in was am".split_whitespace().collect()
+    });
+    let mut score = 0i32;
+    for caps in WORDS.captures_iter(&text.trim().to_lowercase()) {
+        let Some(word) = caps.name("word") else {
+            continue;
+        };
+        if word.start() == 0 {
+            match word.as_str() {
+                "åpne" | "opne" | "bytt" | "pek" | "klikk" | "trykk" | "forklar" => {
+                    return Some(Norwegian);
+                }
+                "open" | "launch" | "go" | "point" | "click" | "press" | "explain" => {
+                    return Some(English);
+                }
+                _ => {}
+            }
+        }
+        score += i32::from(NO.contains(word.as_str())) - i32::from(EN.contains(word.as_str()));
+    }
+    match score {
+        1.. => Some(Norwegian),
+        ..0 => Some(English),
+        0 => fallback,
+    }
+}
+
+// Prefer the language actually written in the answer. Numbers, product names
+// and short replies often have no language signal, so keep Whisper's decision
+// with the individual question instead of inferring it from the previous one.
+fn reply_language(question: &str, answer: &str, detected: Option<Language>) -> Option<Language> {
+    language(answer, None)
+        .or(detected)
+        .or_else(|| language(question, None))
+}
+
+// The worker accepts at most 240 UTF-16 code units per phrase. Prefer a
+// sentence boundary, then a space, and never cut a surrogate pair.
+fn phrases(text: &str) -> Vec<String> {
+    static PLAIN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\p{Cc}\p{Cf}<>\[\]*_\x60]").unwrap());
+    let cleaned = PLAIN
+        .replace_all(text, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut rest = cleaned.as_str();
+    let mut parts = Vec::new();
+    while !rest.is_empty() {
+        let mut end = rest.len();
+        let mut space = None;
+        let mut units = 0;
+        for (i, c) in rest.char_indices() {
+            if units + c.len_utf16() > 230 {
+                end = if c == ' ' { i } else { space.unwrap_or(i) };
+                break;
+            }
+            if c == ' ' {
+                space = Some(i);
+            }
+            if (matches!(c, '.' | '!' | '?') || units > 80 && matches!(c, ',' | ';'))
+                && rest.as_bytes().get(i + 1) == Some(&b' ')
+            {
+                end = i + 1;
+                break;
+            }
+            units += c.len_utf16();
+        }
+        let part = &rest[..end];
+        if part.chars().any(char::is_alphanumeric) {
+            parts.push(part.to_owned());
+        }
+        rest = rest[end..].trim_start();
+    }
+    parts
+}
+
+struct Job {
+    _resume: Option<Resume>,
+    dir: PathBuf,
+    language: Language,
+    answer: String,
+    cancel: Arc<AtomicBool>,
+}
+
+// Keep one input stream open, muted from queueing through the last audio buffer.
+// Every exit path, including a failed synthesis or a replaced job, releases it.
+struct Resume(crate::voice::Gate);
+impl Drop for Resume {
+    fn drop(&mut self) {
+        self.0.pause(false);
+    }
+}
+
+#[derive(Default)]
+struct Playback {
+    active: Mutex<bool>,
+    quiet: Condvar,
+}
+
+#[derive(Default)]
+pub struct Speaker {
+    pub gate: Option<crate::voice::Gate>,
+    // Only the newest request can wait behind an interrupted one.
+    pending: Arc<Mutex<Option<Job>>>,
+    wake: Option<SyncSender<()>>,
+    cancel: Option<Arc<AtomicBool>>,
+    playback: Arc<Playback>,
+}
+
+impl Speaker {
+    pub fn stop(&mut self) {
+        self.interrupt();
+        // A new microphone command must not capture the end of Glide's
+        // reply. Wait only for an active device, never a model or a pipe.
+        if let Ok(active) = self.playback.active.lock()
+            && *active
+        {
+            let _ = self.playback.quiet.wait_timeout_while(
+                active,
+                Duration::from_millis(48),
+                |playing| *playing,
+            );
+        }
+    }
+
+    fn interrupt(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.take();
+        }
+    }
+
+    pub fn speak(&mut self, dir: &Path, question: &str, answer: &str, detected: Option<Language>) {
+        self.interrupt();
+        if !dir.is_absolute()
+            || question.len() > 4 * 4096
+            || answer.len() > 4 * 4096
+            || answer.trim().is_empty()
+        {
+            return;
+        }
+        let Some(language) = reply_language(question, answer, detected) else {
+            return;
+        };
+        if self.wake.is_none() {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let pending = self.pending.clone();
+            let playback = self.playback.clone();
+            if thread::Builder::new()
+                .name("glide-speech".into())
+                .spawn(move || run(rx, pending, playback))
+                .is_err()
+            {
+                return;
+            }
+            self.wake = Some(tx);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let Ok(mut slot) = self.pending.lock() else {
+            return;
+        };
+        *slot = Some(Job {
+            _resume: self.gate.clone().map(|gate| {
+                gate.pause(true);
+                Resume(gate)
+            }),
+            dir: dir.to_owned(),
+            language,
+            answer: answer.to_owned(),
+            cancel: cancel.clone(),
+        });
+        self.cancel = Some(cancel);
+        // A full channel means the next wake-up is already guaranteed.
+        if let Some(tx) = &self.wake
+            && let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(())
+        {
+            self.wake = None;
+            slot.take();
+        }
+    }
+}
+
+impl Drop for Speaker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run(rx: Receiver<()>, pending: Arc<Mutex<Option<Job>>>, playback: Arc<Playback>) {
+    let mut engine: Option<Engine> = None;
+    loop {
+        match rx.recv_timeout(IDLE) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                engine = None;
+                continue;
+            }
+        }
+        let Some(job) = pending.lock().ok().and_then(|mut slot| slot.take()) else {
+            continue;
+        };
+        let parts = phrases(&job.answer);
+        if parts.is_empty() || job.cancel.load(Ordering::Acquire) {
+            continue;
+        }
+        if !engine
+            .as_mut()
+            .is_some_and(|e| e.dir == job.dir && matches!(e.child.try_wait(), Ok(None)))
+        {
+            engine = Engine::open(&job.dir);
+        }
+        if let Some(worker) = &engine
+            && worker
+                .play(job.language, parts, &job.cancel, &playback)
+                .is_none()
+        {
+            // A cancelled or broken exchange must never feed the next answer.
+            engine = None;
+        }
+    }
+}
+
+// The Rust worker reads a language byte, a little-endian UTF-8 byte count
+// and a phrase. It returns a byte count and mono 16-bit PCM, never a file.
+fn exchange(
+    writer: &mut impl Write,
+    reader: &mut impl Read,
+    lang: Language,
+    text: &str,
+) -> Option<Vec<u8>> {
+    if text.is_empty() || text.len() > MAX_BYTES || text.encode_utf16().count() > MAX_UNITS {
+        return None;
+    }
+    let mut packet = Vec::with_capacity(5 + text.len());
+    packet.push(lang as u8);
+    packet.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    packet.extend_from_slice(text.as_bytes());
+    writer.write_all(&packet).ok()?;
+    writer.flush().ok()?;
+    let mut header = [0; 4];
+    reader.read_exact(&mut header).ok()?;
+    let size = u32::from_le_bytes(header) as usize;
+    if !(2..=MAX_AUDIO).contains(&size) || !size.is_multiple_of(2) {
+        return None;
+    }
+    let mut pcm = vec![0; size];
+    reader.read_exact(&mut pcm).ok()?;
+    Some(pcm)
+}
+
+fn receive(audio: &Receiver<Vec<u8>>, cancel: &AtomicBool, deadline: Instant) -> Option<Vec<u8>> {
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() || cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        match audio.recv_timeout(remaining.min(POLL)) {
+            Ok(pcm) if !cancel.load(Ordering::Acquire) && Instant::now() < deadline => {
+                return Some(pcm);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            _ => return None,
+        }
+    }
+}
+
+struct Engine {
+    dir: PathBuf,
+    child: Child,
+    _image: File,
+    requests: SyncSender<(Language, String)>,
+    audio: Receiver<Vec<u8>>,
+}
+
+impl Engine {
+    fn open(dir: &Path) -> Option<Self> {
+        let pack = dir.join("models/replies/v1");
+        let pack = if pack.is_dir() {
+            pack
+        } else {
+            crate::veya::local_app_data()?.join("Clicky/models/replies/v1")
+        };
+        // Cheap negative check only. The child verifies and locks the entire pack.
+        if !pack.join("espeak-ng.dll").is_file() {
+            return None;
+        }
+        // Relaunch this native image only. No executable is selected by the
+        // pack or by the runtime directory. Keep the image pinned.
+        let app = std::env::current_exe().ok()?;
+        if !app.is_absolute() || app.parent()?.join("runtime") != dir {
+            return None;
+        }
+        let image = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&app)
+            .ok()?;
+        let metadata = image.metadata().ok()?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+        let system = executor::system_directory().ok()?;
+        let windows = system.parent()?;
+        let mut command = Command::new(&app);
+        command
+            .arg("--reply-engine")
+            .current_dir(&system)
+            .creation_flags(CREATE_NO_WINDOW)
+            .env_clear()
+            .env("PATH", &system)
+            .env("SystemRoot", windows)
+            .env("WINDIR", windows)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for key in ["USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let (requests, input) = mpsc::sync_channel::<(Language, String)>(1);
+        let (output, audio) = mpsc::sync_channel(1);
+        let mut engine = Self {
+            dir: dir.to_owned(),
+            child: command.spawn().ok()?,
+            _image: image,
+            requests,
+            audio,
+        };
+        let mut writer = engine.child.stdin.take()?;
+        let mut reader = engine.child.stdout.take()?;
+        // Blocking pipe I/O never owns the child. The coordinator can terminate
+        // it on timeout even if a read or write is still pending.
+        thread::Builder::new()
+            .name("glide-synthesis".into())
+            .spawn(move || {
+                while let Ok((lang, phrase)) = input.recv() {
+                    let Some(pcm) = exchange(&mut writer, &mut reader, lang, &phrase) else {
+                        break;
+                    };
+                    if output.send(pcm).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(engine)
+    }
+
+    fn play(
+        &self,
+        lang: Language,
+        parts: Vec<String>,
+        cancel: &AtomicBool,
+        playback: &Playback,
+    ) -> Option<()> {
+        let mut player = None;
+        for part in parts {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            // Render at most one phrase ahead while WinMM plays the previous one.
+            self.requests.try_send((lang, part)).ok()?;
+            let pcm = receive(&self.audio, cancel, Instant::now() + RENDER_TIMEOUT)?;
+            // Don't touch an audio device until the worker has returned valid PCM.
+            let output = match &mut player {
+                Some(output) => output,
+                None => player.insert(Player::open(playback, cancel)?),
+            };
+            output.finish(cancel)?;
+            output.start(pcm, cancel)?;
+        }
+        player?.finish(cancel)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+const HEADER: u32 = size_of::<WAVEHDR>() as u32;
+
+struct Buffer {
+    header: WAVEHDR,
+    pcm: Vec<u8>,
+}
+
+struct Player<'a> {
+    device: HWAVEOUT,
+    buffer: Option<*mut Buffer>,
+    deadline: Instant,
+    playback: &'a Playback,
+}
+
+impl<'a> Player<'a> {
+    fn open(playback: &'a Playback, cancel: &AtomicBool) -> Option<Self> {
+        let format = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM as u16,
+            nChannels: 1,
+            nSamplesPerSec: RATE,
+            nAvgBytesPerSec: RATE * 2,
+            nBlockAlign: 2,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        let mut device = std::ptr::null_mut();
+        // SAFETY: Valid out handle and PCM descriptor, no callback.
+        if unsafe { waveOutOpen(&mut device, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) } != 0 {
+            return None;
+        }
+        let player = Self {
+            device,
+            buffer: None,
+            deadline: Instant::now(),
+            playback,
+        };
+        // Serialize registration with stop. If cancellation won the race
+        // during device setup, no samples can be submitted afterwards.
+        let mut active = playback.active.lock().ok()?;
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        *active = true;
+        Some(player)
+    }
+
+    fn start(&mut self, pcm: Vec<u8>, cancel: &AtomicBool) -> Option<()> {
+        if self.buffer.is_some() || cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        self.deadline =
+            Instant::now() + Duration::from_secs(2 + (pcm.len() as u64).div_ceil(2 * RATE as u64));
+        let mut slot = Box::new(Buffer {
+            header: WAVEHDR::default(),
+            pcm,
+        });
+        slot.header.lpData = slot.pcm.as_mut_ptr();
+        slot.header.dwBufferLength = slot.pcm.len() as u32;
+        let raw = Box::into_raw(slot);
+        // SAFETY: Both allocations stay at fixed addresses. No Rust references
+        // to submitted storage are formed until successful unprepare.
+        unsafe {
+            let header = &raw mut (*raw).header;
+            if waveOutPrepareHeader(self.device, header, HEADER) != 0 {
+                drop(Box::from_raw(raw));
+                return None;
+            }
+            self.buffer = Some(raw);
+            if cancel.load(Ordering::Acquire) || waveOutWrite(self.device, header, HEADER) != 0 {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn finish(&mut self, cancel: &AtomicBool) -> Option<()> {
+        while let Some(raw) = self.buffer {
+            if cancel.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+                return None;
+            }
+            // SAFETY: The buffer belongs to this device. WinMM will refuse
+            // unprepare while playing and releases ownership on success.
+            unsafe {
+                match waveOutUnprepareHeader(self.device, &raw mut (*raw).header, HEADER) {
+                    WAVERR_STILLPLAYING => thread::sleep(POLL),
+                    0 => {
+                        self.buffer = None;
+                        drop(Box::from_raw(raw));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+impl Drop for Player<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Only this thread owns the output device. Reset interrupts
+        // pending playback. Never free storage still held by a faulty driver.
+        unsafe {
+            if let Some(raw) = self.buffer.take() {
+                waveOutReset(self.device);
+                if waveOutUnprepareHeader(self.device, &raw mut (*raw).header, HEADER) == 0 {
+                    drop(Box::from_raw(raw));
+                }
+            }
+            waveOutClose(self.device);
+        }
+        if let Ok(mut active) = self.playback.active.lock() {
+            *active = false;
+            self.playback.quiet.notify_one();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Language::*;
+
+    #[test]
+    fn choose_the_spoken_language_and_ignore_quoted_controls_and_names() {
+        for text in [
+            "Hva kan jeg gjøre her?",
+            "Korleis kan eg byte fane?",
+            "Åpne New Tab",
+            "Hva betyr «How do I find the next page?»",
+            "Du kan velge “Open the next tab”.",
+            "Gå tillbake.",
+            "Hei! Can you help? Eg treng hjelp med dette.",
+            "Selvfølgelig!",
+            "Sjekk https://example.com/how-to/open",
+        ] {
+            assert_eq!(language(text, Some(English)), Some(Norwegian), "{text}");
+        }
+        for text in [
+            "Open Søk",
+            "What's the time in Brønnøysund?",
+            "Good morning!",
+            "Can you explain “hva kan jeg hjelpe deg med”?",
+            "The button is called «Åpne en ny fane».",
+        ] {
+            assert_eq!(language(text, Some(Norwegian)), Some(English), "{text}");
+        }
+        for text in [
+            "Microsoft Teams",
+            "Microsoft To Do",
+            "Windows Hello",
+            "Åse",
+            "https://example.com/how-to/open",
+        ] {
+            assert_eq!(language(text, None), None);
+        }
+        assert_eq!(
+            language("42.", language("Hva er svaret?", None)),
+            Some(Norwegian)
+        );
+        assert_eq!(
+            language("Good morning!", language("Hva er svaret?", None)),
+            Some(English)
+        );
+    }
+
+    #[test]
+    fn short_answers_use_this_utterances_recognized_language() {
+        assert_eq!(
+            reply_language("Microsoft Teams?", "42.", Some(Norwegian)),
+            Some(Norwegian)
+        );
+        assert_eq!(
+            reply_language("Microsoft Teams?", "42.", Some(English)),
+            Some(English)
+        );
+        assert_eq!(reply_language("Microsoft Teams?", "42.", None), None);
+        assert_eq!(
+            reply_language("Åpne kalenderen", "Good morning!", Some(Norwegian)),
+            Some(English)
+        );
+        assert_eq!(
+            reply_language("Open Teams", "Jeg kan hjelpe.", Some(English)),
+            Some(Norwegian)
+        );
+    }
+
+    #[test]
+    fn phrase_boundaries_are_plain_text_and_utf16_bounded() {
+        let text = format!(
+            "{}🚀{} Nå er jeg klar. Good morning!",
+            "x".repeat(229),
+            "x".repeat(255)
+        );
+        let parts = phrases(&text);
+        assert!(
+            parts
+                .iter()
+                .all(|s| (1..=230).contains(&s.encode_utf16().count()))
+        );
+        assert_eq!(parts[0], "x".repeat(229));
+        assert!(parts[1].starts_with('🚀'));
+        assert_eq!(parts.last().unwrap(), "Good morning!");
+        assert_eq!(
+            phrases("[[en]] <audio>\nhei\u{1}\u{2066}"),
+            ["en audio hei"]
+        );
+        assert_eq!(
+            phrases("Det er 2.5 timer. Hei!"),
+            ["Det er 2.5 timer.", "Hei!"]
+        );
+        assert!(phrases("... !!!").is_empty());
+    }
+
+    #[test]
+    fn binary_protocol_uses_utf8_bytes_and_rejects_invalid_pcm_sizes() {
+        let mut sent = Vec::new();
+        let mut frame = &[2, 0, 0, 0, 7, 8][..];
+        assert_eq!(
+            exchange(&mut sent, &mut frame, Norwegian, "På"),
+            Some(vec![7, 8])
+        );
+        assert_eq!(sent, [1, 3, 0, 0, 0, b'P', 0xc3, 0xa5]);
+        for len in [0, 1, 3, MAX_AUDIO as u32 + 2, u32::MAX] {
+            let bytes = len.to_le_bytes();
+            assert!(exchange(&mut Vec::new(), &mut bytes.as_slice(), English, "Hi").is_none());
+        }
+        assert!(exchange(&mut Vec::new(), &mut &[2, 0, 0, 0, 7][..], English, "Hi").is_none());
+        assert!(exchange(&mut Vec::new(), &mut &[0][..], English, "Hi").is_none());
+        let mut sent = Vec::new();
+        assert!(exchange(&mut sent, &mut &[0][..], English, &"🚀".repeat(121)).is_none());
+        assert!(sent.is_empty());
+    }
+
+    #[test]
+    fn never_play_a_cancelled_late_or_disconnected_response() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let cancel = AtomicBool::new(true);
+        tx.send(vec![0, 0]).unwrap();
+        assert!(receive(&rx, &cancel, Instant::now() + RENDER_TIMEOUT).is_none());
+        cancel.store(false, Ordering::Release);
+        assert!(receive(&rx, &cancel, Instant::now() - POLL).is_none());
+        assert_eq!(
+            receive(&rx, &cancel, Instant::now() + RENDER_TIMEOUT),
+            Some(vec![0, 0])
+        );
+        assert!(receive(&rx, &cancel, Instant::now() + Duration::from_millis(2)).is_none());
+        drop(tx);
+        assert!(receive(&rx, &cancel, Instant::now() + RENDER_TIMEOUT).is_none());
+    }
+
+    #[test]
+    fn replacement_and_stop_discard_queued_answers_without_starting_a_device() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let mut speaker = Speaker {
+            gate: None,
+            wake: Some(tx),
+            pending: Default::default(),
+            cancel: None,
+            playback: Default::default(),
+        };
+        let dir = Path::new(r"C:\Glide\runtime");
+        speaker.speak(dir, "Hvordan?", "Først", None);
+        let first = speaker.cancel.clone().unwrap();
+        speaker.speak(dir, "How?", "Second", None);
+        assert!(first.load(Ordering::Acquire));
+        assert_eq!(
+            speaker.pending.lock().unwrap().as_ref().unwrap().answer,
+            "Second"
+        );
+        let second = speaker.cancel.clone().unwrap();
+        speaker.stop();
+        assert!(second.load(Ordering::Acquire));
+        assert!(speaker.pending.lock().unwrap().is_none());
+    }
+}

@@ -1,0 +1,444 @@
+use super::{App, Catalog, Entry, OUTLOOK, TEAMS, unique};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW,
+};
+use windows::core::HSTRING;
+
+enum DefaultApp {
+    None,
+    Builtin(&'static str),
+    Association(&'static str),
+}
+
+pub(super) struct Role {
+    pub id: &'static str,
+    pub description: &'static str,
+    aliases: &'static [&'static str],
+    apps: &'static [&'static str],
+    default: DefaultApp,
+}
+
+// Preserve the evaluated AppRoles.All order even as installations change.
+pub(super) const ALL: &[Role] = &[
+    Role {
+        id: "browser",
+        description: "web browser, internet, websites, surfing the web",
+        aliases: &[
+            "browser",
+            "web browser",
+            "internet",
+            "internett",
+            "nettleser",
+            "nettleseren",
+            "nettlesar",
+            "nettlesaren",
+        ],
+        apps: &[
+            "Microsoft Edge",
+            "Google Chrome",
+            "Chrome",
+            "Firefox",
+            "Brave",
+            "Opera",
+            "Vivaldi",
+            "Arc",
+        ],
+        default: DefaultApp::Association("https"),
+    },
+    Role {
+        id: "mail",
+        description: "email, inbox, mail app",
+        aliases: &[
+            "mail",
+            "email",
+            "e-mail",
+            "e-post",
+            "epost",
+            "mailen",
+            "eposten",
+            "e-posten",
+            "inbox",
+            "mailbox",
+            "innboks",
+            "innboksen",
+            "innboksa",
+        ],
+        apps: &[
+            "Outlook",
+            "Outlook (new)",
+            "Outlook (classic)",
+            OUTLOOK,
+            "Mail",
+            "Thunderbird",
+        ],
+        default: DefaultApp::Association("mailto"),
+    },
+    Role {
+        id: "calendar",
+        description: "calendar, schedule, agenda, appointments",
+        aliases: &[
+            "calendar",
+            "kalender",
+            "kalenderen",
+            "kalendaren",
+            "agenda",
+            "timeplan",
+        ],
+        apps: &[
+            "Outlook",
+            "Outlook (new)",
+            "Outlook (classic)",
+            OUTLOOK,
+            "Calendar",
+        ],
+        default: DefaultApp::None,
+    },
+    Role {
+        id: "music",
+        description: "music player, songs, tunes, audio, playlists",
+        aliases: &[
+            "music",
+            "musikk",
+            "musikken",
+            "music player",
+            "musikkspiller",
+            "musikkspilleren",
+            "musikkspelar",
+            "musikkspelaren",
+        ],
+        apps: &[
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+            "Spotify",
+            "Apple Music",
+            "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
+            "Media Player",
+            "iTunes",
+        ],
+        default: DefaultApp::None,
+    },
+    Role {
+        id: "video",
+        description: "video player, movies, films, watching clips",
+        aliases: &[
+            "video",
+            "videos",
+            "videoer",
+            "video player",
+            "videospiller",
+            "videospelar",
+            "film",
+            "filmer",
+        ],
+        apps: &[
+            "Media Player",
+            "VLC media player",
+            "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
+        ],
+        default: DefaultApp::Association(".mp4"),
+    },
+    Role {
+        id: "photos",
+        description: "photos, pictures, images, gallery",
+        aliases: &[
+            "photos", "photo", "pictures", "bilder", "bildene", "bilete", "bileta",
+        ],
+        apps: &[
+            "Photos",
+            "Microsoft.Windows.Photos_8wekyb3d8bbwe!App",
+            "Microsoft.OneDrive.Photos_8wekyb3d8bbwe!OneDrive.App",
+        ],
+        default: DefaultApp::Association(".jpg"),
+    },
+    Role {
+        id: "files",
+        description: "file manager, folders, my documents folder",
+        aliases: &[
+            "files",
+            "file explorer",
+            "explorer",
+            "filer",
+            "filene",
+            "filutforsker",
+            "filutforskeren",
+            "filutforskar",
+            "filutforskaren",
+        ],
+        apps: &["File Explorer"],
+        default: DefaultApp::Builtin("file explorer"),
+    },
+    Role {
+        id: "notes",
+        description: "notes, note taking, jotting things down",
+        aliases: &["notes", "note", "notater", "notatene", "notatbok"],
+        apps: &[
+            "OneNote",
+            "Sticky Notes",
+            "Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App",
+            "Obsidian",
+            "Notion",
+        ],
+        default: DefaultApp::None,
+    },
+    Role {
+        id: "text_editor",
+        description: "plain text editor, notepad",
+        aliases: &[
+            "text editor",
+            "notepad",
+            "teksteditor",
+            "tekstredigerer",
+            "notisblokk",
+            "notisblokken",
+            "notisblokka",
+        ],
+        apps: &["Notepad"],
+        default: DefaultApp::Builtin("notepad"),
+    },
+    Role {
+        id: "calculator",
+        description: "calculator, arithmetic, math",
+        aliases: &[
+            "calculator",
+            "calc",
+            "kalkulator",
+            "kalkulatoren",
+            "regnemaskin",
+            "regnemaskinen",
+            "reknemaskin",
+            "reknemaskina",
+        ],
+        apps: &["Calculator"],
+        default: DefaultApp::Builtin("calculator"),
+    },
+    Role {
+        id: "documents",
+        description: "word processor, writing documents and letters",
+        aliases: &[
+            "documents",
+            "document",
+            "dokumenter",
+            "dokumentet",
+            "word processor",
+            "tekstbehandler",
+            "tekstbehandlar",
+        ],
+        apps: &["Word"],
+        default: DefaultApp::None,
+    },
+    Role {
+        id: "spreadsheets",
+        description: "spreadsheet program, tables, budgets",
+        aliases: &[
+            "spreadsheets",
+            "spreadsheet",
+            "regneark",
+            "regnearket",
+            "rekneark",
+            "reknearket",
+            "sheets",
+        ],
+        apps: &["Excel"],
+        default: DefaultApp::None,
+    },
+    Role {
+        id: "presentations",
+        description: "presentation slides, slideshow",
+        aliases: &[
+            "presentations",
+            "presentation",
+            "presentasjon",
+            "presentasjonen",
+            "slides",
+            "slideshow",
+            "lysbilder",
+        ],
+        apps: &["PowerPoint"],
+        default: DefaultApp::None,
+    },
+    Role {
+        id: "chat",
+        description: "chat app, instant messages, messaging",
+        aliases: &[
+            "chat",
+            "chats",
+            "chatten",
+            "messages",
+            "meldinger",
+            "meldingar",
+            "meldingane",
+        ],
+        apps: &[
+            "Microsoft Teams",
+            TEAMS,
+            "Slack",
+            "com.tinyspeck.slackdesktop_8yrtsj140pw4g!Slack",
+            "Mattermost",
+            "Discord",
+            "WhatsApp",
+        ],
+        default: DefaultApp::None,
+    },
+    Role {
+        id: "meetings",
+        description: "video meetings, video calls, conferencing",
+        aliases: &[
+            "meetings",
+            "meeting",
+            "møte",
+            "møter",
+            "møtet",
+            "videomøte",
+            "videomøter",
+        ],
+        apps: &["Microsoft Teams", TEAMS, "Zoom", "Zoom Workplace"],
+        default: DefaultApp::None,
+    },
+    Role {
+        id: "code_editor",
+        description: "code editor, programming, writing code, IDE",
+        aliases: &["code editor", "code", "ide", "kodeeditor", "koderedigerer"],
+        apps: &["Visual Studio Code", "Cursor", "Visual Studio 2022"],
+        default: DefaultApp::None,
+    },
+    Role {
+        id: "pdf_reader",
+        description: "PDF reader, PDF viewer",
+        aliases: &[
+            "pdf reader",
+            "pdf",
+            "pdf viewer",
+            "pdf-leser",
+            "pdf-leseren",
+        ],
+        apps: &["Adobe Acrobat", "Microsoft Edge"],
+        default: DefaultApp::Association(".pdf"),
+    },
+    Role {
+        id: "settings",
+        description: "system settings, preferences, control panel",
+        aliases: &[
+            "settings",
+            "setting",
+            "innstillinger",
+            "innstillingene",
+            "innstillingar",
+            "innstillingane",
+        ],
+        apps: &[
+            "Settings",
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+        ],
+        default: DefaultApp::None,
+    },
+];
+
+impl Role {
+    pub fn bind(
+        &self,
+        catalog: &Catalog,
+        handler: &impl Fn(&str) -> Option<String>,
+    ) -> Option<App> {
+        match self.default {
+            DefaultApp::Builtin(name) => return Some(App::builtin(name)),
+            DefaultApp::Association(key) => {
+                if let Some(identity) = handler(key) {
+                    // Windows supplies a hint only. Send the original unmodified Start
+                    // entry, never the command, path or arguments in the association.
+                    let preferred = catalog.packaged(&identity).or_else(|| {
+                        unique(catalog.apps.values().filter(|e| {
+                            e.package.is_empty() && e.target.eq_ignore_ascii_case(&identity)
+                        }))
+                    });
+                    if let Some(entry) = preferred {
+                        return Some(App::installed(entry));
+                    }
+                }
+            }
+            DefaultApp::None => {}
+        }
+        let candidate = |name: &&str| -> Option<&Entry> {
+            if name.contains('!') {
+                catalog.packaged(name)
+            } else {
+                catalog.apps.get(&name.to_lowercase())
+            }
+        };
+        unique(self.apps.iter().filter_map(candidate)).map(App::installed)
+    }
+}
+
+pub(super) fn named(query: &str) -> Option<&'static Role> {
+    let without_prefix = [
+        "my ", "the ", "a ", "an ", "our ", "min ", "mi ", "mitt ", "mine ", "den ", "det ",
+    ]
+    .iter()
+    .find_map(|p| query.strip_prefix(p))
+    .unwrap_or(query);
+    let key = [
+        " app",
+        " application",
+        " program",
+        " appen",
+        " programmet",
+        " min",
+        " mi",
+        " mitt",
+        " mine",
+    ]
+    .iter()
+    .find_map(|s| without_prefix.strip_suffix(s))
+    .unwrap_or(without_prefix);
+    ALL.iter()
+        .find(|r| query == r.id || r.aliases.contains(&key))
+}
+
+fn read(root: HKEY, path: &str, name: &str) -> Option<String> {
+    let mut data = [0u16; 4096];
+    let mut size = size_of_val(&data) as u32;
+    // SAFETY: Both UTF-16 strings are terminated; size is the buffer capacity in bytes.
+    unsafe {
+        RegGetValueW(
+            root,
+            &HSTRING::from(path),
+            &HSTRING::from(name),
+            RRF_RT_REG_SZ,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+    }
+    let data = data.get(..size as usize / 2)?.strip_suffix(&[0])?;
+    if data.contains(&0) || data.is_empty() {
+        return None;
+    }
+    String::from_utf16(data).ok()
+}
+
+pub(super) fn default_handler(key: &str) -> Option<String> {
+    let path = if key.starts_with('.') {
+        format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{key}\UserChoice")
+    } else {
+        format!(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{key}\UserChoice")
+    };
+    let id = read(HKEY_CURRENT_USER, &path, "ProgId")?;
+    if id.len() > 200 || id.contains(['\\', '/']) || id.contains(char::is_control) {
+        return None;
+    }
+    if let Some(app) = read(
+        HKEY_CLASSES_ROOT,
+        &format!(r"{id}\Application"),
+        "AppUserModelID",
+    ) {
+        return Some(app);
+    }
+    let command = read(HKEY_CLASSES_ROOT, &format!(r"{id}\shell\open\command"), "")?;
+    let command = command.trim();
+    let path = if let Some(quoted) = command.strip_prefix('"') {
+        quoted.split_once('"')?.0
+    } else {
+        &command[..command.to_ascii_lowercase().find(".exe")? + 4]
+    };
+    Some(path.to_owned())
+}

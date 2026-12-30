@@ -11,4 +11,4 @@ windows/**/bin/
 windows/**/obj/
 windows/.vs/
 windows/*.user
-windows/Executor/target/
+windows/**/target/

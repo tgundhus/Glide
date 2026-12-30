@@ -57,6 +57,7 @@ enum Failure {
     TeamsOccupied = 12,
     TeamsUnverified = 13,
     ForegroundDenied = 14,
+    MattermostRestart = 15,
 }
 
 fn now() -> u64 {
@@ -100,6 +101,50 @@ impl Target {
         };
         if valid { Ok(()) } else { Err(Failure::Changed) }
     }
+}
+
+// Live probes use only a supplied window. Never switch focus or enumerate the desktop.
+#[cfg(test)]
+fn probe_window(key: &str, inspect: impl FnOnce(&Target)) {
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            // SAFETY: Constructed only after successful initialization on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+    let window = std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<isize>().ok())
+        .filter(|&v| v != 0)
+        .unwrap_or_else(|| panic!("Provide the application's decimal HWND in {key}"));
+    let target = Target {
+        window,
+        pid: activate::owner(HWND(window as *mut _)).unwrap(),
+        expires: now() + 5000,
+    };
+    let _process = activate::process(target.pid).unwrap();
+    let class = activate::eligible(&target, true).unwrap();
+    let stale = Target {
+        pid: std::process::id(),
+        ..target
+    };
+    assert!(matches!(
+        activate::eligible(&stale, true),
+        Err(Failure::Changed)
+    ));
+    // SAFETY: The OS checks the HWND. No activation, restore or focus calls.
+    if unsafe { IsIconic(target.hwnd()) }.as_bool() {
+        assert!(matches!(
+            activate::eligible(&target, false),
+            Err(Failure::Changed)
+        ));
+    }
+    // SAFETY: No COM objects escape the probe. The guard balances initialization.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+    let _apartment = Apartment;
+    inspect(&target);
+    assert_eq!(activate::eligible(&target, true).unwrap(), class);
 }
 
 fn initialize() -> windows::core::Result<()> {

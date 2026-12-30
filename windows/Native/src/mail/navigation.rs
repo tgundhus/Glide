@@ -1,0 +1,525 @@
+use super::{encode, valid_address};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Default)]
+pub(super) struct Plan {
+    pub(super) views: Vec<&'static str>,
+    provider: Option<&'static str>,
+    named: Option<String>,
+}
+
+fn provider(name: &str) -> &'static str {
+    if matches!(name, "google" | "gmail") {
+        "Gmail"
+    } else {
+        "Outlook"
+    }
+}
+
+fn verb(s: &str) -> Option<&str> {
+    re!(r"^(?:open(?: up)?|launch|start|switch to|go to|take me to|bring me to|get me to|pull up|bring up|show(?: me)?|",
+        r"display|check|look at|let me see|åpne|opne|bytt til|gå til|ta meg til|hent opp|vis(?:e)?(?: meg)?|sjekk(?:e)?|se på) ").find(s).map(|m|&s[m.end()..])
+}
+
+fn schedule(phrase: &str) -> Option<&'static str> {
+    let m = re!(
+        r"^(?:(?:what do i have|what have i got|hva har jeg)(?: (?:on my calendar|i kalenderen(?: min)?))?",
+        r"|(?:what['’]s|what is) (?:on|in) (?:my |the )?(?:calendar|schedule|agenda)",
+        r"|hva står (?:i|på) kalenderen(?: min)?) (?:for )?(today|tomorrow|i dag|idag|i morgen|imorgen)$"
+    ).captures(phrase)?;
+    Some(match m[1].to_lowercase().as_str() {
+        "today" | "i dag" | "idag" => "today",
+        _ => "tomorrow",
+    })
+}
+
+pub(super) fn mentions(phrase: &str) -> bool {
+    let Some(rest) = verb(phrase) else {
+        return schedule(phrase).is_some();
+    };
+    re!(r"@|\b(?:mail|mailbox|inbox|e[ -]?mails?|e[ -]?post(?:en)?|mailen|innboks(?:en)?|postkass(?:a|en|e)|gmail|outlook|",
+        r"calendar|kalender(?:en)?|correspondence|agenda|appointments|meetings|schedule|avtaler|møter)\b| (?:at|krøllalfa|alfakrøll) .+ (?:dot|punktum) ").is_match(rest)
+}
+
+fn named(phrase: &str) -> Option<Plan> {
+    let reference = re!(
+        r"^(?:(?P<before>.+?) )?(?:(?P<app>gmail|outlook)(?:[ -](?:inbox|account|mail|innboks(?:en)?|konto(?:en)?))?",
+        r"|inbox|mailbox|email|mail|innboks(?:en)?|postkass(?:e|en|a)|e-?post(?:en)?)(?: (?:for|til) (?P<after>.+))?$"
+    );
+    let (app, name) = if let Some(m) = reference.captures(phrase) {
+        if m.name("before").is_some() && m.name("after").is_some() {
+            return None;
+        }
+        (
+            m.name("app").map(|s| provider(s.as_str())),
+            m.name("before")
+                .or_else(|| m.name("after"))
+                .map_or("", |s| s.as_str()),
+        )
+    } else {
+        (None, phrase)
+    };
+    let name = super::compose::spoken_name(name);
+    if !reference.is_match(phrase) && !valid_address(&name) {
+        return None;
+    }
+    if !name.is_empty() && !valid_address(&name) && (!re!(r"^[a-z0-9_+' -]+(?:\.[a-z0-9_+'-]+)*$").is_match(&name)
+        || re!(r"\b(?:no|not|never|don't|and|then|instead|ikke|aldri|og|så|deretter|or|eller|for|in|på|til|calendar|kalender|outlook|gmail|google|today|tomorrow)\b").is_match(&name)) { return None; }
+    Some(Plan {
+        views: vec!["mail"],
+        provider: app,
+        named: (!name.is_empty()).then_some(name),
+    })
+}
+
+pub(super) fn parse(phrase: &str) -> Option<Plan> {
+    if phrase.encode_utf16().count() > 600 || phrase.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(view) = schedule(phrase) {
+        return Some(Plan {
+            views: vec![view],
+            ..Plan::default()
+        });
+    }
+    let s = phrase.to_lowercase();
+    let mut plan = Plan::default();
+    let parts: Vec<_> = re!(r"(?:[,.]?\s+(?:and then|and|then|og så|og|deretter|så)\s+|[,.]\s+)")
+        .split(&s)
+        .collect();
+    for (i, part) in parts.iter().enumerate() {
+        let rest = match verb(part) {
+            Some(rest) => rest,
+            None if i > 0 => part,
+            _ => return None,
+        };
+        let rest = rest
+            .strip_prefix("my ")
+            .or_else(|| rest.strip_prefix("the "))
+            .or_else(|| rest.strip_prefix("min "))
+            .unwrap_or(rest);
+        let pattern = re!(
+            r"^(?:(google|outlook|gmail|microsoft outlook)[ -])?",
+            r"(?:(today['’]s|dagens|tomorrow['’]s|morgendagens) )?",
+            r"(mail(?:box)?|e[ -]?mail(?:s)?|inbox|gmail|outlook|e[ -]?post(?:en)?|mailen|innboks(?:en)?|postkass(?:a|en|e)|",
+            r"calendar|kalender(?:en)?|agenda|meetings|appointments|schedule|avtaler|møter)",
+            r"(?: min| mine)?(?: (?:in|on|i|på) (outlook|google|gmail|microsoft outlook))?",
+            r"(?: (?:for )?(today|i dag|idag|tomorrow|i morgen|imorgen))?$"
+        );
+        let Some(m) = pattern.captures(rest) else {
+            if parts.len() != 1 {
+                return None;
+            }
+            return named(rest.strip_suffix(" min").unwrap_or(rest));
+        };
+        let noun = &m[3];
+        let mut sources = [
+            m.get(1),
+            m.get(4),
+            m.get(3).filter(|_| matches!(noun, "outlook" | "gmail")),
+        ]
+        .into_iter()
+        .flatten();
+        if let Some(src) = sources.next() {
+            let value = provider(src.as_str());
+            if sources.next().is_some() || plan.provider.is_some_and(|prior| prior != value) {
+                return None;
+            }
+            plan.provider = Some(value);
+        }
+        if m.get(2).is_some() && m.get(5).is_some() {
+            return None;
+        }
+        let date = m.get(2).or_else(|| m.get(5)).map(|s| s.as_str());
+        let calendar = matches!(
+            noun,
+            "calendar"
+                | "kalender"
+                | "kalenderen"
+                | "agenda"
+                | "meetings"
+                | "appointments"
+                | "schedule"
+                | "avtaler"
+                | "møter"
+        );
+        let view = match (calendar, date) {
+            (false, None) => "mail",
+            (false, Some(_)) => return None,
+            (true, None) => "calendar",
+            (
+                true,
+                Some(
+                    "morgendagens" | "i morgen" | "imorgen" | "tomorrow" | "tomorrow's"
+                    | "tomorrow’s",
+                ),
+            ) => "tomorrow",
+            (true, Some(_)) => "today",
+        };
+        plan.views.push(view);
+    }
+    (!plan.views.is_empty()).then_some(plan)
+}
+
+pub fn key(provider: &str, address: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(provider.as_bytes());
+    digest.update([0]);
+    digest.update(address.to_ascii_lowercase());
+    format!("{:X}", digest.finalize())
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Target<'a> {
+    Desktop,
+    Google(Option<&'a str>),
+    Outlook(Option<&'a str>),
+}
+
+fn personal(address: &str) -> bool {
+    address.split_once('@').is_some_and(|(_, domain)| {
+        matches!(
+            domain.to_ascii_lowercase().as_str(),
+            "outlook.com" | "hotmail.com" | "msn.com" | "live.com"
+        )
+    })
+}
+
+impl Target<'_> {
+    pub(super) fn desktop(&self) -> bool {
+        matches!(self, Self::Desktop)
+    }
+
+    // Resolve every destination before opening anything. Only a direct
+    // inbox → calendar transition has browser evidence for the first step.
+    pub(super) fn web_views(
+        &self,
+        views: &[&str],
+        date: (u16, u16, u16),
+    ) -> Option<(String, Option<String>)> {
+        if self.desktop() {
+            return None;
+        }
+        match views {
+            [view @ ("mail" | "calendar" | "today" | "tomorrow")] => {
+                Some((self.address(view, date), None))
+            }
+            ["mail", view @ ("calendar" | "today" | "tomorrow")] => {
+                Some((self.address("mail", date), Some(self.address(view, date))))
+            }
+            _ => None,
+        }
+    }
+
+    fn host(&self) -> &'static str {
+        match self {
+            Self::Outlook(Some(address)) if personal(address) => "outlook.live.com",
+            _ => "outlook.office.com",
+        }
+    }
+    pub(super) fn address(&self, view: &str, date: (u16, u16, u16)) -> String {
+        if view == "mail" {
+            return match self {
+                Self::Google(None) => "https://mail.google.com/".into(),
+                Self::Google(Some(address)) => {
+                    format!("https://mail.google.com/mail/?authuser={}", encode(address))
+                }
+                Self::Outlook(Some(address)) if personal(address) => format!(
+                    "https://outlook.live.com/mail/?login_hint={}",
+                    encode(address)
+                ),
+                Self::Outlook(Some(address)) => format!(
+                    "https://outlook.office.com/owa/?path=/mail&login_hint={}",
+                    encode(address)
+                ),
+                _ => "https://outlook.office.com/mail/".into(),
+            };
+        }
+        let (host, path, hint) = match self {
+            Self::Google(a) => (
+                "calendar.google.com",
+                "r/day",
+                a.map(|v| format!("?authuser={}", encode(v))),
+            ),
+            Self::Outlook(a) => (
+                self.host(),
+                "view/day",
+                a.map(|v| format!("?login_hint={}", encode(v))),
+            ),
+            Self::Desktop => unreachable!(),
+        };
+        let dated = if matches!(view, "today" | "tomorrow") {
+            let (y, m, d) = if view == "tomorrow" { next(date) } else { date };
+            format!("{path}/{y}/{m}/{d}")
+        } else {
+            String::new()
+        };
+        format!(
+            "https://{host}/calendar/{dated}{}",
+            hint.unwrap_or_default()
+        )
+    }
+
+    pub(super) fn compose(&self, to: &str, body: &str) -> String {
+        let data = format!("to={}&body={}", encode(to), encode(body));
+        match self {
+            Self::Google(account) => format!(
+                "https://mail.google.com/mail/?view=cm&fs=1&{data}{}",
+                account
+                    .map(|a| format!("&authuser={}", encode(a)))
+                    .unwrap_or_default()
+            ),
+            Self::Outlook(Some(a)) if personal(a) => {
+                format!("https://outlook.live.com/mail/0/deeplink/compose?{data}")
+            }
+            _ => format!("https://outlook.office.com/mail/deeplink/compose?{data}"),
+        }
+    }
+}
+
+fn next((y, m, d): (u16, u16, u16)) -> (u16, u16, u16) {
+    let days = match m {
+        2 if y.is_multiple_of(400) || (y.is_multiple_of(4) && !y.is_multiple_of(100)) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if d < days {
+        (y, m, d + 1)
+    } else if m == 12 {
+        (y + 1, 1, 1)
+    } else {
+        (y, m + 1, 1)
+    }
+}
+
+fn named_match(address: &str, name: &str) -> bool {
+    let address = address.to_ascii_lowercase();
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    let base = local.split('+').next().unwrap_or_default();
+    name == address
+        || name == local
+        || name == base
+        || name == base.replace(['-', '.', '_'], " ")
+        || name == base.split(['-', '.', '_']).next().unwrap_or_default()
+        || name == domain
+        || name == domain.split('.').next().unwrap_or_default()
+}
+
+const CHOOSE: &str = "Choose a default mail account in Settings or name a saved inbox.";
+pub(super) fn resolve<'a>(
+    settings: &'a Value,
+    anonymous: bool,
+    plan: &Plan,
+    desktop: bool,
+) -> Result<Target<'a>, String> {
+    if settings.get("MailDefault").is_some_and(|v| !v.is_string())
+        || !anonymous && !settings["Mail"].is_null() && !settings["Mail"].is_array()
+    {
+        return Err(CHOOSE.into());
+    }
+    let mut default = settings["MailDefault"].as_str().unwrap_or("");
+    if anonymous && default.len() == 64 {
+        default = "";
+    }
+    let mut accounts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if !anonymous {
+        for entry in settings["Mail"].as_array().into_iter().flatten() {
+            let p = entry["Provider"].as_str().ok_or(CHOOSE)?;
+            let address = entry["Address"].as_str().ok_or(CHOOSE)?;
+            if !matches!(p, "Gmail" | "Outlook") || !valid_address(address) {
+                return Err(CHOOSE.into());
+            }
+            if plan.provider.is_some_and(|selected| selected != p)
+                || plan
+                    .named
+                    .as_ref()
+                    .is_some_and(|name| !named_match(address, name))
+            {
+                continue;
+            }
+            if seen.insert((p, address.to_ascii_lowercase())) {
+                accounts.push((p, address));
+            }
+        }
+    }
+    let saved = |(p, a)| {
+        if p == "Gmail" {
+            Target::Google(Some(a))
+        } else {
+            Target::Outlook(Some(a))
+        }
+    };
+    if let Some(name) = &plan.named {
+        if let [item @ (_, address)] = accounts.as_slice() {
+            let local = address
+                .split('@')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if address.eq_ignore_ascii_case(name)
+                || name == &local
+                || name == &local.replace(['-', '.', '_'], " ")
+            {
+                return Ok(saved(*item));
+            }
+        }
+        return Err("Name one saved inbox using its full email address.".into());
+    }
+    if let Some(&item) = accounts
+        .iter()
+        .find(|(p, a)| default.len() == 64 && key(p, a) == default)
+    {
+        return Ok(saved(item));
+    }
+    match (plan.provider, default) {
+        (None | Some("Gmail"), "Google") => return Ok(Target::Google(None)),
+        (None | Some("Outlook"), "OutlookWeb") => return Ok(Target::Outlook(None)),
+        (None | Some("Outlook"), "Outlook") => {
+            return desktop.then_some(Target::Desktop).ok_or(CHOOSE.into());
+        }
+        (None, key) if !key.is_empty() => return Err(CHOOSE.into()),
+        _ => {}
+    }
+    match accounts.as_slice() {
+        [item] => Ok(saved(*item)),
+        [] if plan.provider == Some("Gmail") => Ok(Target::Google(None)),
+        [] if desktop => Ok(Target::Desktop),
+        [] if plan.provider == Some("Outlook") => Ok(Target::Outlook(None)),
+        _ => Err(CHOOSE.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn browser_views_bind_the_same_account_and_date_before_launch() {
+        let plan = parse("Open my email and check my calendar for today").unwrap();
+        let date = (2026, 12, 31);
+        assert_eq!(
+            Target::Google(Some("me+test@example.org")).web_views(&plan.views, date),
+            Some((
+                "https://mail.google.com/mail/?authuser=me%2Btest%40example.org".into(),
+                Some("https://calendar.google.com/calendar/r/day/2026/12/31?authuser=me%2Btest%40example.org".into())
+            ))
+        );
+        let tomorrow = parse("Åpne innboksen og sjekk kalenderen i morgen").unwrap();
+        let target = Target::Outlook(Some("test@live.com"));
+        assert_eq!(
+            target.web_views(&tomorrow.views, date),
+            Some((
+                "https://outlook.live.com/mail/?login_hint=test%40live.com".into(),
+                Some("https://outlook.live.com/calendar/view/day/2027/1/1?login_hint=test%40live.com".into())
+            ))
+        );
+        assert!(target.web_views(&["mail"], date).unwrap().1.is_none());
+        assert!(Target::Desktop.web_views(&plan.views, date).is_none());
+        for unsupported in [
+            vec!["mail", "mail"],
+            vec!["calendar", "mail"],
+            vec!["mail", "today", "tomorrow"],
+            vec!["mail", "compose"],
+            vec![],
+        ] {
+            assert!(target.web_views(&unsupported, date).is_none());
+        }
+    }
+
+    #[test]
+    fn plans_all_views_or_none_and_rejects_partial_private_tasks() {
+        for (text, expected) in [
+            (
+                "Open my email and check my calendar for today",
+                vec!["mail", "today"],
+            ),
+            (
+                "Åpne e-posten min og sjekk kalenderen min for i dag",
+                vec!["mail", "today"],
+            ),
+            ("Open my email. Go to calendar", vec!["mail", "calendar"]),
+            ("Vis dagens kalender", vec!["today"]),
+            ("Gå til kalenderen i morgen", vec!["tomorrow"]),
+            ("Hva har jeg i morgen", vec!["tomorrow"]),
+            ("What do I have tomorrow", vec!["tomorrow"]),
+            ("What's on my calendar today", vec!["today"]),
+            ("Check my meetings for tomorrow", vec!["tomorrow"]),
+            (
+                "Open Gmail and show tomorrow's calendar",
+                vec!["mail", "tomorrow"],
+            ),
+        ] {
+            assert!(mentions(text));
+            assert_eq!(parse(text).unwrap().views, expected, "{text}");
+        }
+        for s in [
+            "Open my calendar and invite a friend",
+            "Check my mail tomorrow",
+            "Open Google Calendar and check Outlook mail",
+            "Open my inbox or calendar",
+            "Open my email and then launch calculator",
+            "Check calendar in two days",
+            "Go to calendar in Teams",
+            "Don't open my calendar",
+            "Ikke åpne innboksen",
+        ] {
+            assert!(parse(s).is_none(), "{s}");
+        }
+    }
+
+    #[test]
+    fn accounts_must_be_approved_unambiguous_and_enabled() {
+        let mut p = json!({"Mail":[{"Provider":"Gmail","Address":"work@example.com"},
+                              {"Provider":"Outlook","Address":"alex.smith@hotmail.com"}]});
+        let plan = parse("open email").unwrap();
+        assert!(resolve(&p, false, &plan, true).is_err());
+        p["MailDefault"] = key("Gmail", "WORK@EXAMPLE.COM").into();
+        assert_eq!(
+            resolve(&p, false, &plan, true).unwrap(),
+            Target::Google(Some("work@example.com"))
+        );
+        assert_eq!(resolve(&p, true, &plan, true).unwrap(), Target::Desktop);
+        for phrase in [
+            "open my work inbox",
+            "åpne work krøllalfa example punktum com",
+            "åpne innboksen for work",
+        ] {
+            let named = parse(phrase).unwrap();
+            assert!(resolve(&p, true, &named, true).is_err());
+            assert_eq!(
+                resolve(&p, false, &named, true).unwrap(),
+                Target::Google(Some("work@example.com"))
+            );
+        }
+        for s in [
+            "open my unknown inbox",
+            "open alex inbox",
+            "open my inbox for hotmail",
+        ] {
+            assert!(resolve(&p, false, &parse(s).unwrap(), true).is_err());
+        }
+        let named = parse("show alex smith inbox").unwrap();
+        let target = resolve(&p, false, &named, true).unwrap();
+        assert_eq!(
+            target.address("mail", (2024, 1, 1)),
+            "https://outlook.live.com/mail/?login_hint=alex.smith%40hotmail.com"
+        );
+        assert_eq!(
+            target.address("tomorrow", (2024, 12, 31)),
+            "https://outlook.live.com/calendar/view/day/2025/1/1?login_hint=alex.smith%40hotmail.com"
+        );
+        assert_eq!(next((2024, 2, 28)), (2024, 2, 29));
+        assert_eq!(next((2025, 2, 28)), (2025, 3, 1));
+        let google = Target::Google(Some("work+demo@example.org"));
+        assert_eq!(
+            google.compose("test@example.org", "Hei & hjelp?"),
+            "https://mail.google.com/mail/?view=cm&fs=1&to=test%40example.org&body=Hei%20%26%20hjelp%3F&authuser=work%2Bdemo%40example.org"
+        );
+    }
+}

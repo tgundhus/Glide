@@ -1,3 +1,4 @@
+mod image;
 mod picker;
 mod submission;
 
@@ -15,12 +16,11 @@ use windows::Win32::{
     Foundation::{E_FAIL, HANDLE},
     System::{
         Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
-        Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW},
         Variant::VT_BSTR,
     },
     UI::{Accessibility::*, WindowsAndMessaging::GetClassNameW},
 };
-use windows::core::{BSTR, Owned, PWSTR, Result as ComResult};
+use windows::core::{BSTR, Owned, Result as ComResult};
 
 const LINK_PREFIX: &str = "sidebarItem_";
 const HEADER: &str = "channelHeaderDropdownButton";
@@ -187,25 +187,22 @@ fn pin_workspace(contacts: &[Contact], expected: &mut Option<String>) -> Result<
     Ok(())
 }
 
+fn verify_image(path: &str) -> Result<(), Failure> {
+    if path.eq_ignore_ascii_case(IMAGE) {
+        return Ok(());
+    }
+    // An in-place MSI update can rename the running image to a rollback
+    // file. Only change the error message. Never trust the previous image.
+    if image::rollback(path) {
+        return Err(Failure::MattermostRestart);
+    }
+    Err(Failure::Denied)
+}
+
 fn mattermost_process(pid: u32) -> Result<Owned<HANDLE>, Failure> {
     // Pin the unelevated app or renderer through the UIA operation.
     let process = crate::activate::process(pid)?;
-    let mut image = [0u16; 512];
-    let mut length = image.len() as u32;
-    // SAFETY: length gives the actual capacity of this writable UTF-16 buffer.
-    unsafe {
-        QueryFullProcessImageNameW(
-            *process,
-            PROCESS_NAME_WIN32,
-            PWSTR(image.as_mut_ptr()),
-            &mut length,
-        )
-        .map_err(|_| Failure::Denied)?;
-    }
-    let path = String::from_utf16(&image[..length as usize]).map_err(|_| Failure::Denied)?;
-    if !path.eq_ignore_ascii_case(IMAGE) {
-        return Err(Failure::Denied);
-    }
+    verify_image(&crate::activate::image(*process)?)?;
     Ok(process)
 }
 
@@ -802,6 +799,50 @@ pub(crate) fn place(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Read-only Mattermost window binding. Requires GLIDE_TEST_MATTERMOST_HWND."]
+    fn live_host_without_actions() {
+        crate::probe_window("GLIDE_TEST_MATTERMOST_HWND", |target| {
+            let owner = crate::activate::process(target.pid).unwrap();
+            let image = crate::activate::image(*owner).unwrap().to_ascii_lowercase();
+            if image.starts_with(r"c:\config.msi\") && image.ends_with(".rbf") {
+                assert!(matches!(
+                    mattermost_process(target.pid),
+                    Err(Failure::MattermostRestart)
+                ));
+                eprintln!("Stale host rejected. Mattermost needs a restart. Picker not inspected.");
+                return;
+            }
+            let _host = mattermost_process(target.pid).unwrap();
+            let _window = Window::bind(target).unwrap();
+            let stale = Target {
+                pid: std::process::id(),
+                ..*target
+            };
+            assert!(Window::bind(&stale).is_err());
+        });
+    }
+
+    #[test]
+    fn renamed_installations_never_authorize_mattermost() {
+        assert_eq!(verify_image(IMAGE), Ok(()));
+        assert_eq!(verify_image(&IMAGE.to_ascii_lowercase()), Ok(()));
+        assert_eq!(Failure::MattermostRestart as u8, 15);
+        assert_eq!(
+            verify_image(r"C:\Config.Msi\a1B2C3d4.RBF"),
+            Err(Failure::MattermostRestart)
+        );
+        for path in [
+            r"C:\Config.Msi\0000000g.rbf",
+            r"C:\Config.Msi\00000000.rbf.exe",
+            r"C:\Config.Msi\Mattermost.exe",
+            r"C:\Temp\Mattermost.exe",
+            r"C:\Program Files\Mattermost\old\Mattermost.exe",
+        ] {
+            assert_eq!(verify_image(path), Err(Failure::Denied));
+        }
+    }
 
     fn contact() -> Contact {
         Contact {

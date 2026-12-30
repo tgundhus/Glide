@@ -1,0 +1,316 @@
+//! The render source is exclusively VAD\Process_Loopback for one verified PID.
+//! Never initialize a render endpoint if the private activation fails.
+use super::tracks::{RATE, SILENCE, Tracks};
+use std::{
+    mem::ManuallyDrop,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Media::Audio::*,
+        System::{
+            Com::{BLOB, CLSCTX_ALL, CoCreateInstance, StructuredStorage::*},
+            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
+            Variant::VT_BLOB,
+        },
+    },
+    core::{HRESULT, Interface, Ref, implement},
+};
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Completion(mpsc::SyncSender<()>);
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Completion_Impl {
+    fn ActivateCompleted(
+        &self,
+        _: Ref<IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows::core::Result<()> {
+        let _ = self.0.try_send(());
+        Ok(())
+    }
+}
+
+fn loopback(pid: u32, stop: &AtomicBool) -> Result<IAudioClient, ()> {
+    if pid == 0 || pid == std::process::id() || stop.load(Ordering::Acquire) {
+        return Err(());
+    }
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: pid,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    let variant = PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                Anonymous: PROPVARIANT_0_0_0 {
+                    blob: BLOB {
+                        cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                        pBlobData: (&raw mut params).cast(),
+                    },
+                },
+                ..Default::default()
+            }),
+        },
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handler: IActivateAudioInterfaceCompletionHandler = Completion(tx).into();
+    // SAFETY: ActivateAudioInterfaceAsync copies the tagged input blob. A late
+    // callback owns a sender only and can neither start a stream nor write audio.
+    let operation = unsafe {
+        ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&variant),
+            &handler,
+        )
+    }
+    .map_err(|_| ())?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(());
+        }
+        match rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(()) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+        }
+    }
+    let mut status = HRESULT::default();
+    let mut result = None;
+    // SAFETY: Activation is complete and both outputs live until the query finishes.
+    unsafe { operation.GetActivateResult(&mut status, &mut result) }.map_err(|_| ())?;
+    status.ok().map_err(|_| ())?;
+    result.ok_or(())?.cast().map_err(|_| ())
+}
+
+fn microphone() -> windows::core::Result<IAudioClient> {
+    // SAFETY: The calling MTA owns the microphone capture endpoint and its interfaces.
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let endpoint = devices.GetDefaultAudioEndpoint(eCapture, eCommunications)?;
+        let audio: IAudioClient = endpoint.Activate(CLSCTX_ALL, None)?;
+        let client: IAudioClient2 = audio.cast()?;
+        let properties = AudioClientProperties {
+            cbSize: size_of::<AudioClientProperties>() as u32,
+            eCategory: AudioCategory_Communications,
+            ..Default::default()
+        };
+        client.SetClientProperties(&properties)?;
+        Ok(audio)
+    }
+}
+
+struct Stream {
+    capture: IAudioCaptureClient,
+    client: IAudioClient,
+    running: bool,
+}
+
+impl Stream {
+    fn new(client: IAudioClient, mic: bool) -> windows::core::Result<Self> {
+        let format = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM as u16,
+            nChannels: 1,
+            nSamplesPerSec: RATE as u32,
+            nAvgBytesPerSec: 2 * RATE as u32,
+            nBlockAlign: 2,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        let mut flags =
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        if !mic {
+            flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+        }
+        // SAFETY: Shared mode, valid PCM structure and 200 ms capture buffer.
+        let capture = unsafe {
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
+            client.GetService::<IAudioCaptureClient>()?
+        };
+        Ok(Self {
+            capture,
+            client,
+            running: false,
+        })
+    }
+
+    fn start(&mut self) -> Result<(), ()> {
+        // SAFETY: The initialized stream is exclusively controlled by the recording thread.
+        unsafe { self.client.Start() }.map_err(|_| ())?;
+        self.running = true;
+        Ok(())
+    }
+
+    fn drain(&self, clock: &Clock, mic: bool, tracks: &Tracks) -> Result<bool, ()> {
+        let mut received = false;
+        // Bound each pass so one source cannot starve stop checks or the other source.
+        for _ in 0..64 {
+            let mut ptr = std::ptr::null_mut();
+            let (mut frames, mut flags, mut stamp) = (0, 0, 0);
+            // SAFETY: All outputs are local. GetBuffer and ReleaseBuffer run on
+            // the same thread. No borrowed packet survives release.
+            unsafe {
+                if self.capture.GetNextPacketSize().map_err(|_| ())? == 0 {
+                    break;
+                }
+                self.capture
+                    .GetBuffer(&mut ptr, &mut frames, &mut flags, None, Some(&mut stamp))
+                    .map_err(|_| ())?;
+            }
+            let result = (|| {
+                if frames == 0 || frames > RATE as u32 {
+                    return Err(());
+                }
+                let length = frames as usize * 2;
+                let bytes = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                    &SILENCE[..length]
+                } else {
+                    if ptr.is_null() {
+                        return Err(());
+                    }
+                    // SAFETY: This is a non-silent locked mono 16-bit packet of the stated frame count.
+                    unsafe { std::slice::from_raw_parts(ptr, length) }
+                };
+                let position = position(clock.origin, clock.now()?, stamp, flags, frames);
+                tracks.packet(mic, position, bytes)
+            })();
+            // SAFETY: End the current lock even if validation or enqueue failed.
+            unsafe { self.capture.ReleaseBuffer(frames) }.map_err(|_| ())?;
+            result?;
+            received = true;
+        }
+        Ok(received)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if self.running {
+            // SAFETY: Only paired with one successful Start on this stream.
+            let _ = unsafe { self.client.Stop() };
+        }
+    }
+}
+
+pub(super) struct Inputs {
+    call: Stream,
+    mic: Stream,
+    clock: Clock,
+    last_mic: Instant,
+}
+
+impl Inputs {
+    pub(super) fn prepare(pid: u32, stop: &AtomicBool) -> Result<Self, ()> {
+        let call = Stream::new(loopback(pid, stop)?, false).map_err(|_| ())?;
+        if stop.load(Ordering::Acquire) {
+            return Err(());
+        }
+        let mic = Stream::new(microphone().map_err(|_| ())?, true).map_err(|_| ())?;
+        Ok(Self {
+            call,
+            mic,
+            clock: Clock::new()?,
+            last_mic: Instant::now(),
+        })
+    }
+
+    pub(super) fn start(&mut self, stop: &AtomicBool) -> Result<Instant, ()> {
+        self.clock.origin = self.clock.now()?;
+        self.last_mic = Instant::now();
+        if stop.load(Ordering::Acquire) {
+            return Err(());
+        }
+        self.call.start()?;
+        if stop.load(Ordering::Acquire) {
+            return Err(());
+        }
+        self.mic.start()?;
+        Ok(self.last_mic)
+    }
+
+    pub(super) fn poll(&mut self, tracks: &Tracks) -> Result<(), ()> {
+        if self.last_mic.elapsed() > Duration::from_secs(10) {
+            return Err(());
+        }
+        if self.mic.drain(&self.clock, true, tracks)? {
+            self.last_mic = Instant::now();
+        }
+        self.call.drain(&self.clock, false, tracks)?;
+        Ok(())
+    }
+
+    pub(super) fn elapsed_frames(&self, started: Instant) -> i64 {
+        let duration = started
+            .elapsed()
+            .min(self.last_mic.duration_since(started) + Duration::from_secs(1));
+        (duration.as_micros() * RATE as u128 / 1_000_000) as i64
+    }
+}
+
+struct Clock {
+    origin: i64,
+    frequency: i64,
+}
+impl Clock {
+    fn new() -> Result<Self, ()> {
+        let mut frequency = 0;
+        // SAFETY: The OS writes a single local 64-bit count.
+        unsafe { QueryPerformanceFrequency(&mut frequency) }.map_err(|_| ())?;
+        if frequency <= 0 {
+            return Err(());
+        }
+        Ok(Self {
+            origin: 0,
+            frequency,
+        })
+    }
+
+    fn now(&self) -> Result<i64, ()> {
+        let mut qpc = 0;
+        // SAFETY: The OS writes a single local 64-bit count.
+        unsafe { QueryPerformanceCounter(&mut qpc) }.map_err(|_| ())?;
+        Ok(((qpc as i128 * 10_000_000) / self.frequency as i128) as i64)
+    }
+}
+
+// WASAPI stamps each packet's first frame in 100 ns units of the performance counter.
+fn position(origin: i64, now: i64, stamp: u64, flags: u32, frames: u32) -> i64 {
+    const TICKS: i64 = 10_000_000 / RATE;
+    let stamp = stamp as i64;
+    let first = if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0
+        || stamp <= 0
+        || stamp > now
+        || stamp < now - 20_000_000
+    {
+        now - frames as i64 * TICKS
+    } else {
+        stamp
+    };
+    (first - origin) / TICKS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn aligns_packets_and_uses_arrival_for_faulty_timestamps() {
+        let origin = 50_000_000;
+        let now = origin + 1_000_000;
+        assert_eq!(position(origin, now, origin as u64 + 625, 0, 160), 1);
+        assert_eq!(position(origin, now, origin as u64 - 625, 0, 160), -1);
+        for stamp in [0, 1, now as u64 + 1, u64::MAX] {
+            assert_eq!(position(origin, now, stamp, 0, 160), 1440);
+        }
+        assert_eq!(position(origin, now, origin as u64, 4, 160), 1440);
+    }
+}
