@@ -1,6 +1,6 @@
 # Optional Windows gateway
 
-Glide works without a Worker. In **Settings → AI provider**, you can stay with **Glide only**, select a signed-in client or use a local model server. For OpenAI, Google Gemini or OpenRouter through a gateway, the [Windows Worker](wrangler.windows.toml) stores vendor keys separately from Glide.
+Glide works without a Worker. In **Settings → AI provider**, you can stay with **Glide only**, select a signed-in client or use a local model server. For OpenAI, Google Gemini or OpenRouter through a gateway, the [Windows Worker](wrangler.toml) stores vendor keys separately from Glide.
 
 The gateway receives the question and a short system instruction. **Ask automatically** lets Glide send eligible questions to your selected provider when local matching falls short. Turn it off under **Settings → AI provider** to review each handoff. A follow-up can include up to ten recent question and answer pairs as text, oldest first. This can include the words from an earlier visual exchange. Previous screenshots stay out of the request. The Worker keeps no conversation state and accepts no microphone audio.
 
@@ -18,7 +18,17 @@ Choose **Local models and gateways** to select a detected server and model. If t
 
 ## Run the gateway locally
 
-In `worker/`, install the pinned packages with `npm ci`. Create or update the ignored `.dev.vars` file beside `wrangler.windows.toml`. Set a gateway token and add only the keys for the providers you want to enable. Preserve any existing macOS settings.
+Build the [Rust Worker](https://developers.cloudflare.com/workers/languages/rust/) from `windows/Gateway/` with the stable Rust toolchain, Node 24 and the following tools. Keep the build output and local secrets out of Git.
+
+```powershell
+rustup target add wasm32-unknown-unknown
+cargo install worker-build --version 0.10.0 --locked
+cargo test --locked --all-targets
+worker-build --release --locked
+npx wrangler@4.177.0 deploy --dry-run
+```
+
+Create the ignored `.dev.vars` file beside `wrangler.toml` for local development only. Set a gateway token and only the vendor keys you use. The gateway never needs the macOS proxy's credentials.
 
 | Name | Value |
 | --- | --- |
@@ -28,10 +38,10 @@ In `worker/`, install the pinned packages with `npm ci`. Create or update the ig
 | `CLICKY_OPENROUTER_KEY` | Optional OpenRouter key. |
 | `CLICKY_PROVIDER` | Optional default for clients that omit the provider. Choose `openai`, `gemini` or `openrouter`. |
 
-Start the Windows Worker from `worker/` and leave it running while using Glide. A local Worker still sends requests to the selected provider.
+Start the Windows Worker from `windows/Gateway/` and leave it running while using Glide. A local Worker still sends requests to the selected provider.
 
 ```powershell
-npm run dev -- --config wrangler.windows.toml --ip 127.0.0.1 --port 8787
+npx wrangler@4.177.0 dev --ip 127.0.0.1 --port 8787
 ```
 
 ## Connect Glide
@@ -63,15 +73,15 @@ On a cold request the Worker allows up to three seconds for a model lookup. It s
 
 ## Hosting and limits
 
-Use `wrangler.windows.toml` for both deployment and [Cloudflare secrets](https://developers.cloudflare.com/workers/configuration/secrets/). Run these commands in `worker/`, substituting the vendor key names you need. Enter each value at the prompt. The route stays unavailable until the gateway token is configured.
+Use `wrangler.toml` for both deployment and [Cloudflare secrets](https://developers.cloudflare.com/workers/configuration/secrets/). Run these commands in `windows/Gateway/`, substituting the vendor key names you need. Enter each value at the prompt. The route stays unavailable until the gateway token is configured.
 
 ```powershell
-npm run deploy -- --config wrangler.windows.toml
-npx wrangler secret put CLICKY_GATEWAY_TOKEN --config wrangler.windows.toml
-npx wrangler secret put CLICKY_OPENAI_KEY --config wrangler.windows.toml
+npx wrangler@4.177.0 deploy
+npx wrangler@4.177.0 secret put CLICKY_GATEWAY_TOKEN --config wrangler.toml
+npx wrangler@4.177.0 secret put CLICKY_OPENAI_KEY --config wrangler.toml
 ```
 
-The `glide-windows` Worker serves only authenticated discovery and chat at `/v1/chat/completions`. The original `wrangler.toml` deployment also exposes the macOS routes `/chat`, `/tts` and `/transcribe-token`. Those routes accept requests without the Windows token. Keep Windows and macOS deployments separate and set an appropriate provider spending limit.
+The `glide-windows` Worker serves authenticated discovery and chat at `/v1/chat/completions`. If your previous deployment combined Mac and Windows routes, publish the dedicated Worker and update the endpoint in Glide before updating the Mac proxy. The proxy in `worker/` serves only macOS. Set a provider spending limit.
 
 The Worker accepts streamed text chat requests up to 48 KiB. It caps the system instruction at 1,024 UTF-16 units, the current request at 4,096 and the model ID at 128. The combined history budget is 4,000 UTF-16 units across up to ten earlier pairs. Each pair can contain up to 600 units for the user question and 2,048 for the assistant answer. These limits apply to both text and image requests. Update older Windows Workers before using this feature. They reject requests with more than one previous pair.
 
@@ -81,4 +91,4 @@ Visual requests use the `X-Clicky-Image: jpeg` header. The Worker requires one s
 
 ## Check without provider access
 
-Run `npm run typecheck` and `npm test` in `worker/` with Node 22 or 24. Tests run both entry points in Miniflare and intercept all outbound requests. They check Windows route isolation, provider discovery, automatic selection, bounded text history, image integrity, rejection of malformed or misplaced images and first-event streaming.
+Use `cargo test --locked --all-targets` for local policy checks. They cover authentication, provider isolation, model refresh, credential rotation, bounded history and inline images. Wrangler’s dry run packages the WebAssembly module without publishing it. Keep any live validation on an isolated deployment with test credentials and a spending limit.

@@ -1,4 +1,4 @@
-//! The same question envelope and limits as worker/src/windows.ts.
+//! The question envelope and limits match Gateway/src/payload.rs.
 use super::INVALID;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;

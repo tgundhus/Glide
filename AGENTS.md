@@ -41,7 +41,7 @@ A suggested control or model proposal is inert until reviewed. Limit provider in
 
 Prefer local answers. Automatic fallback is limited to newly submitted eligible questions. Respect `AutoAsk`, `RecentChat`, `ShareWindow`, `Context` and the reviewed scope. Verify the foreground and profile before sharing and before showing a reply. Limit automatic visual sharing to verified game windows. Other eligible windows require explicit review and a fresh identity check. Capture at most one fresh window, never a monitor or idle desktop. Codex uses a locked, delete-on-close JPEG. Claude and HTTP transport the image inline. Never silently retry a failed image as text.
 
-Keep answers read-only. Retain at most ten exchanges and 4,000 UTF-16 code units of text in memory for five minutes, bound to the same window and profile. Never retain screenshots for follow-ups. Verify CLI client identity and sign-in before sending. Keep vendor secrets for hosted Windows gateways on the Worker in `worker/wrangler.windows.toml`. The macOS proxy instructions below cover a separate deployment.
+Keep answers read-only. Retain at most ten exchanges and 4,000 UTF-16 code units of text in memory for five minutes, bound to the same window and profile. Never retain screenshots for follow-ups. Verify CLI client identity and sign-in before sending. Keep vendor secrets for hosted Windows gateways on the Worker in `windows/Gateway/wrangler.toml`. The macOS proxy instructions below cover a separate deployment.
 
 ### macOS
 
@@ -109,7 +109,7 @@ Windows source paths below are relative to `windows/` except for the Worker.
 | `Executor/src/outlook.rs`, `teams.rs`, `mattermost.rs`, `battle.rs` | ~320, ~1,150, ~1,020, ~220 | Mail and calendar checks, verified chat destinations and draft receipts |
 | `Pack/src/` | Rust | Import pinned assets, package the Windows release and verify its contents |
 | `Installer/GlideNative.iss`, `Native/START HERE.txt`, `Notices/` | Installer, guide, notices | Per-user installation, onboarding and redistributable dependencies |
-| `worker/src/windows.ts`, `worker/wrangler.windows.toml`, `worker/tests/windows.mjs` | ~290, ~11, ~530 | Windows-only authenticated discovery and multimodal chat, isolated routes and mock upstream tests |
+| `Gateway/src/`, `Gateway/wrangler.toml` | Rust / WebAssembly | Authenticated vendor discovery, model selection, validation and streamed responses |
 
 | File | Lines | Purpose |
 |------|-------|---------|
@@ -143,9 +143,9 @@ Windows source paths below are relative to `windows/` except for the Worker.
 
 For Windows use stable Rust targeting x64 MSVC with rust-docs, C++ build tools, the Windows SDK resource compiler and Inno Setup 6. Keep the matching Veya checkout, locked Rust dependencies and verified native dependency cache available. From the repository root use `cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- release --models Bilingual --with-installer --deps $deps --output $release`. For an existing trusted archive use the same Cargo command followed by `verify --archive $archive --with-installer --check-model`. Use absolute paths for the cache and release directory. See [Build and verify](windows/README.md#build-and-verify) for one-time cache import.
 
-Run the locked Cargo suites for `windows/Native`, `windows/Executor` and `windows/Pack` when testing code changes. Use isolated settings and synthetic data by default. Keep live app reads, microphone capture, meeting recording and message delivery opt-in. Review [release criteria and measurement limits](windows/GLIDE-REVIEW.md) before reporting readiness.
+Run the locked Cargo suites for `windows/Native`, `windows/Executor`, `windows/Gateway` and `windows/Pack` when testing code changes. Use isolated settings and synthetic data by default. Keep live app reads, microphone capture, meeting recording and message delivery opt-in. Review [release criteria and measurement limits](windows/GLIDE-REVIEW.md) before reporting readiness.
 
-Run `npm run typecheck` and `npm test` from `worker/` when changing the Worker. See [the Windows gateway guide](worker/WINDOWS.md) for provider-specific secrets and the optional `/v1/chat/completions` route. For macOS follow the existing Xcode workflow.
+Run `npm run typecheck` and `npm test` from `worker/` when changing the Worker. See [the Windows gateway guide](windows/Gateway/README.md) for provider-specific secrets and the optional `/v1/chat/completions` route. For macOS follow the existing Xcode workflow.
 
 ```bash
 # Open in Xcode

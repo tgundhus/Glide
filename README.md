@@ -1,6 +1,6 @@
 ## Glide for Windows
 
-This fork adds [Glide](windows/README.md), a Windows companion with on-device voice recognition, Veya suggestions and a small animated pointer. Use **Ctrl + Space** to open it. For unanswered questions, choose a signed-in client, a local server or the optional [Windows gateway](worker/WINDOWS.md) in **Settings → AI provider**. The gateway uses its own [Worker configuration](worker/wrangler.windows.toml).
+This fork adds [Glide](windows/README.md), a Windows companion with on-device voice recognition, Veya suggestions and a small animated pointer. Use **Ctrl + Space** to open it. For unanswered questions, choose a signed-in client, a local server or the optional [Windows gateway](windows/Gateway/README.md) in **Settings → AI provider**. The gateway uses its own [Worker configuration](windows/Gateway/wrangler.toml).
 
 The original macOS project and upstream download information follow.
 
@@ -68,7 +68,7 @@ If you want to do it yourself, here's the deal.
 
 ### 1. Set up the Cloudflare Worker
 
-These instructions cover the original macOS app. For Glide, follow the [Windows gateway guide](worker/WINDOWS.md) to deploy a separate authenticated route.
+These instructions cover the original macOS app. For Glide, follow the [Windows gateway guide](windows/Gateway/README.md) to deploy a separate authenticated route.
 
 The Worker is a tiny proxy that holds your API keys. The app talks to the Worker, the Worker talks to the APIs. This way your keys never ship in the app binary.
 
