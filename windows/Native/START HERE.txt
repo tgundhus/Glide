@@ -1,4 +1,4 @@
-Glide for Windows    0.9.0 RC 1
+Glide for Windows    0.9.0 RC 2
 Windows 11 x64   |   Portable Rust edition
 
 First launch
@@ -16,8 +16,9 @@ Voice and downloads
 
 Choose All settings & downloads. This saves the quick settings first.
 In Downloads, select Install next to a pack you want. Veya uses the model
-archives supplied with your edition. The bilingual package includes both
-English and multilingual Veya. Speech models and reply voices are separate.
+archives supplied with your edition. Choose Veya multilingual to install
+both English and multilingual Veya. Type “Glide status” to see which models
+are ready. Speech models and reply voices are separate.
 
 For English and Norwegian, install Whisper Large v3 Turbo, then choose
 Voice and set Spoken language to Automatic. Use Ctrl + Shift + Space to

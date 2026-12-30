@@ -1,4 +1,4 @@
-# Glide for Windows · RC 1 release review
+# Glide for Windows · RC 2 release review
 
 **Scope** covers the Windows 11 x64 Rust application, isolated execution helper, local Veya worker, voice and meeting packs, optional providers and per-user installer.
 
@@ -35,7 +35,7 @@ For speech evaluation, collect 200 consented English and Norwegian utterances ac
 
 ### Earlier measurements for comparison
 
-The following figures came from the **17 December 2026 beta 9 review** on one PC. They help select regression cases. They are not RC 1 results or release thresholds.
+The following figures came from the **17 December 2026 beta 9 review** on one PC. They help select regression cases. They are not RC 2 results or release thresholds.
 
 | Earlier measurement | Interpretation |
 |---|---|

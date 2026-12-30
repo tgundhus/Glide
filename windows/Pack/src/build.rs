@@ -18,6 +18,36 @@ fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
+// The installer takes its display version from the Windows resource.
+fn check_version() -> Result<()> {
+    let version = env!("CARGO_PKG_VERSION");
+    let native = include_str!("../../Native/Cargo.toml");
+    let resource = include_str!("../../Native/Glide.rc");
+    let guide = include_str!("../../Native/START HERE.txt");
+    if !native
+        .lines()
+        .any(|line| line == format!("version = \"{version}\""))
+        || !resource
+            .lines()
+            .any(|line| line.trim() == format!("VALUE \"ProductVersion\", \"{version}\""))
+        || !guide
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .ends_with(&version.replace("-rc.", " RC "))
+    {
+        return Err(
+            "Version mismatch between Glide, Setup, the quick guide and the packager".into(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn release_inputs_agree() {
+    check_version().unwrap();
+}
+
 fn resource_compiler() -> Result<PathBuf> {
     let kits = PathBuf::from(env::var_os("ProgramFiles(x86)").ok_or("Windows SDK required")?)
         .join("Windows Kits/10/bin");
@@ -78,6 +108,7 @@ pub(super) fn prepare(opts: &Options) -> Result<PathBuf> {
     if !cfg!(all(windows, target_arch = "x86_64", target_env = "msvc")) {
         return Err("Prepare Glide on Windows with the x64 MSVC toolchain".into());
     }
+    check_version()?;
     let rc = resource_compiler()?;
     let flags = rustflags(opts)?;
     let bundle = opts.stage.join("Glide");

@@ -1,6 +1,6 @@
 # Glide for Windows
 
-**0.9.0-rc.1 · Windows 11 x64 · Private test build**
+**0.9.0-rc.2 · Windows 11 x64 · Private test build**
 
 Glide is a Rust desktop companion for English and Norwegian commands. You can open apps, navigate visible controls and prepare drafts locally. Voice models, meeting transcription and an AI provider are optional. The app, Veya worker and execution helper ship together. This private build is unsigned.
 
@@ -21,6 +21,7 @@ The [quick guide](Native/START%20HERE.txt) is included in the ZIP. For an update
 | Speak once | Hold **Ctrl + Shift + Space** and release to finish. Windows must allow microphone access for desktop apps. **Show transcript first** lets you edit the recognized text before running it. |
 | Keep listening | Turn on **Toggle recording** in **Shortcuts**. Press once to start, pause between commands and press again to stop. A request that needs review can interrupt the session. |
 | Stop | Press **Esc**. Completed steps stay in place. If an action is uncertain, check the target app before repeating it. |
+| Check local setup | Choose **Glide status** in the tray, or type **Vis Glide-status**. It shows the running version, loaded Veya languages, action helper, app count, speech installation and provider setting. It makes no vendor connection. |
 | Clear or exit | Type **Clear session** to clear the current conversation. Right-click the tray icon and choose **Quit** to exit. |
 
 ### Local models
@@ -29,7 +30,7 @@ Choose **All settings & downloads → Downloads**. Pick **Install** for a new pa
 
 | Pack | What to choose |
 |---|---|
-| Veya English or Veya multilingual | Installs from the supplied archive. The bilingual release carries both. Use multilingual for Norwegian commands. Glide supplies the possible choices to Veya and verifies the selected target locally. |
+| Veya English or Veya multilingual | Installs from the supplied archive. The bilingual release carries both. Choose **Veya multilingual** for Norwegian. This also installs or verifies the required English model. Glide supplies the possible choices to Veya and verifies the selected target locally. |
 | Whisper Large v3 Turbo or Whisper Small | Under **Voice**, choose **Automatic**, **English** or **Norwegian**. Pick a fixed language if short commands are being misidentified. These CPU models require AVX2, FMA and F16C. |
 | Vosk English | A smaller option for short English commands. |
 | Reply voices | Enable **Read answers aloud** to hear local English and Norwegian replies to voice questions. |
@@ -78,18 +79,18 @@ Use an existing verified cache when available. For the initial import from the p
 
 ```powershell
 $deps = Join-Path $PWD '.tmp\glide-pack\deps'
-$seed = Join-Path $PWD 'releases\Glide-beta45\Glide-Windows-x64.zip'
+$seed = Join-Path $PWD 'releases\Glide-rc1\Glide-Windows-x64.zip'
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- import --import $seed --deps $deps --models Bilingual
 ```
 
 The seed ZIP is needed only for this import. Subsequent builds use the verified cache. See [notices and dependency inputs](Notices/README.txt). The bilingual cache supplies both optional Veya archives. Speech packs install through Glide.
 
-### Package and verify RC 1 for private testing
+### Package and verify RC 2 for private testing
 
 Set `$deps` to the absolute path of the verified native cache. Choose a fresh output directory on a volume supporting hard links. The Rust packager verifies each ZIP before publishing it and its SHA-256 sidecar. The last command repeats verification against a trusted release. Install Veya English locally or set `$env:CLICKY_VEYA_MODEL` to the absolute path of an extracted Veya English model directory before packaging.
 
 ```powershell
-$release = Join-Path $PWD 'releases\Glide-rc1'
+$release = Join-Path $PWD 'releases\Glide-rc2'
 $archive = Join-Path $release 'Glide-Windows-x64.zip'
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- release --models Bilingual --with-installer --deps $deps --output $release
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- verify --archive $archive --with-installer --check-model
@@ -99,7 +100,7 @@ Packaging builds the Rust app, executor and Veya worker from source and pins the
 
 Use `prepare` in place of `release` and omit `--output` for a local staging build. The packager prints the path to the staged `Glide` directory. Use `verify --bundle <directory>` to check that folder or `export --bundle <directory> --output <new-directory>` to package it. Both verification modes execute Glide. Use only trusted local builds.
 
-The executable’s `--check-install` mode checks hidden Windows controls, helper identity and a local mail/calendar plan. `--check-model` adds real Veya inference. These checks do not establish speech accuracy, message delivery or meeting attribution. See the [release review](GLIDE-REVIEW.md) for live acceptance criteria and [product direction](PRODUCT.md) for interaction requirements.
+The executable’s `--check-install` mode checks hidden Windows controls, helper identity and a local mail/calendar plan. `--check-model` adds English inference. `--check-bilingual` requires both models and also checks a Norwegian decision. With Glide closed, `Glide.exe --install-veya-bilingual` installs missing local packs from `runtime/` and runs both checks. It never downloads or replaces a damaged model. Exit code 3 means Glide was open. Use **Repair** in Downloads to replace damaged files. These checks do not establish speech accuracy, message delivery or meeting attribution. See the [release review](GLIDE-REVIEW.md) for live acceptance criteria and [product direction](PRODUCT.md) for interaction requirements.
 
 ### Sign a distribution build
 
@@ -113,7 +114,7 @@ $first = Join-Path $PWD '.tmp/glide-sign/first'
 $second = Join-Path $PWD '.tmp/glide-sign/second'
 $bundle = Join-Path $second 'Glide'
 $runtime = Join-Path $first 'Glide/runtime'
-$release = Join-Path $PWD 'releases/Glide-signed-rc1'
+$release = Join-Path $PWD 'releases/Glide-signed-rc2'
 & $pack prepare --stage $first --deps $deps --models Bilingual
 ```
 
