@@ -89,24 +89,30 @@ Windows source paths below are relative to `windows/` except for the Worker.
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `Native/src/main.rs`, `session.rs`, `ui.rs`, `pointer.rs` | ~90, ~1,040, ~740, ~670 | Rust entry point, task sessions, command bar, tray and companion |
-| `Native/src/natural.rs`, `plan.rs`, `calculator.rs`, `workflow.rs` | ~480, ~600, ~350, ~270 | English and Norwegian commands, local sums and action sequences |
-| `Native/src/catalog.rs`, `screen.rs`, `navigation.rs`, `planning.rs` | ~315, ~880, ~540, ~190 | Installed apps, live controls, local navigation and reviewed proposals |
-| `Native/src/voice.rs`, `veya.rs`, `executor.rs` | ~1,060, ~680, ~480 | Microphone capture, speech recognition, local decision and execution clients |
-| `Native/src/settings_ui.rs`, `settings_ui/paint.rs`, `profile.rs` | ~630, ~310, ~205 | Quick settings, rendering and profile writes |
-| `Native/src/advanced.rs`, `advanced/{widgets,providers,apps,jobs}.rs` | ~860, ~580, ~540, ~330, ~190 | Full native settings, masked tokens, shortcuts, approved apps and asynchronous jobs |
-| `Native/src/downloads.rs`, `memory.rs` | ~540, ~490 | Verified pack installation and opt-in local activity history |
-| `Native/src/mail.rs`, `messages.rs` | ~225, ~310 | Mailbox navigation, local conversation selection and draft policy |
-| `Native/src/meeting.rs`, `transcript.rs` | ~530, ~190 | Bound call recording, local transcripts and speaker identity confirmation |
-| `Native/src/chat.rs`, `questions.rs` | ~390, ~620 | Question routing, foreground checks and scoped in-memory history |
-| `Native/src/client.rs`, `client/{models,process,trust,wire}.rs` | ~570, ~430, ~320, ~400, ~500 | Verified CLI providers, model selection, attachments and transport |
-| `Native/src/provider.rs`, `provider/{wire,winhttp,tests}.rs` | ~210, ~200, ~300, ~400 | Loopback and gateway questions, streamed responses and fixtures |
+| `Native/src/main.rs`, `session.rs`, `session/status.rs`, `ui.rs`, `pointer.rs` | ~90, ~1,200, ~70, ~890, ~670 | Rust entry point, task sessions, local status, command bar and companion |
+| `Native/src/natural.rs`, `plan.rs`, `calculator.rs`, `workflow.rs` | ~560, ~660, ~350, ~270 | English and Norwegian commands, local sums and action sequences |
+| `Native/src/workflow/browser.rs` | ~410 | Verify stable tab, document, scroll and zoom changes before dependent actions |
+| `Native/src/catalog.rs`, `catalog/{roles,windows_live,tests}.rs` | ~410, ~540, ~460, ~400 | Start entries, unambiguous roles, live window selection and synthetic bilingual routing checks |
+| `Native/src/screen.rs`, `navigation.rs`, `planning.rs` | ~810, ~550, ~200 | Live controls, local navigation and reviewed proposals |
+| `Native/src/voice.rs`, `voice/{continuous,hints}.rs`, `veya.rs`, `executor.rs` | ~1,130, ~970, ~200, ~750, ~530 | Speech recognition and segmentation, local vocabulary, language-aware model requests and helper transport |
+| `Native/src/settings_ui.rs`, `settings_ui/paint.rs`, `profile.rs` | ~660, ~310, ~210 | Quick settings, rendering and profile writes |
+| `Native/src/advanced.rs`, `advanced/{widgets,providers,apps,jobs}.rs` | ~880, ~590, ~540, ~350, ~190 | Full native settings, masked tokens, shortcuts, approved apps and asynchronous jobs |
+| `Native/src/aliases.rs`, `advanced/vocabulary.rs` | ~470, ~290 | Strict reviewed JSON imports, encrypted spelling hints and staged Apps edits. Hints never authorize a target |
+| `Native/src/downloads.rs`, `memory.rs` | ~610, ~490 | Verified pack installation and opt-in local activity history |
+| `Native/src/mail.rs`, `mail/{browser,compose,navigation}.rs` | ~370, ~480, ~340, ~550 | Account and browser evidence, pending mail drafts and calendar routing |
+| `Native/src/messages.rs`, `messages/teams.rs` | ~420, ~530 | Chat selection, current recipient checks and draft policy |
+| `Native/src/meeting.rs`, `transcript.rs`, `transcript/{memory,names,review}.rs` | ~620, ~240, ~260, ~600, ~430 | Bound call recording, speaker analysis status, verified name matching and opt-in named transcripts |
+| `Native/src/chat.rs`, `questions.rs` | ~430, ~650 | Question routing, foreground checks and scoped in-memory history |
+| `Native/src/client.rs`, `client/{models,process,trust,wire}.rs` | ~600, ~430, ~480, ~400, ~710 | Verified CLI providers, model selection, attachments and transport |
+| `Native/src/provider.rs`, `provider/{wire,winhttp,tests}.rs` | ~210, ~240, ~310, ~480 | Loopback and gateway questions, streamed responses and fixtures |
 | `Native/src/visual.rs`, `visual/{identity,frame}.rs` | ~280, ~310, ~280 | Window identity, single-window capture and JPEG encoding |
-| `Native/src/reply.rs`, `synth.rs`, `synth/{voices,phonemes,model}.rs` | ~690, ~150, ~260, ~220, ~280 | Speech playback, isolated Piper worker, verified packs and ONNX inference |
-| `Executor/src/main.rs`, `protocol.rs`, `input.rs` | ~160, ~650, ~370 | Bounded transport, approved actions and verified input |
+| `Native/src/reply.rs`, `synth.rs`, `synth/{voices,phonemes,model}.rs` | ~790, ~150, ~260, ~220, ~280 | Speech playback, isolated Piper worker, verified packs and ONNX inference |
+| `Executor/src/main.rs`, `protocol.rs`, `input.rs` | ~210, ~680, ~370 | Bounded transport, approved actions and verified input |
 | `Executor/src/activate.rs`, `launch.rs`, `catalog.rs`, `start_items.rs`, `favorite.rs` | ~410, ~380, ~210, ~160, ~90 | Recheck app identity and activate the intended destination |
 | `Executor/src/navigation.rs`, `button.rs`, `field.rs`, `notepad.rs`, `calculator.rs` | ~300, ~220, ~190, ~340, ~140 | Control verification, focused text insertion and bounded app operations |
-| `Executor/src/outlook.rs`, `teams.rs`, `mattermost.rs`, `battle.rs` | ~320, ~1,150, ~1,020, ~220 | Mail and calendar checks, verified chat destinations and draft receipts |
+| `Executor/src/mail.rs`, `mail/chrome.rs` | ~380, ~250 | Verified webmail composer, single-use send receipt and browser account checks |
+| `Executor/src/outlook.rs`, `outlook/view.rs`, `outlook/view/{date,today}.rs` | ~320, ~370, ~260, ~320 | Mail and calendar views, date selection and visible appointment evidence |
+| `Executor/src/teams.rs`, `mattermost.rs`, `battle.rs` | ~1,180, ~1,090, ~220 | Verified chat destinations and draft receipts |
 | `Pack/src/` | Rust | Import pinned assets, package the Windows release and verify its contents |
 | `Installer/GlideNative.iss`, `Native/START HERE.txt`, `Notices/` | Installer, guide, notices | Per-user installation, onboarding and redistributable dependencies |
 | `Gateway/src/`, `Gateway/wrangler.toml` | Rust / WebAssembly | Authenticated vendor discovery, model selection, validation and streamed responses |

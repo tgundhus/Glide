@@ -129,6 +129,55 @@ fn digest(mut source: impl Read) -> Result<String> {
     Ok(format!("{:X}", hash.finalize()))
 }
 
+// An older signed Setup can have the right publisher and still install a
+// different release. Compare the numeric resources before executing any app.
+pub(super) fn check_file_version(path: &Path, expected: [u16; 4]) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FFI_SIGNATURE, VS_FIXEDFILEINFO,
+        VerQueryValueW,
+    };
+    use windows_sys::core::w;
+
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let invalid = || format!("Invalid version resource in {}", path.display());
+    // SAFETY: the NUL-terminated path and version buffer outlive both queries.
+    // Read the fixed structure only when the result lies within that buffer.
+    let info = unsafe {
+        let size = GetFileVersionInfoSizeW(wide.as_ptr(), null_mut());
+        if size == 0 || size > 1024 * 1024 {
+            return Err(invalid().into());
+        }
+        let mut buffer = vec![0u8; size as usize];
+        let mut block = null_mut();
+        let mut len = 0;
+        if GetFileVersionInfoW(wide.as_ptr(), 0, size, buffer.as_mut_ptr().cast()) == 0
+            || VerQueryValueW(buffer.as_ptr().cast(), w!("\\"), &mut block, &mut len) == 0
+            || len as usize != size_of::<VS_FIXEDFILEINFO>()
+            || len > size
+            || (block as usize).wrapping_sub(buffer.as_ptr() as usize) > (size - len) as usize
+        {
+            return Err(invalid().into());
+        }
+        block.cast::<VS_FIXEDFILEINFO>().read_unaligned()
+    };
+    let version = [
+        (info.dwFileVersionMS >> 16) as u16,
+        info.dwFileVersionMS as u16,
+        (info.dwFileVersionLS >> 16) as u16,
+        info.dwFileVersionLS as u16,
+    ];
+    if info.dwSignature != VS_FFI_SIGNATURE as u32 || version != expected {
+        return Err(format!(
+            "Unexpected version in {}. Found {version:?}, expected {expected:?}",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 // Validate the executable type and absence of a CLR data directory. The Inno
 // installer has an x86 bootstrap executable even when the payload is x64.
 pub(super) fn native(mut source: impl Read + Seek, name: &str) -> Result<()> {
@@ -294,6 +343,12 @@ impl Stage {
     fn check(&self, check_model: bool) -> Result<()> {
         let app = self.app();
         let runtime = app.join("runtime");
+        let version = crate::build::check_version()?;
+        check_file_version(&app.join("Glide.exe"), version)?;
+        let installer = app.join(INSTALLER);
+        if installer.try_exists()? {
+            check_file_version(&installer, version)?;
+        }
         if digest(File::open(app.join("vcruntime140.dll"))?)?
             != digest(File::open(runtime.join("vcruntime140.dll"))?)?
         {
@@ -493,6 +548,16 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("Authenticode"), "{name}: {err}");
         }
+    }
+
+    #[test]
+    fn missing_version_resource_cannot_pass() {
+        let stage = Stage::new().unwrap();
+        let file = stage.dir.join("unversioned.exe");
+        fs::write(&file, unsigned_pe()).unwrap();
+        let result = check_file_version(&file, crate::build::check_version().unwrap());
+        fs::remove_file(file).unwrap();
+        assert!(result.is_err());
     }
 
     #[test]

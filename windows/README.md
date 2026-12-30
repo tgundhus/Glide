@@ -1,8 +1,10 @@
 # Glide for Windows
 
-**0.9.0-rc.2 · Windows 11 x64 · Private test build**
+**0.9.0-rc.3 · Windows 11 x64 · Private test build**
 
-Glide is a Rust desktop companion for English and Norwegian commands. You can open apps, navigate visible controls and prepare drafts locally. Voice models, meeting transcription and an AI provider are optional. The app, Veya worker and execution helper ship together. This private build is unsigned.
+Glide is a Rust desktop companion for English and Norwegian commands. You can open apps, navigate visible controls and prepare drafts locally. Voice models, meeting transcription and an AI provider are optional. The app, Veya worker and execution helper ship together.
+
+This guide follows the RC 3 source under development. Earlier ZIPs with the same version can lack changes described here. Keep unsigned test builds private. Match test results to the exact archive and its SHA-256 digest.
 
 ## First run
 
@@ -12,6 +14,8 @@ Glide is a Rust desktop companion for English and Norwegian commands. You can op
 4. Press **Ctrl + comma** in the bar or right-click the tray icon and choose **Settings**. **All settings & downloads** saves the quick settings and opens the full window. **Cancel** discards unsaved edits in the current window. An explicit install, sign-in or history deletion takes effect separately.
 
 The [quick guide](Native/START%20HERE.txt) is included in the ZIP. For an update, quit Glide first. Run the new installer or extract the new portable release into a different folder. Mixing helper versions can prevent startup. Your profile and downloaded packs live under `%LOCALAPPDATA%\Clicky`. Check that folder for meeting files and other data you want to keep before removing it.
+
+If you have the previous Windows edition, keep the default **Glide Native** folder. Setup uses a separate shortcut named **Glide Native** when it detects the other edition. Run one copy at a time. Setup checks the supplied offline packs and notices before copying. If a pack is incomplete or damaged, extract the complete archive again. Setup also blocks an accidental downgrade.
 
 ## Everyday controls
 
@@ -40,14 +44,41 @@ Choose **All settings & downloads → Downloads**. Pick **Install** for a new pa
 
 **Apps** indexes Start menu entries. Use **Add app** to approve a local executable outside Start. Glide verifies its fingerprint before launch. If an update changes that file, remove the saved shortcut and add the updated app.
 
-- **Open my email and check my calendar for today** or **Åpne e-posten min og sjekk kalenderen min i dag**. Choose your destination under **Apps → Mail and calendar**. **Find Outlook accounts** offers possible inboxes for you to select and add. A desktop calendar check needs a verified Outlook window. A count covers only visible entries.
+Exact commands can work while Veya is loading. For less familiar app requests, Glide can ask Veya to rank the available roles and offer a suggestion. If several apps fit a role and there’s no clear default, use the app’s full Start name. Spoken requests can pass the detected language to Veya when choosing an app or a visible control.
+
+- **Open my email and check my calendar for today** or **Åpne e-posten min og sjekk kalenderen min i dag**. Choose your destination under **Apps → Mail and calendar**. **Find Outlook accounts** offers possible inboxes for you to select and add. Desktop Outlook needs a verified calendar view. For tomorrow, Glide checks the selected date. A count covers only visible entries.
 - **Open Calculator, then open Notepad and type “Call Sam”**. The destination editor must be empty. Glide checks inserted text and leaves the file unsaved.
-- **Skriv til Johan på Teams: «Hei, hvordan går det?»**. A writing request prepares a draft when **Place verified drafts automatically** is enabled. Name the app if more than one is open. Use the full display name when a first name is ambiguous. For a detached Battle.net chat on another display, name Battle.net explicitly.
+- **Skriv til Johan på Teams: «Hei, hvordan går det?»**. A writing request prepares a draft when **Place verified drafts automatically** is enabled. To send in Teams using just a first name, bring the intended chat to the front first. Use the full display name to switch chats for a send. For a detached Battle.net chat on another display, name Battle.net explicitly.
 - **Click Search**. Control lookup depends on what Windows can identify in the foreground app. Use its displayed label. Ambiguous controls, protected windows, focus changes and missing accessibility information can stop an action.
 
 A send requires explicit intent, a verified recipient and the exact text. Existing drafts are preserved. A press alone does not prove delivery. Check the destination before retrying a send. A browser accepting a URL or shortcut likewise leaves the website’s result unverified.
 
-Glide compiles supported workflows locally. For eligible unfamiliar navigation, it can offer a provider-assisted plan for review. The execution helper checks each destination and effect. Suggested steps and actual results are shown separately. A failed verification stops the run. Automatic questions do not grant permission to execute a plan.
+Glide compiles supported workflows locally. A browser shortcut followed by another browser action, click or pointer request needs a stable change in the active tab, page, scroll position or zoom level. If the browser hides that information, Glide can stop before sending the shortcut or before the next step. Check the browser before repeating the command.
+
+For eligible unfamiliar navigation, Glide can offer a provider-assisted plan for review. Check the preview and choose **✓** to continue while the intended window is active. If the preview expires, ask again. Automatic questions do not grant permission to execute a plan.
+
+### Names and inboxes
+
+In **All settings & downloads → Apps**, choose **Spelling hints**. Select **Contact** or **App**, enter what Glide heard and the preferred spelling, then choose **Add spelling → Save**. Use **Edit a saved spelling** to update or remove one. Whisper can use a limited set of preferred spellings, with recent edits first. A hint cannot select a recipient, rewrite your message or authorize an action.
+
+To add several entries, choose **Import names and inboxes**. **Copy prompt** gives you a generic request to paste into an assistant yourself. You can also prepare the JSON directly. This example uses fictional data.
+
+```json
+{
+  "mailboxes": [{"provider": "Gmail", "address": "alex@example.org"}],
+  "names": [{"scope": "contact", "alias": "Ase", "name": "Åse Nord"}]
+}
+```
+
+Use `Gmail` or `Outlook` for a mailbox and `contact` or `app` for a spelling. Paste up to eight entries in one import. Choose **Review entries**, check every new item, then approve the list. **Save** keeps the changes. **Cancel** discards the panel’s unsaved changes. Exact duplicates are skipped. Fix conflicting spellings or unexpected fields before importing.
+
+Windows encrypts saved spelling hints for your user account. Mailbox addresses stay in Glide’s local profile and can appear in a webmail link when you open the account. Anonymous mode pauses imports and use of saved spellings and inboxes. Turning off window recognition also pauses spelling hints.
+
+### Webmail drafts
+
+Select a saved Gmail or Outlook web mailbox and enable **Recognize windows**. Replace the example address in **Write an email to alex@example.org saying Hello** with one you control. Review the single recipient and one-line body in Glide. Say **Open draft** to place it in a verified empty editor, **Yes, send** to request submission or **Cancel** to discard it in Glide. The pending draft expires after three minutes of inactivity and is tied to the current window and profile.
+
+Glide opens the compose page without putting the recipient or body in the URL. A redirect, hidden sender, unfamiliar browser layout or existing text can prevent verification. A provider can sync drafts once entered. If Glide reports an uncertain submission, inspect Drafts and Sent before retrying.
 
 ## Providers and privacy
 
@@ -57,7 +88,7 @@ In **Provider**, choose **No provider** to keep questions local. To handle eligi
 - **Local server** supports Ollama and LM Studio presets. Enter the loaded model ID and a loopback endpoint ending in `/v1/chat/completions`. **Check port** checks only whether a listener answers.
 - A [Glide gateway](Gateway/README.md) needs a Worker URL, model ID and gateway token. Keep vendor keys on the Worker. Windows protects the saved token for your account and that exact URL.
 
-**Ask automatically** allows eligible unanswered questions to go to the chosen provider. With window recognition and sharing enabled, a visual question can include one fresh image of the active window, app metadata and an available game build. Verified game windows can qualify for automatic sharing. Other eligible windows require review. Glide stops if it cannot verify the original window. It does not share a whole monitor or retain images in chat history.
+**Ask automatically** allows eligible unanswered questions to go to the chosen provider. If you name a specific provider in a question, Glide checks the selection first. A mismatch stops the request. With window recognition and sharing enabled, a visual question can include one fresh image of the active window, app metadata and an available game build. Verified game windows can qualify for automatic sharing. Other eligible windows require review. Glide stops if it cannot verify the original window. It does not share a whole monitor or retain images in chat history.
 
 **Include recent chat in follow-ups** keeps up to ten text exchanges and 4,000 UTF-16 code units in memory for five minutes after the latest answer. History is scoped to the same window and profile. **Anonymous mode** pauses personal memory, saved inboxes and chat context. It preserves prior records and choices. Provider sharing, recorded audio and transcripts have separate controls.
 
@@ -67,11 +98,13 @@ Both local history options require opt-in and window recognition. **Remember app
 
 Get the participants’ consent. Bring a single supported desktop call into view with its controls visible, say **Record my meeting** and check the detected app. Glide captures audio from the selected call process and the microphone separately. Use the recording indicator or say **Stop recording** to finish.
 
-Find local files under `%LOCALAPPDATA%\Clicky\Meetings`. Speaker names depend on visible participant indicators and explicit approval. An uncertain match can remain numbered. Previously confirmed names require fresh identity evidence in a later meeting. Glide does not build voiceprints. Meeting audio, transcripts and speaker labels stay out of provider requests.
+Find local files under `%LOCALAPPDATA%\Clicky\Meetings`. With speaker analysis enabled, check the completion message. It distinguishes a numbered transcript, no detected speakers, speech that could not be assigned and a failed analysis. If detection fails after transcription, the saved audio and transcript remain available.
+
+To use names, opt in during recording setup and keep the participant indicators visible. In **Review speaker names**, leave uncertain names blank and choose **Save named copy**. The original transcript stays unchanged. **Remember for 90 days** applies to an individual confirmed name. Reuse requires fresh evidence matching the app, participant address and roster name in a later call. Anonymous mode pauses name recognition. Glide does not build voiceprints. Meeting audio, transcripts and speaker labels stay out of provider requests.
 
 ## Build and verify
 
-Use Windows x64, stable Rust with the MSVC toolchain and rust-docs, C++ build tools and the Windows SDK resource compiler. Install Inno Setup 6 to include the installer. Keep the matching Veya checkout at `../Laya-Pro` or pass an absolute path with `--veya-root`. Cache the locked Cargo dependencies before building offline. Run these commands from the Clicky repository root.
+Use Windows x64, stable Rust with the MSVC toolchain and rust-docs, C++ build tools and the Windows SDK resource compiler. The installer’s file hash checks require Inno Setup 6.5 or later. Keep the matching Veya checkout at `../Laya-Pro` or pass an absolute path with `--veya-root`. Cache the locked Cargo dependencies before building offline. Run these commands from the Clicky repository root.
 
 ### Prepare the native dependency cache
 
@@ -85,18 +118,18 @@ cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -
 
 The seed ZIP is needed only for this import. Subsequent builds use the verified cache. See [notices and dependency inputs](Notices/README.txt). The bilingual cache supplies both optional Veya archives. Speech packs install through Glide.
 
-### Package and verify RC 2 for private testing
+### Package and verify RC 3 for private testing
 
 Set `$deps` to the absolute path of the verified native cache. Choose a fresh output directory on a volume supporting hard links. The Rust packager verifies each ZIP before publishing it and its SHA-256 sidecar. The last command repeats verification against a trusted release. Install Veya English locally or set `$env:CLICKY_VEYA_MODEL` to the absolute path of an extracted Veya English model directory before packaging.
 
 ```powershell
-$release = Join-Path $PWD 'releases\Glide-rc2'
+$release = Join-Path $PWD 'releases\Glide-rc3'
 $archive = Join-Path $release 'Glide-Windows-x64.zip'
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- release --models Bilingual --with-installer --deps $deps --output $release
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- verify --archive $archive --with-installer --check-model
 ```
 
-Packaging builds the Rust app, executor and Veya worker from source and pins the two helpers before building the app. The bundle keeps native libraries, notices, helper binaries and optional model archives under `runtime/`. A standalone Cargo build lacks the release pins required for desktop actions.
+Packaging builds the Rust app, executor and Veya worker from source and pins the two helpers before building the app. The packager checks version consistency across the application, installer, quick guide and release tooling. It also checks the installer’s offline model and notice hashes. The bundle keeps native libraries, notices, helper binaries and optional model archives under `runtime/`. A standalone Cargo build lacks the release pins required for desktop actions.
 
 Use `prepare` in place of `release` and omit `--output` for a local staging build. The packager prints the path to the staged `Glide` directory. Use `verify --bundle <directory>` to check that folder or `export --bundle <directory> --output <new-directory>` to package it. Both verification modes execute Glide. Use only trusted local builds.
 
@@ -114,7 +147,7 @@ $first = Join-Path $PWD '.tmp/glide-sign/first'
 $second = Join-Path $PWD '.tmp/glide-sign/second'
 $bundle = Join-Path $second 'Glide'
 $runtime = Join-Path $first 'Glide/runtime'
-$release = Join-Path $PWD 'releases/Glide-signed-rc2'
+$release = Join-Path $PWD 'releases/Glide-signed-rc3'
 & $pack prepare --stage $first --deps $deps --models Bilingual
 ```
 

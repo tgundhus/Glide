@@ -1,4 +1,4 @@
-Glide for Windows    0.9.0 RC 2
+Glide for Windows    0.9.0 RC 3
 Windows 11 x64   |   Portable Rust edition
 
 First launch

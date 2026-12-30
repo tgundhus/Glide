@@ -18,18 +18,36 @@ fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-// The installer takes its display version from the Windows resource.
-fn check_version() -> Result<()> {
+// Setup uses the numeric version to distinguish upgrades from rollbacks.
+pub(super) fn check_version() -> Result<[u16; 4]> {
     let version = env!("CARGO_PKG_VERSION");
     let native = include_str!("../../Native/Cargo.toml");
     let resource = include_str!("../../Native/Glide.rc");
     let guide = include_str!("../../Native/START HERE.txt");
+    let numbers = resource
+        .lines()
+        .find_map(|s| s.strip_prefix("FILEVERSION "))
+        .ok_or("Missing FILEVERSION")?;
+    let components: [u16; 4] = numbers
+        .split(',')
+        .map(str::parse::<u16>)
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .try_into()
+        .map_err(|_| "Expected four version components")?;
+    let numeric = numbers.replace(',', ".");
     if !native
         .lines()
         .any(|line| line == format!("version = \"{version}\""))
         || !resource
             .lines()
             .any(|line| line.trim() == format!("VALUE \"ProductVersion\", \"{version}\""))
+        || !resource
+            .lines()
+            .any(|line| line == format!("PRODUCTVERSION {numbers}"))
+        || !resource
+            .lines()
+            .any(|line| line.trim() == format!("VALUE \"FileVersion\", \"{numeric}\""))
+        || !numeric.starts_with(&format!("{}.", version.split('-').next().unwrap()))
         || !guide
             .lines()
             .next()
@@ -40,12 +58,46 @@ fn check_version() -> Result<()> {
             "Version mismatch between Glide, Setup, the quick guide and the packager".into(),
         );
     }
+    Ok(components)
+}
+
+fn check_model_pins(script: &str) -> Result<()> {
+    let pins = runtime::pins("Bilingual")?;
+    for (key, filename) in [
+        ("EnglishZip", "veya-english-int8.zip"),
+        ("EnglishNotice", "VEYA-NOTICE.txt"),
+        ("MultiZip", "veya-multilingual-int8.zip"),
+        ("MultiNotice", "VEYA-LANGUAGES-NOTICE.txt"),
+    ] {
+        let hash = pins.get(filename).ok_or("Missing offline model pin")?;
+        let definition = format!("#define {key} \"{hash}\"");
+        let source = format!("Source: \"{{src}}\\runtime\\{filename}\";");
+        let check = format!("Hash: \"{{#{key}}}\";");
+        if !script.lines().any(|line| line == definition)
+            || !script
+                .lines()
+                .any(|line| line.starts_with(&source) && line.contains(&check))
+        {
+            return Err(format!("Stale installer pin for {filename}").into());
+        }
+    }
     Ok(())
 }
 
 #[test]
 fn release_inputs_agree() {
     check_version().unwrap();
+}
+
+#[test]
+fn installer_must_use_the_pinned_offline_packs() {
+    let script = include_str!("../../Installer/GlideNative.iss");
+    check_model_pins(script).unwrap();
+    for key in ["EnglishZip", "EnglishNotice", "MultiZip", "MultiNotice"] {
+        let stale = script.replace(&format!("#define {key} "), &format!("#define {key} 0"));
+        assert!(check_model_pins(&stale).is_err());
+        assert!(check_model_pins(&script.replace(&format!("{{#{key}}}"), "")).is_err());
+    }
 }
 
 fn resource_compiler() -> Result<PathBuf> {
@@ -186,6 +238,8 @@ pub(super) fn prepare(opts: &Options) -> Result<PathBuf> {
 }
 
 pub(super) fn installer(windows: &Path, payload: &Path, bundle: &Path, setup: &Path) -> Result<()> {
+    let script = windows.join("Installer/GlideNative.iss");
+    check_model_pins(&fs::read_to_string(&script)?)?;
     let compiler = ["LOCALAPPDATA", "ProgramFiles(x86)", "ProgramFiles"]
         .into_iter()
         .filter_map(|name| {
@@ -196,17 +250,18 @@ pub(super) fn installer(windows: &Path, payload: &Path, bundle: &Path, setup: &P
             Some(dir.join("Inno Setup 6/ISCC.exe"))
         })
         .find(|path| path.is_file())
-        .ok_or("Install Inno Setup 6 to package Glide")?;
+        .ok_or("Install Inno Setup 6.5 or later to package Glide")?;
     fs::create_dir(setup)?;
     run(Command::new(compiler)
         .arg("/Q")
         .arg(format!("/DSourceFolder={}", payload.display()))
         .arg(format!("/O{}", setup.display()))
-        .arg(windows.join("Installer/GlideNative.iss")))?;
+        .arg(script))?;
     let built = setup.join(INSTALLER);
     if fs::read_dir(setup)?.count() != 1 || !built.is_file() || built.metadata()?.len() == 0 {
         return Err("Expected one standalone native installer".into());
     }
+    crate::verify::check_file_version(&built, check_version()?)?;
     let hash = sha256(&built)?;
     fs::write(
         setup.join(format!("{INSTALLER}.sha256")),
