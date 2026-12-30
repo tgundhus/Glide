@@ -1,5 +1,4 @@
-//! .NET wrote DateTimeOffset.UtcNow with up to seven fractional digits.
-//! FILETIME keeps the same granularity through migration.
+//! Save local activity in UTC with the 100 ns precision of Windows FILETIME.
 use serde::{Deserialize, Deserializer, Serializer};
 use windows_sys::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
@@ -83,16 +82,29 @@ fn parse(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::Item;
+
     #[test]
-    fn dotnet_utc_precision() {
-        let base = parse("2024-02-29T01:02:03Z").unwrap();
-        assert_eq!(
-            parse("2024-02-29T01:02:03.0210041+00:00"),
-            Some(base + 210041)
-        );
-        assert_eq!(parse("2024-02-29T01:02:03.2+00:00"), Some(base + 2_000_000));
-        for s in ["2024-02-30T01:02:03Z", "2024-02-29T01:02:03", "bad"] {
-            assert!(parse(s).is_none());
+    fn saved_activity_preserves_subsecond_order() {
+        let second = now() / SECOND * SECOND;
+        for seen in [second - 1, second, second + 1, second + SECOND - 1] {
+            let item = Item::new("app", "", "Notepad", seen);
+            let bytes = serde_json::to_vec(&item).unwrap();
+            assert_eq!(serde_json::from_slice::<Item>(&bytes).unwrap().seen, seen);
+        }
+    }
+
+    #[test]
+    fn saved_activity_requires_a_valid_utc_date() {
+        let mut item = serde_json::to_value(Item::new("app", "", "Notepad", now())).unwrap();
+        for invalid in [
+            "2024-02-30T01:02:03Z",
+            "2024-02-29T01:02:03",
+            "2024-02-29T01:02:03.12345678Z",
+            "bad",
+        ] {
+            item["Seen"] = invalid.into();
+            assert!(serde_json::from_value::<Item>(item.clone()).is_err());
         }
     }
 }

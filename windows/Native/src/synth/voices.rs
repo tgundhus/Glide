@@ -166,7 +166,7 @@ pub(crate) fn verify_tree(
     if tree.entries.len() != limit || tree.remaining != 0 {
         return Err(());
     }
-    // .NET StringComparer.Ordinal orders UTF-16 code units. Hash UTF-8 relative
+    // Sort by UTF-16 code units. Hash each UTF-8 relative
     // path + NUL + uppercase file digest (or "/" for a directory) + LF.
     tree.entries
         .sort_unstable_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
