@@ -99,7 +99,7 @@ impl Options {
             signed_helpers: None,
             publisher: None,
             stage: cache.join(temporary_name()),
-            output: root.join("releases/Glide-rc3"),
+            output: root.join("releases/Glide-rc4"),
             bundle: None,
             archive: None,
             installer: false,

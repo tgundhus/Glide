@@ -1,10 +1,10 @@
 # Glide for Windows
 
-**0.9.0-rc.3 · Windows 11 x64 · Private test build**
+**0.9.0-rc.4 · Windows 11 x64 · Private test build**
 
 Glide is a Rust desktop companion for English and Norwegian commands. You can open apps, navigate visible controls and prepare drafts locally. Voice models, meeting transcription and an AI provider are optional. The app, Veya worker and execution helper ship together.
 
-This guide follows the RC 3 source under development. Earlier ZIPs with the same version can lack changes described here. Keep unsigned test builds private. Match test results to the exact archive and its SHA-256 digest.
+This guide follows the RC 4 source under development. Earlier ZIPs with the same version can lack changes described here. Keep unsigned test builds private. Match test results to the exact archive and its SHA-256 digest.
 
 ## First run
 
@@ -44,7 +44,9 @@ Choose **All settings & downloads → Downloads**. Pick **Install** for a new pa
 
 **Apps** indexes Start menu entries. Use **Add app** to approve a local executable outside Start. Glide verifies its fingerprint before launch. If an update changes that file, remove the saved shortcut and add the updated app.
 
-Exact commands can work while Veya is loading. For less familiar app requests, Glide can ask Veya to rank the available roles and offer a suggestion. If several apps fit a role and there’s no clear default, use the app’s full Start name. Spoken requests can pass the detected language to Veya when choosing an app or a visible control.
+Exact commands work while Veya loads. Try “Next tab then zoom in” or “Open my email and check my calendar for today”. The latter opens the mail and calendar views. It doesn't read out your appointments. You can also ask “Hva er klokka?” or “Which app am I in?” locally. App identification requires active window recognition.
+
+Describe an app by what you need it for. Try “Open something for taking notes” or “Åpne noe for å spille musikk”. Glide checks the installed apps and resolves the whole sequence before starting. If several apps fit and there’s no clear default, use the app’s full Start name. For less familiar requests, Veya can rank app roles or visible controls locally and suggest a match. Voice commands include the detected language when available.
 
 - **Open my email and check my calendar for today** or **Åpne e-posten min og sjekk kalenderen min i dag**. Choose your destination under **Apps → Mail and calendar**. **Find Outlook accounts** offers possible inboxes for you to select and add. Desktop Outlook needs a verified calendar view. For tomorrow, Glide checks the selected date. A count covers only visible entries.
 - **Open Calculator, then open Notepad and type “Call Sam”**. The destination editor must be empty. Glide checks inserted text and leaves the file unsaved.
@@ -118,12 +120,12 @@ cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -
 
 The seed ZIP is needed only for this import. Subsequent builds use the verified cache. See [notices and dependency inputs](Notices/README.txt). The bilingual cache supplies both optional Veya archives. Speech packs install through Glide.
 
-### Package and verify RC 3 for private testing
+### Package and verify RC 4 for private testing
 
 Set `$deps` to the absolute path of the verified native cache. Choose a fresh output directory on a volume supporting hard links. The Rust packager verifies each ZIP before publishing it and its SHA-256 sidecar. The last command repeats verification against a trusted release. Install Veya English locally or set `$env:CLICKY_VEYA_MODEL` to the absolute path of an extracted Veya English model directory before packaging.
 
 ```powershell
-$release = Join-Path $PWD 'releases\Glide-rc3'
+$release = Join-Path $PWD 'releases\Glide-rc4'
 $archive = Join-Path $release 'Glide-Windows-x64.zip'
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- release --models Bilingual --with-installer --deps $deps --output $release
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- verify --archive $archive --with-installer --check-model
@@ -147,7 +149,7 @@ $first = Join-Path $PWD '.tmp/glide-sign/first'
 $second = Join-Path $PWD '.tmp/glide-sign/second'
 $bundle = Join-Path $second 'Glide'
 $runtime = Join-Path $first 'Glide/runtime'
-$release = Join-Path $PWD 'releases/Glide-signed-rc3'
+$release = Join-Path $PWD 'releases/Glide-signed-rc4'
 & $pack prepare --stage $first --deps $deps --models Bilingual
 ```
 
