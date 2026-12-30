@@ -74,6 +74,25 @@ pub(crate) fn private(text: &str) -> bool {
     ).is_match(text)
 }
 
+// A negated symptom is different from a refusal to share. Match the entire
+// question with a closed vocabulary so an extra instruction or opt-out
+// always goes through the normal command filter.
+fn negated_problem(words: &str) -> bool {
+    if words.starts_with("why ") {
+        return re!(
+            r"^why (?:(?:can'?t i|can i not|couldn'?t i) (?:finish|complete|solve|beat) ",
+            r"(?:it|this|(?:this|the|my)(?: current)? (?:quest|mission|objective|level|puzzle))|",
+            r"(?:doesn'?t|won'?t|isn'?t) (?:it|this|this (?:quest|game|page|app)) (?:work|load|working|loading)|",
+            r"(?:does|is) (?:it|this) not (?:work|load|working|loading))$"
+        ).is_match(words);
+    }
+    words.starts_with("hvorfor ") && re!(
+        r"^hvorfor (?:(?:fungerer|virker) (?:ikke|ikkje)|(?:kan|klarer) jeg ikke (?:å )?(?:fullføre|løse)|",
+        r"får jeg ikke (?:fullført|løst)) (?:den|det|dette|oppdraget|questen|dette (?:oppdraget|spillet)|",
+        r"denne (?:questen|siden|appen))$"
+    ).is_match(words)
+}
+
 fn command(text: &str) -> bool {
     re!(
         r"(?:^|[?!.,:;] *|\b(?:and|og|also|så|please|you|du) )(?:text|say|si|clear|svar|lag|make|read|les)\b|",
@@ -259,13 +278,14 @@ impl History {
             return (Route::Review, false);
         }
         let normalized = normalize(text);
-        if private(&normalized) || command(&normalized) {
+        if private(&normalized) {
             return (Route::Review, false);
         }
         let topic = re!(r"^(?:new (?:topic|question)|nytt (?:tema|spørsmål))[,:.! ]+");
         let start = topic.find(&normalized);
         let words = phrase(start.map_or(normalized.as_str(), |m| &normalized[m.end()..]));
-        if words.is_empty() {
+        let problem = negated_problem(words);
+        if words.is_empty() || (!problem && command(&normalized)) {
             return (Route::Review, false);
         }
         let instructions = guide_request(words);
@@ -280,7 +300,8 @@ impl History {
             return (Route::Review, false);
         }
         let previous = saved.as_ref().filter(|_| start.is_none());
-        let image = visual(words, target)
+        let image = (problem && re!(r"\b(?:this|dette|denne)\b").is_match(words))
+            || visual(words, target)
             || previous.is_some_and(|thread| {
                 thread.visual_topic
                     && matches!(
@@ -604,6 +625,75 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn negated_symptoms_keep_the_original_question_and_visual_scope() {
+        let game = target("Wow");
+        let mut h = History::default();
+        for request in [
+            "Why can’t I finish this quest?",
+            "Why can I not complete my current quest?",
+            "Why isn't this working?",
+            "Hvorfor fungerer ikke dette oppdraget?",
+            "Hvorfor klarer jeg ikke å fullføre denne questen?",
+            "Hvorfor får jeg ikke fullført oppdraget?",
+        ] {
+            assert_eq!(
+                h.route(request, &game, MODEL, true),
+                Route::Visual,
+                "{request}"
+            );
+            assert_eq!(
+                h.messages(request, &game, MODEL, true, true)[1]["content"],
+                request
+            );
+        }
+        h.remember(
+            "What is a heat pump?",
+            "It transfers heat.",
+            &game,
+            MODEL,
+            false,
+        );
+        for request in ["Why won't it work?", "Hvorfor fungerer ikke den?"] {
+            assert_eq!(h.route(request, &game, MODEL, true), Route::Text);
+            assert_eq!(h.messages(request, &game, MODEL, true, false).len(), 4);
+            assert!(h.messages(request, &game, MODEL, true, true).is_empty());
+        }
+    }
+
+    #[test]
+    fn negation_is_not_permission_to_share_or_run_an_action() {
+        let game = target("Wow");
+        let mut h = History::default();
+        h.remember(FIRST, "Which version?", &game, MODEL, true);
+        for request in [
+            "Why can't I finish this quest? Don't share my screen.",
+            "Don't send this. Why can't I finish this quest?",
+            "Why can't I finish this quest without sharing?",
+            "Why can't I finish this quest and click Continue?",
+            "Why can't I open my inbox?",
+            "Why can't I finish this quest? My password is secret.",
+            "Why can't you send this to Johan?",
+            "Ikke del skjermen. Hvorfor fungerer ikke dette oppdraget?",
+            "Hvorfor fungerer ikke dette oppdraget? Ikke bruk AI.",
+            "Hvorfor fungerer ikke dette oppdraget og åpne Teams",
+            "Hvorfor fungerer ikke passordet mitt?",
+        ] {
+            assert_eq!(
+                h.route(request, &game, MODEL, true),
+                Route::Review,
+                "{request}"
+            );
+            assert!(h.messages(request, &game, MODEL, true, false).is_empty());
+        }
+        let request = "Why can't I finish this quest?";
+        assert_eq!(
+            h.route(request, &target("Outlook"), MODEL, true),
+            Route::Review
+        );
+        assert_eq!(h.route(request, &game, "", true), Route::Review);
     }
 
     #[test]
