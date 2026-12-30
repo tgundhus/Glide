@@ -150,12 +150,19 @@ impl Editor {
             .child(0, ROLE_SYSTEM_APPLICATION)?
             .child(0, ROLE_SYSTEM_APPLICATION)?;
         let header = chat.button(1, recipient)?;
-        chat.child(2, ROLE_SYSTEM_GRAPHIC)?;
-        chat.child(3, ROLE_SYSTEM_STATICTEXT)?;
-        chat.button(4, "Add People")?;
-        chat.button(5, "Open chat in a new window")?;
-        chat.button(6, "Join Voice Chat")?;
-        let conversation = chat.child(7, ROLE_SYSTEM_GROUPING)?;
+        // A contact without game presence has neither an icon nor status text.
+        // Accept the seven-child compact layout only with all three exact controls.
+        let first_action = if chat.count()? == 7 {
+            2
+        } else {
+            chat.child(2, ROLE_SYSTEM_GRAPHIC)?;
+            chat.child(3, ROLE_SYSTEM_STATICTEXT)?;
+            4
+        };
+        chat.button(first_action, "Add People")?;
+        chat.button(first_action + 1, "Open chat in a new window")?;
+        chat.button(first_action + 2, "Join Voice Chat")?;
+        let conversation = chat.child(first_action + 3, ROLE_SYSTEM_GROUPING)?;
         let controls = conversation
             .child(1, ROLE_SYSTEM_GROUPING)?
             .child(0, ROLE_SYSTEM_GROUPING)?;
@@ -279,6 +286,19 @@ mod tests {
         ] {
             assert!(!receipt.matches([7; 32], replacement, 99));
         }
+    }
+
+    #[test]
+    #[ignore = "Read-only signed launcher rejection. Set GLIDE_TEST_BATTLENET_HWND to the launcher, not a chat."]
+    fn live_host_without_actions() {
+        crate::probe_window("GLIDE_TEST_BATTLENET_HWND", |target| {
+            let process = activate::process(target.pid).unwrap();
+            let path = activate::image(*process).unwrap();
+            let _image = super::super::pin(target, &path).unwrap();
+            // Even a signed, visible Battle.net launcher must never qualify as a chat.
+            activate::eligible(target, false).unwrap();
+            assert!(matches!(renderer(target), Err(Failure::Changed)));
+        });
     }
 
     #[test]

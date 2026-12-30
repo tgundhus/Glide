@@ -115,6 +115,7 @@ fn supported_browser(file: &str, class: &str) -> bool {
             "brave.exe",
             "vivaldi.exe",
             "opera.exe",
+            "arc.exe",
         ]
         .iter()
         .any(|name| file.eq_ignore_ascii_case(name)),
@@ -122,7 +123,7 @@ fn supported_browser(file: &str, class: &str) -> bool {
     }
 }
 
-fn browser_process(target: &Target) -> Result<Owned<HANDLE>, Failure> {
+pub(crate) fn browser_process(target: &Target) -> Result<Owned<HANDLE>, Failure> {
     // SAFETY: OpenProcess gives this worker ownership of one non-inheritable query handle.
     let process = unsafe {
         Owned::new(
@@ -299,6 +300,8 @@ mod tests {
     #[test]
     fn accepts_matching_browser_windows_only() {
         assert!(supported_browser("MSEdge.exe", "Chrome_WidgetWin_1"));
+        assert!(supported_browser("Arc.exe", "Chrome_WidgetWin_1"));
+        assert!(!supported_browser("Arc.exe", "MozillaWindowClass"));
         assert!(supported_browser("firefox.exe", "MozillaWindowClass"));
         assert!(!supported_browser("firefox.exe", "Chrome_WidgetWin_1"));
         assert!(!supported_browser("chrome.exe", "#32770"));

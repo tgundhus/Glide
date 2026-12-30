@@ -93,27 +93,8 @@ fn valid_title(title: &str, recipient: &str) -> bool {
         if *who == recipient && !org.is_empty() && !account.is_empty())
 }
 
-fn presence(status: &str) -> bool {
-    matches!(
-        status,
-        "Borte"
-            | "Tilgjengelig"
-            | "Opptatt"
-            | "Ikke forstyrr"
-            | "Frakoblet"
-            | "I et møte"
-            | "I en samtale"
-            | "Straks tilbake"
-            | "Away"
-            | "Available"
-            | "Busy"
-            | "Do not disturb"
-            | "Offline"
-            | "In a meeting"
-            | "In a call"
-            | "Be right back"
-    )
-}
+mod status;
+use status::presence;
 
 // UIA's substring filter also finds groups and people with longer names.
 // A second possible copy of this person with an unknown status blocks use.
@@ -447,14 +428,9 @@ pub(crate) fn check(
         body: String::new(),
     };
     message.validate(true)?;
-    let bound = bind(&target, &message, false)?;
-    let empty = bound.initial.contains("").map_err(|_| Failure::Changed)?;
-    target.check()?;
-    if empty {
-        Ok(())
-    } else {
-        Err(Failure::TeamsOccupied)
-    }
+    // Navigation requires the verified direct chat, never an empty composer.
+    // Leave any draft unread. The write path checks emptiness before SetValue.
+    bind(&target, &message, false).map(drop)
 }
 
 fn row_header(label: &str) -> Option<&str> {
@@ -801,6 +777,38 @@ mod tests {
     const TITLE: &str = "Chat | Alex Morgan | Org | Account | Microsoft Teams";
 
     #[test]
+    #[ignore = "Read-only Teams host and chat tab check. Requires GLIDE_TEST_TEAMS_HWND."]
+    fn live_host_without_actions() {
+        crate::probe_window("GLIDE_TEST_TEAMS_HWND", |target| {
+            let _host = verified_host(target.pid).unwrap();
+            let client = button::automation_client().unwrap();
+            // SAFETY: Restrict UIA to this pinned host and the fixed chat tab.
+            // Query metadata only, without reading names, conversations or field text.
+            unsafe {
+                let root = client.ElementFromHandle(target.hwnd()).unwrap();
+                assert_eq!(root.CurrentProcessId().unwrap() as u32, target.pid);
+                assert!(root.CurrentNativeWindowHandle().unwrap() == target.hwnd());
+                let condition = client
+                    .CreatePropertyCondition(UIA_AutomationIdPropertyId, &TAB.into())
+                    .unwrap();
+                let tab = root.FindFirst(TreeScope_Descendants, &condition).unwrap();
+                let pid = tab.CurrentProcessId().unwrap() as u32;
+                assert_ne!(pid, target.pid);
+                let _renderer = activate::webview_process(pid).unwrap();
+                assert!(tab.CurrentControlType().unwrap() == UIA_TabItemControlTypeId);
+                assert!(tab.CurrentIsEnabled().unwrap().as_bool());
+                let _selected = tab
+                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    )
+                    .unwrap()
+                    .CurrentIsSelected()
+                    .unwrap();
+            }
+        });
+    }
+
+    #[test]
     fn focus_requires_the_exact_teams_entry_and_live_host() {
         let entry = serde_json::json!({
             "name": "Microsoft Teams", "package": FAMILY, "id": APP_ID, "target": "", "arguments": ""
@@ -939,6 +947,28 @@ mod tests {
             scope: format!("{:X}", Sha256::digest(TITLE.as_bytes())),
             body: "kommer du inn?".into(),
         }
+    }
+
+    #[test]
+    fn external_badge_does_not_strip_group_members_or_bypass_identity_checks() {
+        let header = "Johan Nord Ekstern og ukjent Frakoblet";
+        assert!(same_contact(
+            "Johan Nord",
+            header,
+            &format!("Chat {header} Utkast")
+        ));
+        assert!(!same_contact(
+            "Johan Nord",
+            header,
+            "Chat Johan Nord Frakoblet"
+        ));
+        assert!(!same_contact(
+            "Johan Nord",
+            "Johan Nord og Kari Nord Borte",
+            "Chat Johan Nord og Kari Nord Borte"
+        ));
+        assert!(contact_candidate("Johan Nord", "Johan Nord Ekstern og ukjent").is_err());
+        assert!(row_candidate("Johan Nord", &format!("Chat {header}"), true).is_err());
     }
 
     #[test]

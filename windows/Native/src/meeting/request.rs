@@ -1,0 +1,212 @@
+//! Recording and transcript requests stay local, including unsupported forms.
+use regex::Regex;
+use std::sync::LazyLock;
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Action {
+    Start(Option<String>),
+    Stop,
+    Status,
+    CancelText,
+    Help,
+}
+
+pub(super) fn parse(text: &str) -> Option<(Action, bool)> {
+    static TERMS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:record\w*|transcri\w*|ta\s+opp|tar\s+(?:du|glide)\s+(?:fortsatt\s+)?opp|(?:møte)?opptak\w*|transkri\w*)\b").unwrap()
+    });
+    if !TERMS.is_match(text) {
+        return None;
+    }
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:(?:(?:hey |hei )?glide|(?:can|could|would) you|(?:kan|vil|kunne) du|please|vennligst),? ){1,4}").unwrap()
+    });
+    static SUFFIX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:,? please| for me| now| nå| for meg|,? takk)$").unwrap());
+    static NO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(?:ta opp|tar (?:du|glide) (?:fortsatt )?opp|(?:møte)?opptak\w*|transkri\w*)\b",
+        )
+        .unwrap()
+    });
+    static STOP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:stop (?:the |my |this )?(?:(?:meeting|call|huddle) )?recording(?: (?:this |the |my )?(?:meeting|call|huddle))?",
+            r"|(?:stopp|avslutt)e? (?:møte)?opptak(?:et)?(?: av (?:møtet|samtalen))?",
+            r"|(?:stoppe? å|slutte? å|slutte? med å) ta opp(?: møtet| samtalen)?)$",
+        )).unwrap()
+    });
+    static STATUS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:(?:are you|is glide) (?:still )?recording(?: (?:my |the |this )?(?:meeting|call))?|tar (?:du|glide) (?:fortsatt )?opp(?: møtet| samtalen)?(?: fortsatt)?|opptaksstatus|recording status)$").unwrap()
+    });
+    static CANCEL_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(?:cancel|stop) (?:the )?(?:meeting )?transcription|stop transcribing",
+            r"|(?:avbryte?|stoppe?) (?:transkribering(?:en|a)?|transkripsjon(?:en)?)",
+            r"|(?:stoppe?|slutte?) å transkribere)$",
+        ))
+        .unwrap()
+    });
+    static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:do |don't |don’t |do not |ikke )?(?:starte? |stop |stoppe? |avslutte? )?",
+            r"(?:record(?:ing)?|transcri\w*|ta opp|(?:møte)?opptak\w*|transkri\w*)\b",
+            r"|^(?:(?:show|open|summari[sz]e|read|vis|åpne|oppsummer|les)\b.*\b",
+            r"|(?:send|share|del) (?:the |my |this )?(?:meeting |call |huddle )?)",
+            r"(?:recordings?|transcripts?|transcription|(?:møte)?opptak\w*|transkri\w*)\b",
+        ))
+        .unwrap()
+    });
+    static START: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"^(?:(?:start )?(?:record(?:ing)?(?: and transcrib(?:e|ing))?|transcribe) (?:the |my |this |our )?",
+        r"(?:(?:current|ongoing) )?(?:(?:(?P<en>teams|zoom|slack|discord|webex) )?(?:meeting|call)|(?P<huddle>(?:slack )?huddle))|start (?:a |the )?meeting recording|",
+        r"(?:ta opp(?: og transkribere?)?|transkribere?|starte? opptak av) (?:dette )?(?:(?P<no>teams|zoom|slack|discord|webex)[- ])?(?:møtet|samtalen)(?: mitt| min| vårt)?|starte? møteopptak(?:et)?)",
+        r"(?: (?:on|in|på|i) (?P<tail>teams|zoom|slack|discord|webex))?$"
+    )).unwrap()
+    });
+    let text = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let phrase = PREFIX.replace(text.trim_end_matches(['?', '.', '!']), "");
+    let phrase = SUFFIX.replace(&phrase, "");
+    let no = NO.is_match(&phrase);
+    let action = if STOP.is_match(&phrase) {
+        Action::Stop
+    } else if STATUS.is_match(&phrase) {
+        Action::Status
+    } else if CANCEL_TEXT.is_match(&phrase) {
+        Action::CancelText
+    } else if let Some(m) = START.captures(&phrase) {
+        let app = m.name("en").or_else(|| m.name("no"));
+        let tail = m.name("tail");
+        if m.name("huddle").is_some() {
+            if tail.is_some_and(|a| a.as_str() != "slack") {
+                Action::Help
+            } else {
+                Action::Start(Some("slack".to_owned()))
+            }
+        } else if app.is_some() && tail.is_some() {
+            Action::Help
+        } else {
+            Action::Start(app.or(tail).map(|a| a.as_str().to_owned()))
+        }
+    } else if PRIVATE.is_match(&phrase) {
+        Action::Help
+    } else {
+        return None;
+    };
+    Some((action, no))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn natural_stop_and_status_commands_keep_capture_and_transcription_distinct() {
+        for stop in [
+            "Stopp å ta opp møtet!",
+            "Kan du slutte å ta opp nå?",
+            "Avslutt opptaket av samtalen",
+            "Stopp møteopptak",
+        ] {
+            assert_eq!(parse(stop), Some((Action::Stop, true)), "{stop}");
+        }
+        assert_eq!(
+            parse("Tar du   fortsatt opp?"),
+            Some((Action::Status, true))
+        );
+        assert_eq!(
+            parse("Are you still recording?"),
+            Some((Action::Status, false))
+        );
+        for (cancel, no) in [
+            ("Kan du avbryte transkriberingen?", true),
+            ("Stopp transkripsjonen", true),
+            ("Slutt å transkribere", true),
+            ("Cancel the meeting transcription", false),
+            ("Stop transcribing", false),
+        ] {
+            assert_eq!(parse(cancel), Some((Action::CancelText, no)), "{cancel}");
+        }
+        for query in [
+            "Oppsummer transkripsjonen fra møtet",
+            "Del møteopptaket",
+            "Show my transcript",
+            "Send the recording to Sam",
+        ] {
+            assert!(matches!(parse(query), Some((Action::Help, _))), "{query}");
+        }
+    }
+
+    #[test]
+    fn only_explicit_single_call_requests_can_start() {
+        assert_eq!(
+            parse("Kan du ta opp Teams-møtet mitt?"),
+            Some((Action::Start(Some("teams".into())), true))
+        );
+        assert_eq!(
+            parse("Record my meeting"),
+            Some((Action::Start(None), false))
+        );
+        assert_eq!(
+            parse("Record the Slack huddle"),
+            Some((Action::Start(Some("slack".into())), false))
+        );
+        assert_eq!(parse("Stopp opptaket"), Some((Action::Stop, true)));
+        assert_eq!(parse("Are you recording?"), Some((Action::Status, false)));
+        for text in [
+            "Don't record this call",
+            "Record the Slack huddle on Teams",
+            "Ta opp Teams-møtet i Zoom",
+            "Record my meeting then send it",
+            "Summarize the meeting transcript",
+        ] {
+            assert!(matches!(parse(text), Some((Action::Help, _))));
+        }
+    }
+
+    #[test]
+    fn equivalent_english_and_norwegian_phrases_and_unrelated_dictation() {
+        for text in [
+            "Can you record my meeting?",
+            "Glide, start recording this call.",
+            "Record and transcribe my meeting",
+            "Please record the current meeting for me.",
+            "Transcribe this meeting",
+            "Ta opp møtet",
+            "Kan du ta opp møtet mitt?",
+            "Transkriber møtet",
+            "Start opptak av møtet",
+            "Kan du starte opptak av møtet?",
+            "Kunne du transkribere møtet?",
+            "Please, can you record my meeting?",
+        ] {
+            assert!(
+                matches!(parse(text), Some((Action::Start(None), _))),
+                "{text}"
+            );
+        }
+        for text in [
+            "Stopp opptaket!",
+            "Kan du stoppe opptaket?",
+            "Kan du avslutte opptaket?",
+        ] {
+            assert_eq!(parse(text), Some((Action::Stop, true)));
+        }
+        for text in [
+            "Open my email",
+            "Check today's meetings",
+            "Write to Sue: record my meeting",
+            "How long is the world record?",
+            "Click Recording settings",
+            "Open Teams",
+            "Write to Sam: here is the meeting transcript",
+            "Send Sam a message: here is the meeting transcript",
+        ] {
+            assert_eq!(parse(text), None);
+        }
+    }
+}

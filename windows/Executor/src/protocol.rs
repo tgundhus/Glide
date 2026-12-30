@@ -17,6 +17,12 @@ struct Request {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Ping {},
+    MailDraft(crate::mail::Message),
+    MailSend {
+        window: isize,
+        pid: u32,
+        draft: u64,
+    },
     BattleCheck(crate::battle::Message),
     BattleDraft(crate::battle::Message),
     BattleSend(crate::battle::Message),
@@ -140,6 +146,7 @@ enum Action {
 #[derive(Default)]
 struct Session {
     last: u64,
+    mail: Option<(u64, crate::mail::Receipt)>,
     battle: Option<crate::battle::Receipt>,
     teams: Option<crate::teams::Receipt>,
     draft: Option<(u64, crate::mattermost::Preview)>,
@@ -150,6 +157,7 @@ struct Session {
 
 impl Session {
     fn dispatch(&mut self, request: Request) -> Result<(), Failure> {
+        let mail = self.mail.take();
         let battle = self.battle.take();
         let teams = self.teams.take();
         let draft = self.draft.take();
@@ -174,6 +182,16 @@ impl Session {
 
         match action {
             Action::Ping {} => Ok(()),
+            Action::MailDraft(message) => {
+                self.mail = crate::mail::place(message, expires)?.map(|receipt| (seq, receipt));
+                Ok(())
+            }
+            Action::MailSend { window, pid, draft } => {
+                let (_, receipt) = mail
+                    .filter(|(id, _)| *id == draft)
+                    .ok_or(Failure::Changed)?;
+                receipt.submit(&target(window, pid))
+            }
             Action::BattleCheck(message) => crate::battle::check(message, expires),
             Action::BattleDraft(message) => {
                 self.battle = Some(crate::battle::draft(message, expires)?);
@@ -583,9 +601,23 @@ mod tests {
     }
 
     #[test]
+    fn mail_submission_requires_a_matching_receipt_and_sequence() {
+        let mut session = Session::default();
+        let send = |seq| Request {
+            seq,
+            expires: now() + 3000,
+            action: serde_json::from_str(r#"{"mail_send":{"window":1,"pid":2,"draft":3}}"#)
+                .unwrap(),
+        };
+        assert_eq!(session.dispatch(send(4)), Err(Failure::Changed));
+        assert_eq!(session.dispatch(send(4)), Err(Failure::Denied));
+        assert_eq!(session.dispatch(send(5)), Err(Failure::Changed));
+    }
+
+    #[test]
     fn outlook_view_requires_a_live_window_and_single_fresh_request() {
         for command in ["outlook_check", "outlook_navigate"] {
-            for view in ["mail", "calendar", "today"] {
+            for view in ["mail", "calendar", "today", "tomorrow"] {
                 let mut session = Session::default();
                 let action = format!(r#"{{"{command}":{{"window":0,"pid":0,"view":"{view}"}}}}"#);
                 let request = |seq, expires| Request {

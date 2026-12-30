@@ -1,6 +1,6 @@
 use super::*;
 
-const MODAL: &str = "moreDmModal";
+pub(super) const MODAL: &str = "moreDmModal";
 const TITLE: &str = "Direct Messages";
 const SEARCH: &str = "Search for people";
 
@@ -33,7 +33,7 @@ fn person<'a>(labels: impl IntoIterator<Item = &'a str>) -> Option<Person> {
 }
 
 fn unique<'a>(
-    people: impl Iterator<Item = &'a Person> + Clone,
+    mut people: impl Iterator<Item = &'a Person> + Clone,
     recipient: &str,
 ) -> Result<usize, Failure> {
     let requested = recipient.to_lowercase();
@@ -46,12 +46,11 @@ fn unique<'a>(
                 .is_some_and(|name| name.to_lowercase() == requested)
         }
     });
-    let (index, selected) = matches.next().ok_or(Failure::NoContact)?;
-    if matches.next().is_some()
-        || people
-            .enumerate()
-            .any(|(i, row)| i != index && selected.user.eq_ignore_ascii_case(&row.user))
-    {
+    let (index, _) = matches.next().ok_or(Failure::NoContact)?;
+    // Duplicate handles can indicate a page that mixes two search responses.
+    // The reported row count alone cannot establish completeness in that case.
+    let mut seen = std::collections::HashSet::new();
+    if matches.next().is_some() || !people.all(|p| seen.insert(p.user.to_ascii_lowercase())) {
         return Err(Failure::Ambiguous);
     }
     Ok(index)
@@ -286,16 +285,24 @@ fn snapshot(window: &Window) -> ComResult<Snapshot> {
 
 // An existing picker may contain a private search or selections. Resolve only
 // its dialog and combobox. Do not read the input value or the list of people.
-fn people_input(window: &Window) -> ComResult<(IUIAutomationElement, u32)> {
-    // SAFETY: Both searches are scoped to the verified app and require one match.
+fn dialogs(window: &Window) -> ComResult<IUIAutomationElementArray> {
+    // SAFETY: Query the fixed visible dialog ID in the verified window only.
     unsafe {
         let client = &window.client;
         let shown = client.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?;
         let id = client.CreatePropertyCondition(UIA_AutomationIdPropertyId, &MODAL.into())?;
-        let dialogs = window.root.FindAll(
+        window.root.FindAll(
             TreeScope_Descendants,
             &client.CreateAndCondition(&id, &shown)?,
-        )?;
+        )
+    }
+}
+
+fn people_input(window: &Window) -> ComResult<(IUIAutomationElement, u32)> {
+    // SAFETY: Both searches are scoped to the verified app and require one match.
+    unsafe {
+        let client = &window.client;
+        let dialogs = dialogs(window)?;
         if dialogs.Length()? != 1 {
             return Err(E_FAIL.into());
         }
@@ -308,6 +315,7 @@ fn people_input(window: &Window) -> ComResult<(IUIAutomationElement, u32)> {
             return Err(E_FAIL.into());
         }
         let pid = dialog.CurrentProcessId()? as u32;
+        let shown = client.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?;
         let role = client.CreatePropertyCondition(
             UIA_ControlTypePropertyId,
             &UIA_ComboBoxControlTypeId.0.into(),
@@ -356,11 +364,11 @@ pub(super) fn focus_people(
     target.check()
 }
 
-pub(super) fn require_closed(window: &Window) -> Result<(), Failure> {
-    if !matches!(snapshot(window), Ok(Snapshot::Closed)) {
-        return Err(Failure::Changed);
-    }
-    Ok(())
+pub(super) fn closed(window: &Window) -> Result<bool, Failure> {
+    // SAFETY: Check only the count. Do not cache an existing private picker.
+    unsafe { dialogs(window).and_then(|items| items.Length()) }
+        .map(|count| count == 0)
+        .map_err(|_| Failure::Changed)
 }
 
 // Navigation ends here. It cannot enter a query, pick a person, or press Go.
@@ -465,6 +473,15 @@ struct Query {
     owned: bool,
 }
 
+fn stable_page<T>(prior: &[(Person, T)], current: &[(Person, T)]) -> bool {
+    prior.iter().map(|r| &r.0).eq(current.iter().map(|r| &r.0))
+}
+
+pub(super) struct Picked {
+    pub(super) user: String,
+    pub(super) pid: u32,
+}
+
 impl Query {
     fn new(existing: BSTR, recipient: &str) -> Result<Self, Failure> {
         let value = BSTR::from(recipient.strip_prefix('@').unwrap_or(recipient));
@@ -485,7 +502,7 @@ pub(super) fn select(
     window: &Window,
     target: &Target,
     recipient: &str,
-) -> Result<Option<String>, Failure> {
+) -> Result<Option<Picked>, Failure> {
     let Some(original) = ready(window, target)? else {
         return Ok(None);
     };
@@ -522,9 +539,9 @@ pub(super) fn select(
     let deadline = Instant::now() + Duration::from_millis(1600);
     // An existing matching query may have just been typed by the user.
     thread::sleep(Duration::from_millis(300));
-    let mut previous: Option<(Person, IUIAutomationElement)> = None;
+    let mut previous: Option<Vec<(Person, IUIAutomationElement)>> = None;
     let chosen = loop {
-        let mut current = original.refresh(window, target)?;
+        let current = original.refresh(window, target)?;
         current.empty()?;
         // SAFETY: refresh verified the original picker and input runtime IDs.
         if unsafe { input.CurrentValue() }.map_err(|_| Failure::Changed)? != query.value {
@@ -566,18 +583,18 @@ pub(super) fn select(
                 if Instant::now() >= deadline {
                     return Err(Failure::Changed);
                 }
-                let (person, row) = current.rows.swap_remove(i);
-                if !visible(&row).map_err(|_| Failure::Changed)? {
+                let (person, row) = &current.rows[i];
+                if !visible(row).map_err(|_| Failure::Changed)? {
                     return Err(Failure::Denied);
                 }
-                if let Some((prior, element)) = &previous
-                    && person == *prior
-                    && same(window, element, &row)?
+                if let Some(prior) = &previous
+                    && stable_page(prior, &current.rows)
+                    && same(window, &prior[i].1, row)?
                 {
-                    navigate(target, &row)?;
-                    break person.user;
+                    navigate(target, row)?;
+                    break person.user.clone();
                 }
-                previous = Some((person, row));
+                previous = Some(current.rows);
             }
         }
         thread::sleep(Duration::from_millis(60));
@@ -602,7 +619,10 @@ pub(super) fn select(
             if value.is_empty() && visible(&current.go).map_err(|_| Failure::Changed)? {
                 if confirmed {
                     navigate(target, &current.go)?;
-                    return Ok(Some(chosen));
+                    return Ok(Some(Picked {
+                        user: chosen,
+                        pid: current.pid,
+                    }));
                 }
                 confirmed = true;
             } else if confirmed {
@@ -708,8 +728,10 @@ mod tests {
             }
             let _app = mattermost_process(target.pid)?;
             let window = Window::bind(&target).map_err(|_| Failure::Denied)?;
-            let Snapshot::Ready(picker) = snapshot(&window).map_err(|_| Failure::Denied)? else {
-                return Err(Failure::Changed);
+            let picker = match snapshot(&window).map_err(|_| Failure::Denied)? {
+                Snapshot::Closed => return Err(Failure::NoContact),
+                Snapshot::Loading => return Err(Failure::Busy),
+                Snapshot::Ready(picker) => picker,
             };
             let _renderer = mattermost_process(picker.pid)?;
             if picker.count != Some(picker.rows.len()) || picker.rows.is_empty() {
@@ -747,10 +769,7 @@ mod tests {
         let result = read();
         // SAFETY: read dropped all UIA resources on this thread.
         unsafe { CoUninitialize() };
-        assert!(
-            result.is_ok(),
-            "Could not verify a complete visible picker."
-        );
+        result.expect("Expected current Mattermost and a visible, fully loaded Direct Messages picker with results");
     }
 
     #[test]
@@ -767,6 +786,27 @@ mod tests {
         assert!(person(["@one, @two", "- Jamie Doe"]).is_none());
         assert!(person(["@one", "@two"]).is_none());
         assert!(person(["- Jamie Doe", "user@example.org"]).is_none());
+    }
+
+    #[test]
+    fn stale_or_duplicated_result_sets_cannot_confirm_a_row() {
+        let candidate = || (person(["@a", "- Jamie Doe"]).unwrap(), ());
+        let second = || (person(["@b", "- Jules Doe"]).unwrap(), ());
+        let original = [candidate(), second()];
+        assert!(stable_page(&original, &[candidate(), second()]));
+        assert!(!stable_page(&original, &[second(), candidate()]));
+        assert!(!stable_page(&original, &[candidate()]));
+        let changed = (person(["@b", "- New Name"]).unwrap(), ());
+        assert!(!stable_page(&original, &[candidate(), changed]));
+        let mixed = [
+            candidate(),
+            second(),
+            (person(["@B", "- Another Name"]).unwrap(), ()),
+        ];
+        assert_eq!(
+            unique(mixed.iter().map(|r| &r.0), "Jamie Doe"),
+            Err(Failure::Ambiguous)
+        );
     }
 
     #[test]

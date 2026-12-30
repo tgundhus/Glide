@@ -1,0 +1,47 @@
+Glide for Windows    0.9.0 RC 4
+Windows 11 x64   |   Portable Rust edition
+
+First launch
+
+1. Quit any older copy from the notification area.
+2. Extract the entire ZIP into a new folder. Keep runtime beside Glide.exe.
+   For a Start menu shortcut, run Glide-Native-Setup-x64.exe if included.
+   Leave Setup beside runtime so it can copy the offline language packs.
+3. Open Glide.exe. Press Ctrl + Space or click the Glide icon in the
+   notification area. Type “Open Calculator” and press Enter.
+4. Press Ctrl + comma in the bar to open Settings. You can also right-click
+   the Glide icon and choose Settings. Saved shortcuts take priority.
+
+Voice and downloads
+
+Choose All settings & downloads. This saves the quick settings first.
+In Downloads, select Install next to a pack you want. Veya uses the model
+archives supplied with your edition. Choose Veya multilingual to install
+both English and multilingual Veya. Type “Glide status” to see which models
+are ready. Speech models and reply voices are separate.
+
+For English and Norwegian, install Whisper Large v3 Turbo, then choose
+Voice and set Spoken language to Automatic. Use Ctrl + Shift + Space to
+talk. Hold the keys and release to finish, or turn on Toggle recording in
+Shortcuts. In toggle mode, pause between commands and press again to stop.
+Turn on Show transcript first if you want to edit speech before it runs.
+
+Try “Open my email and check my calendar for today”. Choose Apps to set a
+mail destination or add an inbox. Calendar counts cover visible entries only.
+
+What gets shared
+
+Glide tries local commands first. In Provider, choose No provider to stay
+local, or connect a client, local server or gateway. In Privacy, review Ask
+automatically, recent chat and window sharing. A visual question can include
+one fresh image of the active window. Anonymous mode pauses saved names and
+history. It leaves provider sharing and meeting recordings separate.
+Type “Clear session” to forget the current conversation.
+
+For meetings, install Meeting Assistant in Downloads. Get everyone’s consent,
+bring the call controls into view and say “Record my meeting”. Use the stop
+control or say “Stop recording”. Find local files in
+%LOCALAPPDATA%\Clicky\Meetings.
+
+Press Esc to cancel a request. Completed steps stay in place. Check the
+destination before repeating an uncertain action, especially a send.
