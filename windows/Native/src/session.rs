@@ -800,7 +800,10 @@ impl Host {
         pack: voice::Pack,
         hints: voice::Hints,
     ) -> Result<Reply, String> {
-        let stream = voice::Continuous::start(pack, hints, signals.cancel.clone())?;
+        let replies = self.replies.clone();
+        let stream = voice::Continuous::start(pack, hints, signals.cancel.clone(), move |phase| {
+            replies.send(Reply::Microphone(phase)).map_err(|_| STOPPED)
+        })?;
         let gate = stream.gate();
         *signals.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
         self.speaker.gate = Some(gate.clone());
@@ -845,7 +848,7 @@ impl Host {
                 match reply {
                     Reply::Done(text) => {
                         self.replies
-                            .send(Reply::Status(format!("{text}\nListening…")))
+                            .send(Reply::VoiceAnswer(text.clone()))
                             .map_err(|_| STOPPED)?;
                         last = Reply::Done(text);
                     }
@@ -886,12 +889,15 @@ impl Host {
                     self.refresh_catalog();
                 }
                 let hints = voice::Hints::for_catalog(&self.catalog, &self.prefs);
-                self.replies.send(Reply::Listening).map_err(|_| STOPPED)?;
                 if self.prefs.voice_toggle && !hold {
                     return self.continuous(signals, pack, hints);
                 }
                 let voice::Transcript { text, language } =
-                    voice::listen(pack, &signals.stop, cancel, hints)?;
+                    voice::listen(pack, &signals.stop, cancel, hints, |phase| {
+                        self.replies
+                            .send(Reply::Microphone(phase))
+                            .map_err(|_| STOPPED)
+                    })?;
                 if cancel.load(Ordering::Acquire) {
                     return Ok(Reply::Hide);
                 }
@@ -901,6 +907,9 @@ impl Host {
                 if self.prefs.review_voice || natural::incomplete(&text) {
                     return Ok(Reply::Suggest(text));
                 }
+                self.replies
+                    .send(Reply::Status("Working…".into()))
+                    .map_err(|_| STOPPED)?;
                 self.submit(text, origin, pid, Input::Voice(language), cancel)
             }
             _ => Ok(Reply::Hide),

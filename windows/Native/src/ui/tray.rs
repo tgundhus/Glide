@@ -40,7 +40,7 @@ impl Panel {
                 || "Open Glide".to_owned(),
                 |key| format!("Open Glide    {key}"),
             ),
-            TALK if self.listening.get() => "Stop listening".to_owned(),
+            TALK if self.mic.get().can_stop() => "Stop listening".to_owned(),
             TALK => self
                 .voice_label
                 .borrow()

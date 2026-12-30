@@ -223,11 +223,20 @@ pub(crate) struct Transcript {
     pub(crate) language: Option<Language>,
 }
 
+#[derive(Clone, Copy)]
+pub enum Progress {
+    Listening,
+    Paused,
+    Stopped,
+    Transcribing,
+}
+
 pub fn listen(
     pack: Pack,
     stop: &AtomicBool,
     cancel: &AtomicBool,
     hints: Hints,
+    progress: impl Fn(Progress) -> Result<(), &'static str>,
 ) -> Result<Transcript, String> {
     if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
         return Err(STOPPED.into());
@@ -235,10 +244,11 @@ pub fn listen(
     // Load alongside capture, so a cold model doesn't drop the first words.
     let tx = decoder();
     tx.try_send(Job::Warm(pack.clone())).map_err(|_| BUSY)?;
-    let pcm = capture(stop, cancel)?;
+    let pcm = capture(stop, cancel, &progress)?;
     if !speech(&pcm) {
         return Err(QUIET.into());
     }
+    progress(Progress::Transcribing)?;
     let (reply, rx) = mpsc::channel();
     let aborted = Arc::new(AtomicBool::new(false));
     tx.try_send(Job::Decode {
@@ -489,11 +499,34 @@ impl Drop for Recorder {
         }
     }
 }
-fn capture(stop: &AtomicBool, cancel: &AtomicBool) -> Result<Vec<i16>, &'static str> {
-    if cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+// The driver can take time to open. A release during startup must not
+// advertise a live microphone after the user has already stopped it.
+fn start_capture<T>(
+    open: impl FnOnce() -> Result<T, &'static str>,
+    stopped: impl Fn() -> bool,
+    progress: impl FnOnce(Progress) -> Result<(), &'static str>,
+) -> Result<T, &'static str> {
+    if stopped() {
         return Err(STOPPED);
     }
-    let mut device = Recorder::open()?;
+    let device = open()?;
+    if stopped() {
+        return Err(STOPPED);
+    }
+    progress(Progress::Listening)?;
+    Ok(device)
+}
+
+fn capture(
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+    progress: impl FnOnce(Progress) -> Result<(), &'static str>,
+) -> Result<Vec<i16>, &'static str> {
+    let mut device = start_capture(
+        Recorder::open,
+        || cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire),
+        progress,
+    )?;
     let start = Instant::now();
     let mut pcm = Vec::with_capacity(RATE * 2);
     loop {
@@ -1041,8 +1074,34 @@ mod tests {
     fn canceled_press_never_opens_input() {
         let yes = AtomicBool::new(true);
         let no = AtomicBool::new(false);
-        assert_eq!(capture(&no, &yes).unwrap_err(), STOPPED);
-        assert_eq!(capture(&yes, &no).unwrap_err(), STOPPED);
+        let unexpected =
+            |_| -> Result<(), &'static str> { panic!("cancelled input cannot report listening") };
+        assert_eq!(capture(&no, &yes, unexpected).unwrap_err(), STOPPED);
+        assert_eq!(capture(&yes, &no, unexpected).unwrap_err(), STOPPED);
+    }
+
+    #[test]
+    fn readiness_follows_driver_start_and_skips_failed_or_released_capture() {
+        let started = std::cell::Cell::new(false);
+        let ready = std::cell::Cell::new(0);
+        let report = |phase| {
+            assert!(started.get() && matches!(phase, Progress::Listening));
+            ready.set(ready.get() + 1);
+            Ok(())
+        };
+        assert_eq!(
+            start_capture(|| Err::<(), _>(MIC), || false, report),
+            Err(MIC)
+        );
+        let open = || {
+            started.set(true);
+            Ok(())
+        };
+        assert_eq!(start_capture(open, || started.get(), report), Err(STOPPED));
+        assert_eq!(ready.get(), 0);
+        started.set(false);
+        start_capture(open, || false, report).unwrap();
+        assert_eq!(ready.get(), 1);
     }
 
     #[test]

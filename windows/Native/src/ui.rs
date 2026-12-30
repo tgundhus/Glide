@@ -4,7 +4,7 @@ mod appearance;
 pub(crate) mod shortcut;
 mod tray;
 
-use crate::{Prefs, Reply, Request};
+use crate::{Prefs, Reply, Request, voice::Progress};
 use std::{
     cell::{Cell, RefCell},
     os::windows::ffi::OsStrExt,
@@ -67,6 +67,44 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mic {
+    Idle,
+    Starting,
+    Listening,
+    Paused,
+    Stopping,
+    Transcribing,
+}
+
+impl Mic {
+    fn can_stop(self) -> bool {
+        matches!(self, Self::Starting | Self::Listening | Self::Paused)
+    }
+
+    fn progress(self, event: Progress) -> Option<Self> {
+        match (self, event) {
+            (Self::Starting | Self::Paused, Progress::Listening) => Some(Self::Listening),
+            (Self::Listening, Progress::Paused) => Some(Self::Paused),
+            (Self::Listening | Self::Paused, Progress::Stopped) => Some(Self::Stopping),
+            (Self::Stopping, Progress::Transcribing) => Some(Self::Transcribing),
+            _ => None,
+        }
+    }
+
+    fn label(self, hold: bool) -> &'static str {
+        match self {
+            Self::Idle => "",
+            Self::Starting => "Starting microphone…",
+            Self::Listening if hold => "Listening… Release to finish.",
+            Self::Listening => "Listening… Press the mic to finish.",
+            Self::Paused => "Microphone paused.",
+            Self::Stopping => "Finishing…",
+            Self::Transcribing => "Transcribing…",
+        }
+    }
+}
+
 struct Panel {
     hwnd: HWND,
     edit: HWND,
@@ -93,7 +131,8 @@ struct Panel {
     voice_key: Cell<Option<(u32, u32)>>,
     voice_toggle: Cell<bool>,
     hold: Cell<bool>,
-    listening: Cell<bool>,
+    mic: Cell<Mic>,
+    voice_answer: RefCell<Option<String>>,
     suspended: Cell<bool>,
 }
 
@@ -136,19 +175,44 @@ impl Panel {
         }
     }
 
+    fn voice_status(&self) {
+        let label = self.mic.get().label(self.hold.get());
+        let text = self
+            .voice_answer
+            .borrow()
+            .as_ref()
+            .map_or_else(|| label.to_owned(), |answer| format!("{answer}\n{label}"));
+        self.message(&text);
+        // SAFETY: preserve the user's active application during speech.
+        unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+    }
+
+    fn reset_mic(&self) {
+        self.mic.set(Mic::Idle);
+        self.voice_answer.take();
+        self.hold.set(false);
+    }
+
     fn voice(&self, hotkey: bool) {
-        if self.listening.replace(false) {
+        if self.mic.get().can_stop() {
+            // Invalidate any readiness notification queued before key-up.
+            self.mic.set(Mic::Stopping);
             self.hold.set(false);
             let _ = self.tx.send(Request::StopVoice);
+            self.update_interrupts();
+            self.voice_status();
         } else if !self.busy.get() && !self.suspended.get() {
             let hold = hotkey && !self.voice_toggle.get();
             self.hold.set(hold);
-            self.listening.set(true);
+            self.mic.set(Mic::Starting);
             self.dispatch(Request::Voice {
                 origin: self.origin.get(),
                 pid: self.pid.get(),
                 hold,
             });
+            if self.mic.get() == Mic::Starting {
+                self.voice_status();
+            }
         }
     }
 
@@ -280,8 +344,7 @@ impl Panel {
 
     fn dismiss(&self) {
         self.clear_review();
-        self.hold.set(false);
-        self.listening.set(false);
+        self.reset_mic();
         if self.busy.get() && !self.cancelling.replace(true) {
             self.update_interrupts();
             let _ = self.tx.send(Request::Cancel);
@@ -350,8 +413,7 @@ impl Panel {
         match reply {
             Reply::Suspend(ack) => {
                 self.suspended.set(true);
-                self.listening.set(false);
-                self.hold.set(false);
+                self.reset_mic();
                 self.unregister();
                 self.hide();
                 self.tray(NIM_MODIFY);
@@ -368,17 +430,17 @@ impl Panel {
                 // busy and preserve cancellations until that reply has arrived.
                 return;
             }
-            Reply::Listening => {
-                if self.listening.get() && !self.cancelling.get() {
-                    self.message(if self.hold.get() {
-                        "Listening… Release to finish."
-                    } else {
-                        "Listening… Press the mic to finish."
-                    });
-                    // SAFETY: preserve the user's active application while listening.
-                    unsafe {
-                        ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                    }
+            Reply::Microphone(event) => {
+                if let Some(next) = self.mic.get().progress(event) {
+                    self.mic.set(next);
+                    self.voice_status();
+                }
+                return;
+            }
+            Reply::VoiceAnswer(text) => {
+                if matches!(self.mic.get(), Mic::Listening | Mic::Paused) {
+                    self.voice_answer.replace(Some(text));
+                    self.voice_status();
                 }
                 return;
             }
@@ -391,8 +453,7 @@ impl Panel {
             self.clear_review();
             self.busy(false);
             self.cancelling.set(false);
-            self.listening.set(false);
-            self.hold.set(false);
+            self.reset_mic();
             if !restore {
                 // SAFETY: Enter cannot repeat a completed command or submit a reply.
                 unsafe {
@@ -446,6 +507,7 @@ impl Panel {
                 }
             }
         } else if let Reply::Done(text) | Reply::Status(text) = reply {
+            self.voice_answer.take();
             self.message(&text);
             // SAFETY: receiving a reply must never take keyboard focus from the destination.
             unsafe {
@@ -771,7 +833,8 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
             voice_label: RefCell::new(None),
             voice_key: Cell::new(None),
             voice_toggle: Cell::new(false),
-            listening: Cell::new(false),
+            mic: Cell::new(Mic::Idle),
+            voice_answer: RefCell::new(None),
             hold: Cell::new(false),
             suspended: Cell::new(false),
         });
@@ -829,6 +892,41 @@ pub fn run(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Prefs) -> Result<(),
 
 pub fn smoke() -> Result<(), String> {
     window(mpsc::channel().0, mpsc::channel().1, None)
+}
+
+#[cfg(test)]
+#[test]
+fn hold_reports_real_capture_then_transcription_without_reviving_after_release() {
+    assert!(Mic::Starting.can_stop());
+    assert!(!Mic::Starting.label(true).contains("Listening"));
+    let recording = Mic::Starting.progress(Progress::Listening).unwrap();
+    assert!(recording.label(true).contains("Release"));
+    // The UI processes key-up before draining queued worker notifications.
+    let released = Mic::Stopping;
+    assert!(!released.can_stop());
+    assert_eq!(released.progress(Progress::Listening), None);
+    let decoding = released.progress(Progress::Transcribing).unwrap();
+    assert_eq!(decoding.label(false), "Transcribing…");
+    assert_eq!(decoding.progress(Progress::Listening), None);
+    assert_eq!(Mic::Idle.progress(Progress::Transcribing), None);
+}
+
+#[cfg(test)]
+#[test]
+fn toggle_can_pause_and_resume_until_stopped_or_cancelled() {
+    let recording = Mic::Starting.progress(Progress::Listening).unwrap();
+    assert!(!recording.label(false).contains("Release"));
+    let paused = recording.progress(Progress::Paused).unwrap();
+    assert!(paused.can_stop());
+    assert_eq!(paused.progress(Progress::Listening), Some(recording));
+    for live in [recording, paused] {
+        let stopped = live.progress(Progress::Stopped).unwrap();
+        assert!(!stopped.can_stop());
+        for late in [Progress::Listening, Progress::Paused] {
+            assert_eq!(stopped.progress(late), None);
+            assert_eq!(Mic::Idle.progress(late), None);
+        }
+    }
 }
 
 #[cfg(test)]

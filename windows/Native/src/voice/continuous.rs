@@ -141,14 +141,22 @@ pub(crate) struct Continuous {
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Continuous {
-    pub fn start(pack: Pack, hints: Hints, cancel_action: Arc<AtomicBool>) -> Result<Self, String> {
+    pub fn start(
+        pack: Pack,
+        hints: Hints,
+        cancel_action: Arc<AtomicBool>,
+        progress: impl Fn(super::Progress) -> Result<(), &'static str> + Send + 'static,
+    ) -> Result<Self, String> {
         let gate = Gate::new(cancel_action);
         let control = gate.clone();
         let thread = thread::Builder::new()
             .name("Glide listening".into())
             .spawn(move || {
-                let outcome = run(pack, &control, &hints);
+                let outcome = run(pack, &control, &hints, &progress);
                 control.finish(outcome.err());
+                // A spoken stop or idle timeout can end input while the last
+                // command is still running on the controller thread.
+                let _ = progress(super::Progress::Stopped);
             })
             .map_err(|_| MIC)?;
         Ok(Self {
@@ -297,14 +305,16 @@ impl Listening {
     }
 }
 
-fn run(pack: Pack, gate: &Gate, hints: &Hints) -> Result<(), &'static str> {
+fn run(
+    pack: Pack,
+    gate: &Gate,
+    hints: &Hints,
+    progress: impl Fn(super::Progress) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     decoder()
         .try_send(Job::Warm(pack.clone()))
         .map_err(|_| BUSY)?;
-    if gate.state().stopped {
-        return Ok(());
-    }
-    let mut mic = Recorder::open()?;
+    let mut mic = super::start_capture(Recorder::open, || gate.state().stopped, &progress)?;
     let mut listening = Listening::default();
     let mut last = Instant::now();
     let mut samples = Vec::with_capacity(FRAME * super::BUFFERS);
@@ -317,6 +327,9 @@ fn run(pack: Pack, gate: &Gate, hints: &Hints) -> Result<(), &'static str> {
             mic.collect(&mut samples, true)?;
             samples.clear();
             listening = Listening::default();
+            if !gate.state().stopped {
+                progress(super::Progress::Paused)?;
+            }
             let mut s = gate.state();
             s.muted = true;
             gate.0.1.notify_all();
@@ -336,6 +349,9 @@ fn run(pack: Pack, gate: &Gate, hints: &Hints) -> Result<(), &'static str> {
             // SAFETY: waveInReset released all slots and we requeued each exactly once.
             if unsafe { waveInStart(mic.input) } != 0 {
                 return Err(MIC);
+            }
+            if !abort.load(Ordering::Acquire) {
+                progress(super::Progress::Listening)?;
             }
             last = Instant::now();
         }
