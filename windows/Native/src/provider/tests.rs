@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
 };
 
 fn profile(port: u16) -> Value {
@@ -94,7 +94,9 @@ fn restricts_questions_to_one_inline_image_and_bounded_text_history() {
 #[test]
 fn rejects_incomplete_streams_actions_and_tools() {
     let event = "data: {\"choices\":[{\"delta\":{\"content\":\"Hei\"}}]}\n\n";
-    assert!(wire::answer(event.as_bytes(), true).is_err());
+    let mut stream = wire::Stream::default();
+    assert!(!stream.feed(event.as_bytes()).unwrap());
+    assert!(stream.finish().is_err());
     for msg in [
         json!({"content":"ACTION:next_tab"}),
         json!({"content":"Text","tool_calls":[{}]}),
@@ -103,11 +105,57 @@ fn rejects_incomplete_streams_actions_and_tools() {
         json!({"content":"x".repeat(4097)}),
     ] {
         let bytes = serde_json::to_vec(&json!({"choices":[{"message":msg}]})).unwrap();
-        assert!(wire::answer(&bytes, false).is_err());
+        assert!(wire::json_answer(&bytes).is_err());
     }
 }
 
-// One loopback request per test. The server handles no external data.
+#[test]
+fn streams_accept_split_utf8_and_require_a_complete_terminal_event() {
+    let first = "\u{feff}: keepalive\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"På 🦀\"}}]}\r\n\r\n";
+    for terminal in [
+        "data: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    ] {
+        let body = format!("{first}{terminal}");
+        let mut stream = wire::Stream::default();
+        for (index, byte) in body.as_bytes().iter().enumerate() {
+            assert_eq!(stream.feed(&[*byte]).unwrap(), index + 1 == body.len());
+        }
+        assert_eq!(stream.finish().unwrap(), "På 🦀");
+    }
+    for partial in ["", "data: [DO", "data: [DONE]\n"] {
+        let mut stream = wire::Stream::default();
+        assert!(!stream.feed(first.as_bytes()).unwrap());
+        assert!(!stream.feed(partial.as_bytes()).unwrap());
+        assert_eq!(stream.finish().unwrap_err(), INVALID);
+    }
+    let mut stream = wire::Stream::default();
+    assert!(!stream.feed(&vec![b' '; 1024 * 1024]).unwrap());
+    assert_eq!(stream.feed(b"\n").unwrap_err(), INVALID);
+}
+
+fn read_request(socket: &TcpStream) -> (String, Value) {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+    }
+    let headers = headers.to_ascii_lowercase();
+    let count: usize = headers
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut body = vec![0; count];
+    reader.read_exact(&mut body).unwrap();
+    (headers, serde_json::from_slice(&body).unwrap())
+}
+
+// Each listener handles one synthetic request on loopback.
 fn mock(status: &str, headers: &str, body: &str) -> (Value, thread::JoinHandle<(String, Value)>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     mock_on(listener, status, headers, body)
@@ -128,25 +176,9 @@ fn mock_on(
     );
     let server = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut reader = BufReader::new(&socket);
-        let mut headers = String::new();
-        while !headers.ends_with("\r\n\r\n") {
-            assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
-        }
-        let headers = headers.to_ascii_lowercase();
-        let count: usize = headers
-            .lines()
-            .find_map(|l| l.strip_prefix("content-length: "))
-            .unwrap()
-            .parse()
-            .unwrap();
-        let mut body = vec![0; count];
-        reader.read_exact(&mut body).unwrap();
+        let request = read_request(&socket);
         let _ = socket.write_all(response.as_bytes());
-        (headers, serde_json::from_slice(&body).unwrap())
+        request
     });
     (p, server)
 }
@@ -211,6 +243,61 @@ fn loopback_stream_preserves_jpeg_and_never_shares_worker_credentials() {
         body,
         json!({"model":"mock:1","stream":true,"messages":messages})
     );
+}
+
+#[test]
+fn loopback_returns_on_done_before_the_last_http_chunk() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let p = profile(listener.local_addr().unwrap().port());
+    let (completed, returned) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let (_, body) = read_request(&socket);
+        assert_eq!(body["stream"], true);
+        socket.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ).unwrap();
+        let parts: &[&[u8]] = &[
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"P\xc3",
+            b"\xa5 tur.\"}}]}\r\n\r\ndata: [DO",
+            b"NE]\r\n\r\n",
+        ];
+        for part in parts {
+            write!(socket, "{:X}\r\n", part.len()).unwrap();
+            socket.write_all(part).unwrap();
+            socket.write_all(b"\r\n").unwrap();
+        }
+        // Release the final chunk even on a regression. The assertion is
+        // about ordering, not how quickly this host can start a worker.
+        let early = returned.recv_timeout(Duration::from_secs(3)).is_ok();
+        let _ = socket.write_all(b"0\r\n\r\n");
+        early
+    });
+    let result = ask(&p, &question(), &AtomicBool::new(false));
+    let _ = completed.send(());
+    assert!(server.join().unwrap(), "waited for the HTTP terminator");
+    assert_eq!(result.unwrap(), "På tur.");
+}
+
+#[test]
+fn loopback_never_returns_partial_text_before_a_failed_stream() {
+    let delta = r#"data: {"choices":[{"delta":{"content":"Første del"}}]}"#;
+    for tail in [
+        "",
+        r#"data: {"error":{"message":"private service detail"}}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{}]}}]}"#,
+        r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+    ] {
+        let mut body = format!("{delta}\n\n");
+        if !tail.is_empty() {
+            body.push_str(&format!("{tail}\n\ndata: [DONE]\n\n"));
+        }
+        let (profile, server) = mock("200 OK", "Content-Type: text/event-stream", &body);
+        let answer = ask(&profile, &question(), &AtomicBool::new(false));
+        let (_, request) = server.join().unwrap();
+        assert_eq!(request["stream"], true);
+        assert_eq!(answer.unwrap_err(), INVALID);
+    }
 }
 
 #[test]

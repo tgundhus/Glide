@@ -104,7 +104,7 @@ impl Chat {
             let scope = if image {
                 format!("this question and one image of {}", target.process)
             } else if wants_image {
-                "only this question, without a screenshot".into()
+                "this question without a screenshot".into()
             } else {
                 "this question".into()
             };
@@ -316,6 +316,47 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn approved_text_only_question_preserves_clarification_without_a_frame() {
+        let mut chat = Chat::default();
+        let target = game();
+        let stop = AtomicBool::new(false);
+        let turn = |text| Turn {
+            text,
+            target: &target,
+            identity: "server1",
+            image: false,
+            remember: true,
+            stop: &stop,
+        };
+        let first = "What game version am I playing?";
+        let clarification = "Retail or Classic Era?";
+        chat.exchange(
+            turn(first),
+            || true,
+            || panic!("text-only consent must not capture a frame"),
+            |messages| {
+                assert_eq!(messages.len(), 2);
+                assert_eq!(messages[1]["content"], first);
+                Ok(clarification.into())
+            },
+        )
+        .unwrap();
+        chat.exchange(
+            turn("Classic Era"),
+            || true,
+            || panic!("a clarification must not attach an image"),
+            |messages| {
+                assert_eq!(messages.len(), 4);
+                assert_eq!(messages[1]["content"], first);
+                assert_eq!(messages[2]["content"], clarification);
+                assert_eq!(messages[3]["content"], "Classic Era");
+                Ok("You're playing Classic Era.".into())
+            },
+        )
+        .unwrap();
     }
 
     #[test]

@@ -550,6 +550,54 @@ mod tests {
     }
 
     #[test]
+    fn cli_clarification_stays_with_one_profile_and_replays_only_text() {
+        use crate::{catalog::Target, questions::History};
+
+        let game = Target {
+            window: 15,
+            pid: 97,
+            process: "wow".into(),
+        };
+        let first = "Hvilken versjon spiller jeg?";
+        let clarify = "Retail eller Classic Era?";
+        for (client, response) in [
+            (
+                Client::Claude,
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"Retail eller Classic Era?"}"#,
+            ),
+            (
+                Client::Codex,
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"Retail eller Classic Era?"}}
+{"type":"turn.completed"}"#,
+            ),
+        ] {
+            let mut history = History::default();
+            let reply = answer(client, response).unwrap();
+            assert_eq!(reply, clarify);
+            history.remember(first, &reply, &game, client.label(), true);
+            for (text, identity, carries_context) in [
+                ("Classic Era", client.label(), true),
+                ("Why?", "another profile", false),
+                ("Why?", client.label(), false),
+            ] {
+                let messages = history.messages(text, &game, identity, true, false);
+                let req = request(
+                    client,
+                    prompt(&messages).unwrap(),
+                    None,
+                    None,
+                    &Sources::parse("").unwrap(),
+                );
+                assert_eq!(req.input.contains(first), carries_context);
+                assert_eq!(req.input.contains(clarify), carries_context);
+                assert!(req.input.ends_with(text));
+                assert!(req.file.is_none());
+                assert!(!req.args.iter().any(|a| a == "--image"));
+            }
+        }
+    }
+
+    #[test]
     fn only_opted_in_claude_questions_get_connector_rules() {
         let sources = Sources::parse("Atlassian").unwrap();
         let messages = [

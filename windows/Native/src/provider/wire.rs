@@ -162,39 +162,82 @@ impl Reply {
         Some(())
     }
 
-    fn stream(&mut self, body: &str) -> Option<()> {
-        let mut data = String::new();
-        for line in body.lines().chain(std::iter::once("")) {
-            if let Some(value) = line.strip_prefix("data:") {
-                if !data.is_empty() {
-                    data.push('\n');
-                }
-                data.push_str(value.strip_prefix(' ').unwrap_or(value));
-            } else if line.is_empty() && !data.is_empty() {
-                if data == "[DONE]" {
-                    return Some(());
-                }
-                self.append(&data, "delta")?;
-                data.clear();
-            }
+    fn finish(self) -> Result<String, &'static str> {
+        let text = self.text.trim();
+        if text.is_empty() || text.starts_with("ACTION:") || text.contains('\0') {
+            return Err(INVALID);
         }
-        self.stopped.then_some(())
+        Ok(text.into())
     }
 }
 
-pub(super) fn answer(bytes: &[u8], streaming: bool) -> Result<String, &'static str> {
+pub(super) fn json_answer(bytes: &[u8]) -> Result<String, &'static str> {
     let mut reply = Reply::default();
     let body = std::str::from_utf8(bytes)
         .map_err(|_| INVALID)?
         .trim_start_matches('\u{feff}');
-    if streaming {
-        reply.stream(body).ok_or(INVALID)?;
-    } else {
-        reply.append(body, "message").ok_or(INVALID)?;
+    reply.append(body, "message").ok_or(INVALID)?;
+    reply.finish()
+}
+
+// A WinHTTP read may split a Unicode character, a CRLF or an entire event.
+// Keep incomplete lines as bytes and publish only a complete terminal event.
+#[derive(Default)]
+pub(super) struct Stream {
+    reply: Reply,
+    line: Vec<u8>,
+    data: String,
+    received: usize,
+    started: bool,
+    skip_lf: bool,
+}
+
+impl Stream {
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<bool, &'static str> {
+        if bytes.len() > 1024 * 1024 - self.received || self.reply.stopped {
+            return Err(INVALID);
+        }
+        self.received += bytes.len();
+        for &byte in bytes {
+            if byte == b'\n' && self.skip_lf {
+                self.skip_lf = false;
+                continue;
+            }
+            self.skip_lf = byte == b'\r';
+            if !matches!(byte, b'\r' | b'\n') {
+                self.line.push(byte);
+                continue;
+            }
+            let mut line = std::str::from_utf8(&self.line).map_err(|_| INVALID)?;
+            if !self.started {
+                line = line.strip_prefix('\u{feff}').unwrap_or(line);
+                self.started = true;
+            }
+            if let Some(value) = line.strip_prefix("data:") {
+                if !self.data.is_empty() {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value.strip_prefix(' ').unwrap_or(value));
+            } else if line.is_empty() && !self.data.is_empty() {
+                if self.data == "[DONE]" {
+                    self.reply.stopped = true;
+                } else {
+                    self.reply.append(&self.data, "delta").ok_or(INVALID)?;
+                }
+                self.data.clear();
+                if self.reply.stopped {
+                    return Ok(true);
+                }
+            }
+            self.line.clear();
+        }
+        Ok(false)
     }
-    let text = reply.text.trim();
-    if text.is_empty() || text.starts_with("ACTION:") || text.contains('\0') {
-        return Err(INVALID);
+
+    pub fn finish(self) -> Result<String, &'static str> {
+        if !self.reply.stopped {
+            return Err(INVALID);
+        }
+        self.reply.finish()
     }
-    Ok(text.into())
 }

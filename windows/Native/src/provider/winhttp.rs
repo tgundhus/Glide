@@ -269,7 +269,7 @@ pub(super) fn post(
         check(WinHttpReceiveResponse(handle.0, null_mut()))?;
     }
     let streaming = handle.streaming(request.visual)?;
-    let max = if streaming { 1024 * 1024 } else { 65536 };
+    let mut stream = wire::Stream::default();
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -277,22 +277,42 @@ pub(super) fn post(
             return Err(STOPPED.into());
         }
         let mut read = 0;
-        // SAFETY: WinHttpReadData writes at most the buffer length synchronously.
+        // A synchronous read can wait for more chunks to fill the buffer.
+        // Request only the bytes WinHTTP already has when parsing events.
+        // SAFETY: The request is synchronous and the buffer holds at least
+        // the requested number of bytes for both response formats.
         unsafe {
+            let mut available = buffer.len() as u32;
+            if streaming {
+                check(WinHttpQueryDataAvailable(handle.0, &mut available))?;
+                if available == 0 {
+                    return Err(INVALID.into());
+                }
+            }
             check(WinHttpReadData(
                 handle.0,
                 buffer.as_mut_ptr().cast(),
-                buffer.len() as u32,
+                available.min(buffer.len() as u32),
                 &mut read,
             ))?;
         }
         if read == 0 {
             break;
         }
-        if bytes.len() + read as usize > max {
-            return Err(INVALID.into());
+        let chunk = &buffer[..read as usize];
+        if streaming {
+            if stream.feed(chunk)? {
+                return stream.finish().map_err(Into::into);
+            }
+        } else {
+            if bytes.len() + chunk.len() > 65536 {
+                return Err(INVALID.into());
+            }
+            bytes.extend_from_slice(chunk);
         }
-        bytes.extend_from_slice(&buffer[..read as usize]);
     }
-    wire::answer(&bytes, streaming).map_err(Into::into)
+    if streaming {
+        return Err(INVALID.into());
+    }
+    wire::json_answer(&bytes).map_err(Into::into)
 }
