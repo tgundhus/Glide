@@ -20,8 +20,17 @@ use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFil
 pub use names::{Evidence, Review, watch};
 pub use review::review;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeakerStatus {
+    Off,
+    Unavailable,
+    NoTurns,
+    Unassigned,
+    Numbered,
+}
+
 pub struct Report {
-    pub speakers: bool,
+    pub speakers: SpeakerStatus,
     pub review: Option<Review>,
 }
 
@@ -43,6 +52,21 @@ pub fn clear_names() -> Result<(), String> {
     memory::clear().map_err(|()| "Could not clear the saved speaker names.".into())
 }
 
+// A failed analysis must not discard usable audio or pass for a silent call.
+fn speaker_turns(
+    enabled: bool,
+    analyze: impl FnOnce() -> Result<Vec<Turn>, ()>,
+) -> (Vec<Turn>, SpeakerStatus) {
+    if !enabled {
+        return (Vec::new(), SpeakerStatus::Off);
+    }
+    match analyze() {
+        Err(()) => (Vec::new(), SpeakerStatus::Unavailable),
+        Ok(turns) if turns.is_empty() => (turns, SpeakerStatus::NoTurns),
+        Ok(turns) => (turns, SpeakerStatus::Unassigned),
+    }
+}
+
 pub fn write(
     dir: &Path,
     folder: &Path,
@@ -57,17 +81,20 @@ pub fn write(
         let _folder = voices::pin_directory(folder)?;
         let mic = audio::Track::open(folder, "mic.wav")?;
         let call = audio::Track::open(folder, "call.wav")?;
-        let turns = if speakers && call.duration() > 0 {
-            diarize::analyze(&folder.join("call.wav"), call.duration(), cancel).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let (turns, status) = speaker_turns(speakers && call.duration() > 0, || {
+            diarize::analyze(&folder.join("call.wav"), call.duration(), cancel)
+        });
         check(cancel)?;
         let used = audio::decode(dir, folder, mic, call, &turns, cancel, progress)?;
-        let review = evidence.and_then(|e| e.resolve(folder, app, &turns, &used, cancel));
+        if used.is_empty() {
+            return Ok(Report {
+                speakers: status,
+                review: None,
+            });
+        }
         Ok(Report {
-            speakers: !used.is_empty(),
-            review,
+            speakers: SpeakerStatus::Numbered,
+            review: evidence.and_then(|e| e.resolve(folder, app, &turns, &used, cancel)),
         })
     };
     run().map_err(|()| {
@@ -139,6 +166,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn analysis_failure_is_distinct_from_no_turns_and_disabled_analysis() {
+        assert_eq!(
+            speaker_turns(false, || panic!("disabled analysis")),
+            (vec![], SpeakerStatus::Off)
+        );
+        assert_eq!(
+            speaker_turns(true, || Err(())),
+            (vec![], SpeakerStatus::Unavailable)
+        );
+        assert_eq!(
+            speaker_turns(true, || Ok(vec![])),
+            (vec![], SpeakerStatus::NoTurns)
+        );
+        let turn = Turn {
+            number: 1,
+            start: 500,
+            end: 1500,
+        };
+        assert_eq!(
+            speaker_turns(true, || Ok(vec![turn])),
+            (vec![turn], SpeakerStatus::Unassigned)
+        );
+    }
+
+    #[test]
     fn local_silence_skips_models_and_never_replaces_or_publishes_partial_text() {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
@@ -175,7 +227,8 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         cancel.store(false, Ordering::Release);
         let result = decode(false).unwrap();
-        assert!(!result.speakers && result.review.is_none());
+        assert_eq!(result.speakers, SpeakerStatus::Off);
+        assert!(result.review.is_none());
         assert_eq!(
             fs::read_to_string(&transcript).unwrap().trim(),
             "No speech detected."

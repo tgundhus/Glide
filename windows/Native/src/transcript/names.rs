@@ -103,6 +103,7 @@ pub struct Evidence {
     cues: Arc<Mutex<Cues>>,
     anonymous: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    cache: Option<PathBuf>,
 }
 
 static READING: AtomicBool = AtomicBool::new(false);
@@ -143,6 +144,7 @@ pub fn watch(
         cues: Default::default(),
         anonymous: anonymous.clone(),
         stop: stop.clone(),
+        cache: memory::folder().ok(),
     };
     let weak = Arc::downgrade(&evidence.cues);
     if check(&stop).is_err()
@@ -231,6 +233,7 @@ pub(super) struct Row {
 pub struct Review {
     app: String,
     folder: PathBuf,
+    cache: Option<PathBuf>,
     rows: Vec<Row>,
     anonymous: Arc<AtomicBool>,
     digest: [u8; 32],
@@ -263,11 +266,11 @@ impl Evidence {
             return None;
         }
         let matches = self.cues.lock().ok()?.matches(turns);
-        let aliases = if matches.values().any(|m| m.identity.is_some()) {
-            memory::access(app, &[], &self.anonymous).ok()
-        } else {
-            None
-        };
+        let aliases = self
+            .cache
+            .as_deref()
+            .filter(|_| matches.values().any(|m| m.identity.is_some()))
+            .and_then(|dir| memory::access(dir, app, &[], &self.anonymous).ok());
         let mut rows = Vec::new();
         for &number in used {
             let person = matches.get(&number);
@@ -289,6 +292,7 @@ impl Evidence {
         Some(Review {
             app: app.to_owned(),
             folder: folder.to_owned(),
+            cache: self.cache,
             rows,
             anonymous: self.anonymous,
             digest,
@@ -383,7 +387,10 @@ impl Review {
             |out| named(&text, &labels, out, &self.anonymous),
         )
         .map_err(|_| failed)?;
-        Ok(remember.is_empty() || memory::access(&self.app, &remember, &self.anonymous).is_ok())
+        Ok(remember.is_empty()
+            || self.cache.as_deref().is_some_and(|dir| {
+                memory::access(dir, &self.app, &remember, &self.anonymous).is_ok()
+            }))
     }
 }
 
@@ -417,6 +424,77 @@ mod tests {
             identity: Some("demo@example.org".into()),
         }
     }
+
+    #[test]
+    fn confirmed_alias_requires_fresh_evidence_on_the_next_call() {
+        use std::fs;
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join(r".tmp\native-transcript-tests");
+        fs::create_dir_all(&parent).unwrap();
+        let dir = parent.join(format!(
+            "{:032x}",
+            windows::core::GUID::new().unwrap().to_u128()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let cache = dir.join("speaker-names.bin");
+        let transcript = dir.join("transcript.txt");
+        let named = dir.join("transcript-named.txt");
+        let call = |app: &str, number: u8, remote: Option<Person>, anonymous: bool| {
+            let mut cues = Cues::default();
+            for at in [1000, 2000, 4000, 7000, 8000] {
+                cues.observe(at, if at == 4000 { None } else { remote.clone() });
+            }
+            let turns = [(0, 3000), (6000, 9000)].map(|(start, end)| Turn { start, end, number });
+            let evidence = Evidence {
+                cues: Arc::new(Mutex::new(cues)),
+                anonymous: Arc::new(AtomicBool::new(anonymous)),
+                stop: Arc::new(AtomicBool::new(true)),
+                cache: Some(dir.clone()),
+            };
+            evidence.resolve(
+                &dir,
+                app,
+                &turns,
+                &BTreeSet::from([number]),
+                &AtomicBool::new(false),
+            )
+        };
+        for (app, alias) in [("Teams", "Zoe Nord"), ("Slack", "Zoe Vest")] {
+            fs::write(&transcript, "[00:00:01.000] Speaker 1 (no)  Hei!\n").unwrap();
+            let first = call(app, 1, Some(person()), false).unwrap();
+            assert!(first.rows()[0].alias.is_none());
+            assert!(first.confirm(&[(1, alias.into(), true)]).unwrap());
+            assert!(fs::read_to_string(&named).unwrap().contains(alias));
+            fs::remove_file(&named).unwrap();
+            let encrypted = fs::read(&cache).unwrap();
+            assert!(
+                !encrypted
+                    .windows(alias.len())
+                    .any(|w| w == alias.as_bytes())
+            );
+
+            // A different speaker number can match. A repeated number alone cannot.
+            assert!(call(app, 1, None, false).unwrap().rows()[0].alias.is_none());
+            fs::write(&transcript, "[00:00:07.000] Speaker 3 (en)  Hello!\n").unwrap();
+            let second = call(app, 3, Some(person()), false).unwrap();
+            assert_eq!(second.rows()[0].alias.as_deref(), Some(alias));
+            assert!(!named.exists());
+
+            second.anonymous.store(true, Ordering::Release);
+            assert!(second.rows().is_empty());
+            assert!(second.confirm(&[(3, alias.into(), true)]).is_err());
+            assert!(call(app, 3, Some(person()), true).is_none());
+            assert!(!named.exists());
+            assert_eq!(fs::read(&cache).unwrap(), encrypted);
+        }
+        fs::remove_file(cache).unwrap();
+        fs::remove_file(transcript).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn require_two_independent_runs_and_veto_conflicting_speakers() {
         let turns = [
@@ -472,6 +550,7 @@ mod tests {
         let review = Review {
             app: "Teams".into(),
             folder: PathBuf::new(),
+            cache: None,
             rows: vec![Row {
                 number: 1,
                 name: "Alex".into(),
@@ -489,6 +568,7 @@ mod tests {
             cues: Default::default(),
             anonymous: disabled,
             stop: Arc::new(AtomicBool::new(true)),
+            cache: None,
         };
         assert!(
             evidence

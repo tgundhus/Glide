@@ -42,6 +42,33 @@ fn tr(no: bool, en: &str, nb: &str) -> String {
     if no { nb.to_owned() } else { en.to_owned() }
 }
 
+fn transcript_status(no: bool, status: transcript::SpeakerStatus) -> String {
+    use transcript::SpeakerStatus;
+    match status {
+        SpeakerStatus::Off => tr(no, "Audio and transcript saved.", "Lyd og tekst lagret."),
+        SpeakerStatus::Unavailable => tr(
+            no,
+            "Audio and transcript saved. Speaker detection failed. Check Meeting Assistant in Downloads.",
+            "Lyd og tekst lagret. Kunne ikke skille talerne. Sjekk Meeting Assistant i Downloads.",
+        ),
+        SpeakerStatus::NoTurns => tr(
+            no,
+            "Audio and transcript saved. No speakers detected in the call audio.",
+            "Lyd og tekst lagret. Fant ingen talere i samtalelyden.",
+        ),
+        SpeakerStatus::Unassigned => tr(
+            no,
+            "Audio and transcript saved. Couldn’t match speakers to the text.",
+            "Lyd og tekst lagret. Kunne ikke knytte talerne til teksten.",
+        ),
+        SpeakerStatus::Numbered => tr(
+            no,
+            "Audio and numbered transcript saved.",
+            "Lyd og nummerert tekst lagret.",
+        ),
+    }
+}
+
 fn is_set(stop: &AtomicBool) -> bool {
     stop.load(Ordering::Acquire)
 }
@@ -484,15 +511,7 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
         drop(progress);
         match result {
             Ok(report) => {
-                status = if report.speakers {
-                    tr(
-                        no,
-                        "Audio and numbered transcript saved.",
-                        "Lyd og nummerert tekst lagret.",
-                    )
-                } else {
-                    tr(no, "Audio and transcript saved.", "Lyd og tekst lagret.")
-                };
+                status = transcript_status(no, report.speakers);
                 review = report.review;
             }
             Err(_) if is_set(&job.cancel_text) => {
@@ -535,6 +554,24 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcription_warns_about_failed_speaker_analysis_in_both_languages() {
+        use transcript::SpeakerStatus;
+        for no in [false, true] {
+            let failure = transcript_status(no, SpeakerStatus::Unavailable);
+            assert!(failure.contains("Meeting Assistant"));
+            assert!(failure.contains(if no { "lagret" } else { "saved" }));
+            for status in [
+                SpeakerStatus::Off,
+                SpeakerStatus::NoTurns,
+                SpeakerStatus::Unassigned,
+                SpeakerStatus::Numbered,
+            ] {
+                assert_ne!(failure, transcript_status(no, status));
+            }
+        }
+    }
 
     #[test]
     fn only_a_verified_call_renews_the_watchdog() {

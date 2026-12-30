@@ -222,7 +222,7 @@ impl Panel {
             let (width, height) = match view {
                 View::Consent => (panel.px(436), panel.px(206)),
                 View::Recording => (panel.px(292), panel.px(48)),
-                View::Finished => (panel.px(400), panel.px(134)),
+                View::Finished => (panel.px(400), panel.px(154)),
             };
             let (left, top) = if passive {
                 (
@@ -469,12 +469,12 @@ pub(super) fn consent(
 fn finished_prompt(no: bool, status: &str, quit: &AtomicBool) -> Option<Panel> {
     let deadline = Instant::now() + Duration::from_secs(45);
     let panel = Panel::new(View::Finished)?;
-    panel.child(10, status, [16, 14, 368, 66])?;
-    panel.child(CANCEL, if no { "Lukk" } else { "Close" }, [16, 84, 92, 36])?;
+    panel.child(10, status, [16, 14, 368, 86])?;
+    panel.child(CANCEL, if no { "Lukk" } else { "Close" }, [16, 104, 92, 36])?;
     let open = panel.child(
         OPEN_FOLDER,
         if no { "Åpne mappe" } else { "Open folder" },
-        [240, 84, 144, 36],
+        [240, 104, 144, 36],
     )?;
     panel.show(None);
     (panel.prompt(open, quit, deadline)? == OPEN_FOLDER).then_some(panel)

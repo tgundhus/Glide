@@ -92,7 +92,7 @@ fn dpapi(input: &[u8], protect: bool) -> Result<Vec<u8>, ()> {
     }
 }
 
-fn folder() -> Result<PathBuf, ()> {
+pub(super) fn folder() -> Result<PathBuf, ()> {
     Ok(veya::local_app_data().ok_or(())?.join("Clicky"))
 }
 
@@ -164,14 +164,14 @@ fn recent(entries: &mut Vec<Entry>, now: u64) {
 }
 
 pub(super) fn access(
+    parent: &Path,
     app: &str,
     confirmations: &[(&str, &str, &str)],
     cancel: &AtomicBool,
 ) -> Result<Aliases, ()> {
     let _guard = GATE.lock().map_err(|_| ())?;
     check(cancel)?;
-    let parent = folder()?;
-    let _pins = voices::pin_directory(&parent)?;
+    let _pins = voices::pin_directory(parent)?;
     let path = parent.join(FILE);
     let mut entries = read(&path)?;
     let before = entries.len();
@@ -206,7 +206,7 @@ pub(super) fn access(
             let encrypted = dpapi(&bytes, true);
             wipe(&mut bytes);
             let encrypted = encrypted?;
-            publish(&parent, FILE, true, cancel, |out| {
+            publish(parent, FILE, true, cancel, |out| {
                 out.write_all(&encrypted).map_err(|_| ())
             })?;
         }
