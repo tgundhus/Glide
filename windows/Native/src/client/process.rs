@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows::core::GUID;
 use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -276,7 +276,7 @@ fn capture_claude(stream: impl Read, lookups: bool) -> Result<String, &'static s
     answer.ok_or(FAILED)
 }
 
-fn check(cancel: &AtomicBool, deadline: Instant) -> Result<(), &'static str> {
+pub(super) fn check(cancel: &AtomicBool, deadline: Instant) -> Result<(), &'static str> {
     if cancel.load(Ordering::Acquire) {
         Err("Cancelled.")
     } else if Instant::now() >= deadline {
@@ -303,10 +303,10 @@ pub(super) fn run(
     args: &[String],
     input: Option<&str>,
     cancel: &AtomicBool,
+    deadline: Instant,
     image: Option<&[u8]>,
     current: impl Fn() -> bool,
 ) -> Result<(String, String), String> {
-    let deadline = Instant::now() + Duration::from_secs(if input.is_some() { 60 } else { 6 });
     check(cancel, deadline)?;
     if image.is_some_and(|jpeg| input.is_none() || !valid_image(jpeg)) {
         return Err("The window image is invalid. Ask again with the app in front.".into());
@@ -428,10 +428,31 @@ mod tests {
     fn cancellation_and_deadline_stop_before_launch() {
         let cancel = AtomicBool::new(true);
         assert_eq!(
-            run(Path::new(""), &[], None, &cancel, None, || true),
+            run(
+                Path::new(""),
+                &[],
+                None,
+                &cancel,
+                Instant::now(),
+                None,
+                || true
+            ),
             Err("Cancelled.".into())
         );
-        assert!(check(&AtomicBool::new(false), Instant::now()).is_err());
+        let active = AtomicBool::new(false);
+        let expired = Instant::now();
+        assert_eq!(
+            run(
+                Path::new(""),
+                &[],
+                Some("private prompt"),
+                &active,
+                expired,
+                None,
+                || true
+            ),
+            Err("The client took too long to respond.".into())
+        );
     }
 
     #[test]

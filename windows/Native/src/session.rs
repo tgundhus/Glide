@@ -103,8 +103,7 @@ struct Host {
     catalog: catalog::Catalog,
     pending: Option<Receiver<catalog::Catalog>>,
     indexed: Instant,
-    model: Receiver<veya::Client>,
-    active: Option<veya::Client>,
+    model: LocalModel<veya::Client>,
     helper: Option<executor::Executor>,
     chat: chat::Chat,
     speaker: reply::Speaker,
@@ -121,6 +120,53 @@ fn scan(memory: &Memory) -> Receiver<catalog::Catalog> {
         let _ = tx.send(catalog);
     });
     rx
+}
+
+// A pending worker may already hold the loaded models in its channel. Keep
+// that receiver across ordinary settings edits, and retry a failed startup
+// only on demand so missing downloads never cause a background restart loop.
+enum LocalModel<T> {
+    Starting(Receiver<T>),
+    Ready(T),
+    Failed(Instant),
+    Released,
+}
+
+impl<T> LocalModel<T> {
+    fn poll(
+        &mut self,
+        now: Instant,
+        alive: impl FnOnce(&mut T) -> bool,
+        launch: impl FnOnce() -> Receiver<T>,
+    ) -> Option<&mut T> {
+        if let Self::Starting(rx) = self {
+            match rx.try_recv() {
+                Ok(client) => *self = Self::Ready(client),
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => *self = Self::Failed(now),
+            }
+        }
+        let restart = match self {
+            Self::Ready(client) => !alive(client),
+            Self::Failed(at) => now.duration_since(*at) >= Duration::from_secs(30),
+            _ => false,
+        };
+        if restart {
+            *self = Self::Starting(launch());
+        }
+        match self {
+            Self::Ready(client) => Some(client),
+            _ => None,
+        }
+    }
+}
+
+impl LocalModel<veya::Client> {
+    fn get(&mut self, dir: &Path, anonymous: bool) -> Option<&mut veya::Client> {
+        self.poll(Instant::now(), veya::Client::is_running, || {
+            warm(dir.to_owned(), anonymous)
+        })
+    }
 }
 
 fn warm(dir: PathBuf, anonymous: bool) -> Receiver<veya::Client> {
@@ -167,8 +213,7 @@ impl Host {
             catalog: catalog::Catalog::builtins(),
             pending,
             indexed: Instant::now(),
-            model,
-            active: None,
+            model: LocalModel::Starting(model),
             helper,
             chat: chat::Chat::default(),
             speaker: reply::Speaker::default(),
@@ -193,8 +238,7 @@ impl Host {
         }
         // Release verified file leases before the user updates a model.
         self.speaker = reply::Speaker::default();
-        self.active.take();
-        self.model = mpsc::channel().1;
+        self.model = LocalModel::Released;
         self.chat.clear();
         let mut profile = Profile::read()?;
         let original = profile.value.clone();
@@ -237,9 +281,13 @@ impl Host {
         }
         self.pending = Some(scan(&self.memory));
         self.indexed = Instant::now();
-        if self.prefs.anonymous != prefs.anonymous || self.active.is_none() {
-            self.active.take();
-            self.model = warm(self.dir.clone(), prefs.anonymous);
+        if self.prefs.anonymous != prefs.anonymous {
+            self.model = LocalModel::Released;
+        }
+        if matches!(self.model, LocalModel::Released | LocalModel::Failed(_)) {
+            self.model = LocalModel::Starting(warm(self.dir.clone(), prefs.anonymous));
+        } else {
+            self.model.get(&self.dir, prefs.anonymous);
         }
         self.prefs = prefs;
         self.pointer = self.prefs.follow.then(|| pointer::start().ok()).flatten();
@@ -347,16 +395,12 @@ impl Host {
         if !app_purpose(text) {
             return None;
         }
-        if self.active.is_none() {
-            self.active = self.model.try_recv().ok();
-        }
+        let client = self.model.get(&self.dir, self.prefs.anonymous)?;
         let options = self.catalog.roles();
         if options.is_empty() {
             return None;
         }
-        let id = self
-            .active
-            .as_mut()?
+        let id = client
             .choose(
                 text,
                 "Which kind of app is this request about?",
@@ -468,10 +512,13 @@ impl Host {
             mail::clear();
             self.memory.clear();
             navigation::forget_point();
-            if let Some(mut client) = self.active.take() {
-                let _ = client.clear();
+            // Acknowledge deletion of the worker's decision cache before
+            // reusing its loaded weights. A starting worker has no history.
+            if let Some(client) = self.model.get(&self.dir, self.prefs.anonymous)
+                && client.clear().is_err()
+            {
+                self.model = LocalModel::Starting(warm(self.dir.clone(), self.prefs.anonymous));
             }
-            self.model = warm(self.dir.clone(), self.prefs.anonymous);
             return Ok(Reply::Done("Session cleared.".into()));
         }
         if mail::continuing(text) {
@@ -612,14 +659,11 @@ impl Host {
         if navigation::matches(text) {
             self.chat.clear();
             self.ensure_helper()?;
-            if self.active.is_none() {
-                self.active = self.model.try_recv().ok();
-            }
             let result = navigation::run(
                 text,
                 binding,
                 self.helper.as_mut().unwrap(),
-                self.active.as_mut(),
+                self.model.get(&self.dir, self.prefs.anonymous),
                 &self.prefs,
                 stop,
             )?;
@@ -1013,6 +1057,44 @@ pub fn start() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_worker_survives_repolls_and_recovers_after_exit() {
+        let now = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let mut model = LocalModel::Starting(rx);
+        let alive = |running: &mut bool| *running;
+        let unexpected = || -> Receiver<bool> { panic!("started a duplicate worker") };
+        assert!(model.poll(now, alive, unexpected).is_none());
+        tx.send(true).unwrap();
+        assert!(model.poll(now, alive, unexpected).is_some());
+        *model.poll(now, alive, unexpected).unwrap() = false;
+        let (tx, replacement) = mpsc::channel();
+        assert!(model.poll(now, alive, || replacement).is_none());
+        tx.send(true).unwrap();
+        assert!(model.poll(now, alive, unexpected).is_some());
+    }
+
+    #[test]
+    fn unavailable_worker_retries_only_after_backoff() {
+        let now = Instant::now();
+        let mut model = LocalModel::Starting(mpsc::channel::<bool>().1);
+        let alive = |running: &mut bool| *running;
+        let unexpected = || -> Receiver<bool> { panic!("retried too early") };
+        for seconds in [0, 1, 29] {
+            assert!(
+                model
+                    .poll(now + Duration::from_secs(seconds), alive, unexpected)
+                    .is_none()
+            );
+        }
+        let (tx, rx) = mpsc::channel();
+        let later = now + Duration::from_secs(30);
+        assert!(model.poll(later, alive, || rx).is_none());
+        tx.send(true).unwrap();
+        assert!(model.poll(later, alive, unexpected).is_some());
+    }
+
     #[test]
     fn scope_of_model_fallback() {
         for s in [

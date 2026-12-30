@@ -290,7 +290,7 @@ fn mattermost_consumes_the_original_preview_and_verifies_the_handle() {
     let mut actions = Vec::new();
     mattermost(&req, &target(), &mut |action| {
         actions.push(action);
-        Ok(json!({"seq":actions.len(),"identity":"example.test/team\n@alex"}))
+        Ok(json!({"seq":actions.len(),"identity":"https://example.test/team\n@alex"}))
     })
     .unwrap();
     assert_eq!(actions.len(), 3);
@@ -301,9 +301,32 @@ fn mattermost_consumes_the_original_preview_and_verifies_the_handle() {
     assert!(
         mattermost(&req, &target(), &mut |_| {
             attempts += 1;
-            Ok(json!({"seq":4,"identity":"example.test/team\n@bob"}))
+            Ok(json!({"seq":4,"identity":"https://example.test/team\n@bob"}))
         })
         .is_err()
     );
     assert_eq!(attempts, 1);
+}
+
+#[test]
+fn invalid_mattermost_preview_cannot_authorize_place_or_send() {
+    let req = intent::parse("Send to Jamie Doe in Mattermost: Hello").unwrap();
+    for identity in [
+        "http://example.test/team\n@alex",
+        "https://example.test/team/channels/general\n@alex",
+        "https://example.test/team\n@alex\n@bob",
+        "https://example.test/team\n@everyone",
+        "https://example.test/team\n@alex?redirect=1",
+    ] {
+        let mut calls = 0;
+        assert!(
+            mattermost(&req, &target(), &mut |action| {
+                calls += 1;
+                assert!(action.get("mattermost_prepare").is_some());
+                Ok(json!({"seq": 1, "identity": identity}))
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 1);
+    }
 }

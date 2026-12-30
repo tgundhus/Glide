@@ -1,7 +1,9 @@
+mod identity;
 mod image;
 mod picker;
 mod submission;
 
+use identity::{direct_username, username};
 pub(crate) use submission::Receipt;
 
 use crate::{Failure, Target};
@@ -29,20 +31,6 @@ const NEW_MESSAGE: &str = "newDirectMessageButton";
 const NEW_MESSAGE_NAME: &str = "Write a direct message";
 const IMAGE: &str = r"C:\Program Files\Mattermost\Mattermost.exe";
 
-fn username(name: &str) -> bool {
-    name.len() <= 64
-        && !["all", "channel", "here", "everyone"]
-            .iter()
-            .any(|team| name.eq_ignore_ascii_case(team))
-        && name
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-}
-
 fn display_name(name: &str) -> bool {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\A[\pL\pN][\pL\pN\pM.'’_-]*(?: [\pL\pN][\pL\pN\pM.'’_-]*){0,4}\z")
@@ -66,21 +54,6 @@ fn valid_request(recipient: &str, body: &str) -> bool {
         })
 }
 
-// Only the foreground app's own sidebar may supply a DM destination.
-// The link stays local. Only a validated workspace and handle can enter a preview.
-fn direct_username(url: &str) -> Option<&str> {
-    static DIRECT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"\Ahttps://(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*",
-            r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?/",
-            r"[a-z0-9][a-z0-9_-]{0,63}/messages/@([a-z0-9][a-z0-9._-]{0,63})\z"
-        ))
-        .expect("fixed direct message route")
-    });
-    let handle = DIRECT.captures(url)?.get(1)?.as_str();
-    username(handle).then_some(handle)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Labels {
     NameOrHandle,
@@ -97,6 +70,21 @@ struct Contact {
 }
 
 impl Contact {
+    fn verify_pick(&self, pick: &picker::Picked, recipient: &str) -> Result<(), Failure> {
+        // A search result cannot authorize a different renderer or a renamed
+        // sidebar entry, even if a stale link still has the same handle.
+        if self.pid != pick.pid || !self.matches(&pick.user) {
+            return Err(Failure::Changed);
+        }
+        if !recipient.starts_with('@') && self.labels == Labels::HandleOnly {
+            return Err(Failure::Ambiguous);
+        }
+        if !self.matches(recipient) {
+            return Err(Failure::Changed);
+        }
+        Ok(())
+    }
+
     fn matches(&self, recipient: &str) -> bool {
         let Some(user) = direct_username(&self.url) else {
             return false;
@@ -290,7 +278,15 @@ impl Window {
                     let editor = self
                         .client
                         .CreatePropertyCondition(UIA_AutomationIdPropertyId, &COMPOSER.into())?;
-                    self.client.CreateOrCondition(&header, &editor)?
+                    let modal = self.client.CreatePropertyCondition(
+                        UIA_AutomationIdPropertyId,
+                        &picker::MODAL.into(),
+                    )?;
+                    self.client.CreateOrConditionFromNativeArray(&[
+                        Some(header),
+                        Some(editor),
+                        Some(modal),
+                    ])?
                 }
             };
             let matches = self
@@ -453,9 +449,6 @@ fn open_picker(
         return Ok(false);
     };
     let _renderer = mattermost_process(pid)?;
-    if observed.is_some() {
-        picker::require_closed(window)?;
-    }
     let (current, current_pid) = new_message_button(window)
         .map_err(|_| Failure::Changed)?
         .ok_or(Failure::Changed)?;
@@ -469,6 +462,9 @@ fn open_picker(
         expected
             .check(&window.client, &current)
             .map_err(|_| Failure::Changed)?;
+    }
+    if !picker::closed(window)? {
+        return Err(Failure::Changed);
     }
     navigate(target, &current)?;
     if observed.is_some() {
@@ -506,12 +502,16 @@ fn active_editor(window: &Window, contact: &Contact) -> ComResult<Option<IUIAuto
     for control in controls {
         // SAFETY: All fields were fetched together in this fresh UIA snapshot.
         unsafe {
+            let id = control.CachedAutomationId()?.to_string();
+            if id == picker::MODAL && !control.CachedIsOffscreen()?.as_bool() {
+                return Err(E_FAIL.into());
+            }
             if !visible(&control)? || control.CachedProcessId()? as u32 != contact.pid {
                 continue;
             }
             let name = control.CachedName()?.to_string();
             let role = control.CachedControlType()?;
-            match control.CachedAutomationId()?.to_string().as_str() {
+            match id.as_str() {
                 HEADER if role == UIA_ButtonControlTypeId && header.is_none() => {
                     header = Some(name)
                 }
@@ -671,11 +671,11 @@ fn locate_dm(
     // reads while it loads. Once New DM is invoked, wait for that picker alone.
     let mut opened = false;
     let mut until = Instant::now() + Duration::from_millis(1200);
-    let handle = loop {
+    let picked = loop {
         target.check()?;
         if !opened {
             match find_contact(window, recipient, &mut workspace) {
-                Ok((contact, link)) => {
+                Ok((contact, link)) if picker::closed(window)? => {
                     let _renderer = mattermost_process(contact.pid)?;
                     if active_editor(window, &contact)
                         .map_err(|_| Failure::Compose)?
@@ -685,13 +685,13 @@ fn locate_dm(
                     }
                     return Ok(contact);
                 }
-                Err(Failure::NoContact) => (),
+                Ok(_) | Err(Failure::NoContact) => (),
                 Err(error) => return Err(error),
             }
         }
 
-        if let Some(handle) = picker::select(window, target, recipient)? {
-            break handle;
+        if let Some(pick) = picker::select(window, target, recipient)? {
+            break pick;
         }
         if Instant::now() >= until {
             return Err(Failure::Changed);
@@ -709,13 +709,18 @@ fn locate_dm(
     let until = Instant::now() + Duration::from_millis(1100);
     loop {
         target.check()?;
-        match find_contact(window, &handle, &mut workspace) {
-            Ok((contact, _))
-                if contact.labels == Labels::HandleOnly && !recipient.starts_with('@') =>
-            {
-                return Err(Failure::Ambiguous);
+        if !picker::closed(window)? {
+            if Instant::now() >= until {
+                return Err(Failure::Changed);
             }
-            Ok((contact, _)) => return Ok(contact),
+            thread::sleep(Duration::from_millis(35));
+            continue;
+        }
+        match find_contact(window, &picked.user, &mut workspace) {
+            Ok((contact, _)) => {
+                contact.verify_pick(&picked, recipient)?;
+                return Ok(contact);
+            }
             Err(Failure::NoContact) if Instant::now() < until => {
                 thread::sleep(Duration::from_millis(45));
             }
@@ -804,17 +809,9 @@ mod tests {
     #[ignore = "Read-only Mattermost window binding. Requires GLIDE_TEST_MATTERMOST_HWND."]
     fn live_host_without_actions() {
         crate::probe_window("GLIDE_TEST_MATTERMOST_HWND", |target| {
-            let owner = crate::activate::process(target.pid).unwrap();
-            let image = crate::activate::image(*owner).unwrap().to_ascii_lowercase();
-            if image.starts_with(r"c:\config.msi\") && image.ends_with(".rbf") {
-                assert!(matches!(
-                    mattermost_process(target.pid),
-                    Err(Failure::MattermostRestart)
-                ));
-                eprintln!("Stale host rejected. Mattermost needs a restart. Picker not inspected.");
-                return;
-            }
-            let _host = mattermost_process(target.pid).unwrap();
+            // A rejected rollback image is covered below. It must never make
+            // this live host binding test pass without verifying a real window.
+            let _host = mattermost_process(target.pid).expect("Mattermost host not verified");
             let _window = Window::bind(target).unwrap();
             let stale = Target {
                 pid: std::process::id(),
@@ -852,6 +849,44 @@ mod tests {
             pid: 123,
             labels: Labels::NameOrHandle,
         }
+    }
+
+    #[test]
+    fn picker_handoff_binds_handle_renderer_and_original_recipient() {
+        let picked = picker::Picked {
+            user: "@jamie_doe".into(),
+            pid: 123,
+        };
+        let mut selected = contact();
+        assert_eq!(selected.verify_pick(&picked, "jamie doe"), Ok(()));
+        assert_eq!(selected.verify_pick(&picked, "@JAMIE_DOE"), Ok(()));
+        assert_eq!(
+            selected.verify_pick(&picked, "@unrelated"),
+            Err(Failure::Changed)
+        );
+        selected.display = "Jamie Smith".into();
+        assert_eq!(
+            selected.verify_pick(&picked, "Jamie Doe"),
+            Err(Failure::Changed)
+        );
+        selected.display = "Jamie Doe".into();
+        selected.labels = Labels::HandleOnly;
+        assert_eq!(
+            selected.verify_pick(&picked, "Jamie Doe"),
+            Err(Failure::Ambiguous)
+        );
+        assert_eq!(selected.verify_pick(&picked, "@jamie_doe"), Ok(()));
+        selected.pid = 124;
+        assert_eq!(
+            selected.verify_pick(&picked, "@jamie_doe"),
+            Err(Failure::Changed)
+        );
+        selected.pid = 123;
+        selected.url = "https://chat.example.org/team/messages/@someone_else".into();
+        assert_eq!(
+            selected.verify_pick(&picked, "@jamie_doe"),
+            Err(Failure::Changed)
+        );
     }
 
     #[test]

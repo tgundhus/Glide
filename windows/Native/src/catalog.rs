@@ -69,6 +69,7 @@ impl App {
 
 pub struct Catalog {
     apps: HashMap<String, Entry>,
+    duplicates: HashSet<String>,
     favorites: HashMap<String, App>,
     roles: HashMap<&'static str, App>,
 }
@@ -106,7 +107,7 @@ pub(crate) fn fixed_drive(path: &str) -> bool {
     unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
 }
 
-fn scan() -> Option<Vec<Entry>> {
+fn scan() -> Option<(Vec<Entry>, HashSet<String>)> {
     let _apartment = Apartment::enter()?;
     let items = start_items().ok()?;
     let mut seen = HashSet::new();
@@ -129,12 +130,12 @@ fn scan() -> Option<Vec<Entry>> {
             entries.push(entry);
         }
     }
-    entries.retain(|entry| !duplicates.contains(&entry.name.to_lowercase()));
-    Some(entries)
+    Some((entries, duplicates))
 }
 
 pub fn load() -> Catalog {
-    let mut catalog = Catalog::index(scan().unwrap_or_default(), roles::default_handler);
+    let (entries, duplicates) = scan().unwrap_or_default();
+    let mut catalog = Catalog::index_snapshot(entries, duplicates, roles::default_handler);
     if let Ok(profile) = crate::profile::Profile::read() {
         catalog.import(&profile.value);
     }
@@ -181,8 +182,15 @@ impl Catalog {
     }
 
     fn index(entries: Vec<Entry>, handler: impl Fn(&str) -> Option<String>) -> Self {
+        Self::index_snapshot(entries, HashSet::new(), handler)
+    }
+
+    fn index_snapshot(
+        entries: Vec<Entry>,
+        mut duplicates: HashSet<String>,
+        handler: impl Fn(&str) -> Option<String>,
+    ) -> Self {
         let mut apps = HashMap::new();
-        let mut duplicates = HashSet::new();
         for entry in entries {
             let key = entry.name.to_lowercase();
             if apps.insert(key.clone(), entry).is_some() {
@@ -194,6 +202,7 @@ impl Catalog {
         });
         let mut result = Self {
             apps,
+            duplicates,
             favorites: HashMap::new(),
             roles: HashMap::new(),
         };
@@ -273,6 +282,11 @@ impl Catalog {
             "grok bot" => "grokbot",
             _ => &query,
         };
+        // A duplicate Start name is ambiguous, not missing. Do not silently
+        // substitute a similarly named shortcut, package or user favorite.
+        if self.duplicates.contains(&query) || self.duplicates.contains(alias) {
+            return None;
+        }
         let direct = self.apps.get(&query);
         let fallback = self.apps.get(alias);
         if direct.is_none()

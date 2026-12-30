@@ -86,12 +86,7 @@ pub fn local_app_data() -> Option<PathBuf> {
     }
 }
 
-fn checkpoint(
-    dir: &Path,
-    name: &str,
-    variable: &str,
-    manifest: Manifest,
-) -> Option<(PathBuf, Vec<File>)> {
+fn checkpoint_path(dir: &Path, name: &str, variable: &str) -> Option<PathBuf> {
     let custom = std::env::var_os(variable).filter(|s| !s.to_string_lossy().trim().is_empty());
     let bundled = dir.join("models/veya").join(name);
     let path = if let Some(custom) = custom {
@@ -104,14 +99,14 @@ fn checkpoint(
             .filter(|p| p.is_dir())
             .unwrap_or(bundled)
     };
-    if !path.is_absolute() {
-        return None;
-    }
-    let files = manifest
+    (path.is_absolute() && path.is_dir()).then_some(path)
+}
+
+fn verify_model(path: &Path, manifest: Manifest) -> Option<Vec<File>> {
+    manifest
         .iter()
         .map(|&(file, size, hash)| verified_file(&path.join(file), hash, Some(size)).ok())
-        .collect::<Option<Vec<_>>>()?;
-    Some((path, files))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -252,15 +247,30 @@ pub fn open(dir: &Path, hash: &str, anonymous: bool) -> Result<Client, String> {
     let runtime = dir.join("onnxruntime.dll");
     let _dll = verified_file(&runtime, RUNTIME, Some(16_462_648))
         .map_err(|_| "Glide's local runtime does not match this build.")?;
-    let (english, _english_files) = checkpoint(dir, "english", "CLICKY_VEYA_MODEL", ENGLISH)
+    let english = checkpoint_path(dir, "english", "CLICKY_VEYA_MODEL")
         .ok_or("Install Veya from Downloads.")?;
-    // Missing or damaged optional files must not break the English model.
-    let second = checkpoint(
-        dir,
-        "multilingual",
-        "CLICKY_VEYA_MULTILINGUAL",
-        MULTILINGUAL,
-    );
+    // Hash the independent checkpoints concurrently. Both sets of file locks
+    // must survive the ready handshake, even if the background task finishes first.
+    let other = checkpoint_path(dir, "multilingual", "CLICKY_VEYA_MULTILINGUAL");
+    let (english_files, second) = thread::scope(|scope| {
+        let verify_other = || {
+            let path = other.as_ref()?;
+            Some((path, verify_model(path, MULTILINGUAL)?))
+        };
+        let task = other.as_ref().and_then(|_| {
+            thread::Builder::new()
+                .name("Veya model verification".into())
+                .spawn_scoped(scope, verify_other)
+                .ok()
+        });
+        let first = verify_model(&english, ENGLISH);
+        let second = match task {
+            Some(task) => task.join().ok().flatten(),
+            None => verify_other(),
+        };
+        (first, second)
+    });
+    let _english_files = english_files.ok_or("Install Veya from Downloads.")?;
     let threads = thread::available_parallelism()
         .map_or(1, |n| n.get().min(6))
         .to_string();
@@ -315,6 +325,10 @@ pub fn open(dir: &Path, hash: &str, anonymous: bool) -> Result<Client, String> {
 }
 
 impl Client {
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.worker.try_wait(), Ok(None))
+    }
+
     fn next_id(&mut self) -> u64 {
         self.id = (self.id % MAX_ID) + 1;
         self.id
@@ -347,7 +361,10 @@ impl Client {
         loop {
             match self.jobs.try_send(job) {
                 Ok(()) => break,
-                Err(mpsc::TrySendError::Disconnected(_)) => return Err(CLOSED.into()),
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.stop();
+                    return Err(CLOSED.into());
+                }
                 Err(mpsc::TrySendError::Full(pending)) => job = pending,
             }
             if start.elapsed() >= timeout {

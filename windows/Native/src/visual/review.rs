@@ -24,7 +24,7 @@ pub(super) fn surface(process: &str, class: &str, title: &str) -> bool {
         r"(?i)inc[oó]gnito|inkognito|inprivate|privat|privée?|guest|gjest|tor window|",
         r"\b(?:passwords?|passord\w*|passkeys?|credentials?|legitimasjonsbehandling\w*|windows[ -](?:security|sikkerhet)|",
         r"keepass\w*|1password|bitwarden|dashlane|lastpass|nordpass|proton pass|keeper security|bankid|",
-        r"sign[ -]?in|log[ -]?in|logg inn|verification code|engangskode|security code|passphrase|recovery (?:phrase|code)|",
+        r"sign[ -]?in|log[ -]?in|logg[ -]?inn|innlogging\w*|p[åa]logging\w*|verification code|engangskode\w*|security code|passphrase|recovery (?:phrase|code)|",
         r"private key|api key|authentication|two.factor|wallet|credit card|sikkerhetskode|otp|",
         r"google mail|gmail|outlook|inbox|innboks|mattermost|teams|slack|discord|whatsapp|telegram|",
         r"messenger|direct messages?|chatgpt|claude|codex|remote desktop|screen sharing)\b|",
@@ -46,9 +46,12 @@ pub(super) fn surface(process: &str, class: &str, title: &str) -> bool {
                 | "Credential Dialog Xaml Host"
                 | "GxWindowClass"
         )
-        || title.trim().is_empty()
-        || title.chars().any(char::is_control)
-        || PRIVATE.is_match(title)
+        || title.trim().is_empty() || title.chars().any(|c| {
+        c.is_control()
+            || matches!(c,
+                '\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{2069}'|'\u{feff}'
+            )
+    }) || PRIVATE.is_match(title)
     {
         return false;
     }
@@ -108,6 +111,11 @@ mod tests {
             "Manual – InPrivate",
             "Inkognito",
             "Logg inn",
+            "Innlogging - Microsoft",
+            "Pålogging",
+            "Pass\u{200b}ord",
+            "Logg-inn",
+            "Engangskoden",
             "Bruk passordet",
             "Login",
             "Personal - Gmail",

@@ -2,6 +2,8 @@
 //! a command plan or a persistent cache. The same pinned helper owns the draft
 //! and consumes its one-use receipt on the only possible submission attempt.
 mod battle;
+#[path = "../../Executor/src/mattermost/identity.rs"]
+mod identity;
 #[path = "../../Executor/src/mattermost/image.rs"]
 mod image;
 mod intent;
@@ -343,8 +345,10 @@ fn mattermost(
         .as_str()
         .and_then(|v| v.split_once("\n@"))
         .ok_or(VERIFY)?;
-    if workspace.is_empty()
-        || user.is_empty()
+    // A complete helper frame may still describe a malformed or stale route.
+    // Apply the same direct-chat grammar used for fresh sidebar observations.
+    if workspace.len() > 325
+        || identity::direct_username(&format!("{workspace}/messages/@{user}")) != Some(user)
         || req
             .recipient
             .strip_prefix('@')

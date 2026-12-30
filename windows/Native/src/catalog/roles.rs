@@ -356,6 +356,16 @@ impl Role {
             }
             DefaultApp::None => {}
         }
+        // The index removes ambiguous names. Without this check a second
+        // copy of one candidate would make a different app look unique.
+        if !catalog.duplicates.is_empty()
+            && self
+                .apps
+                .iter()
+                .any(|name| catalog.duplicates.contains(&name.to_lowercase()))
+        {
+            return None;
+        }
         let candidate = |name: &&str| -> Option<&Entry> {
             if name.contains('!') {
                 catalog.packaged(name)

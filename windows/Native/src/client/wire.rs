@@ -189,7 +189,10 @@ pub(super) fn request(
     effort: Option<&str>,
     sources: &Sources,
 ) -> Request {
-    let lookup = client == Client::Claude && !prompt.planning() && sources.enabled();
+    // A window may contain arbitrary text. Reading it is never a grant to
+    // query a connector or forward any of its contents to another service.
+    let lookup =
+        client == Client::Claude && !prompt.planning() && !prompt.visual() && sources.enabled();
     let mut instructions = if prompt.planning() {
         PLAN.to_owned()
     } else {
@@ -314,52 +317,104 @@ pub(super) fn valid_plan(text: &str) -> bool {
         && !text.eq_ignore_ascii_case("UNKNOWN")
 }
 
+#[derive(serde::Deserialize)]
+struct Header {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
 pub(super) fn terminal(line: &[u8]) -> Option<bool> {
-    let event: Value = serde_json::from_slice(line).ok()?;
-    match event["type"].as_str()? {
+    #[derive(serde::Deserialize)]
+    struct Event {
+        #[serde(rename = "type")]
+        kind: String,
+        event: Option<Header>,
+    }
+    let event: Event = serde_json::from_slice(line).ok()?;
+    match event.kind.as_str() {
         "error" => None,
-        "stream_event" if event["event"]["type"] == "error" => None,
+        "stream_event" if event.event.as_ref()?.kind == "error" => None,
         "result" => Some(true),
         _ => Some(false),
     }
 }
 
+// Typed fields reject duplicate success flags and conflicting text. Ignore
+// other metadata without copying the client's reasoning into an answer.
+#[derive(serde::Deserialize)]
+struct ClaudeReply {
+    #[serde(rename = "type")]
+    kind: String,
+    subtype: String,
+    is_error: bool,
+    stop_reason: Option<String>,
+    result: String,
+}
+
+#[derive(serde::Deserialize)]
+struct CodexEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    item: Option<CodexItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct CodexItem {
+    #[serde(rename = "type")]
+    kind: String,
+    phase: Option<String>,
+    text: Option<String>,
+}
+
 pub(super) fn answer(client: Client, output: &str) -> Option<String> {
     let text = match client {
         Client::Claude => {
-            let result: Value = serde_json::from_str(output).ok()?;
-            if result["type"] != "result"
-                || result["is_error"] != false
-                || result["subtype"] != "success"
+            let result: ClaudeReply = serde_json::from_str(output).ok()?;
+            if result.kind != "result"
+                || result.is_error
+                || result.subtype != "success"
+                || !matches!(
+                    result.stop_reason.as_deref(),
+                    None | Some("end_turn" | "stop_sequence")
+                )
             {
                 return None;
             }
-            result["result"].as_str()?.to_owned()
+            result.result
         }
         Client::Codex => {
+            let mut thread = false;
+            let mut turn = false;
             let mut final_text = None;
             let mut completed = false;
             for line in output.lines().filter(|line| !line.trim().is_empty()) {
                 if completed {
                     return None;
                 }
-                let event: Value = serde_json::from_str(line).ok()?;
-                match event["type"].as_str()? {
+                let event: CodexEvent = serde_json::from_str(line).ok()?;
+                match event.kind.as_str() {
+                    "thread.started" if !thread && !turn => thread = true,
+                    "turn.started" if !turn => turn = true,
                     "turn.completed" => completed = true,
-                    "turn.failed" | "error" => return None,
-                    "item.completed" => {
-                        let item = &event["item"];
-                        match item["type"].as_str()? {
-                            "agent_message"
-                                if item["phase"].is_null() || item["phase"] == "final_answer" =>
-                            {
-                                final_text = Some(item["text"].as_str()?.to_owned());
+                    "item.started" | "item.updated" | "item.completed" => {
+                        turn = true;
+                        let item = event.item?;
+                        match item.kind.as_str() {
+                            "agent_message" if event.kind == "item.completed" => {
+                                match item.phase.as_deref() {
+                                    Some("commentary") => (),
+                                    None | Some("final_answer") if final_text.is_none() => {
+                                        final_text = Some(item.text?)
+                                    }
+                                    _ => return None,
+                                }
                             }
                             "agent_message" | "reasoning" => (),
                             _ => return None,
                         }
                     }
-                    _ => (),
+                    "warning" => (),
+                    _ => return None,
                 }
             }
             if !completed {
@@ -368,7 +423,11 @@ pub(super) fn answer(client: Client, output: &str) -> Option<String> {
             final_text?
         }
     };
-    (!text.trim().is_empty() && !text.contains('\0') && text.encode_utf16().count() <= 4096)
+    (!text.trim().is_empty()
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+        && text.encode_utf16().count() <= 4096)
         .then(|| text.trim().to_owned())
 }
 
@@ -448,9 +507,10 @@ mod tests {
                 prompt(&messages).unwrap(),
                 None,
                 None,
-                &Sources::parse("").unwrap(),
+                &Sources::parse("Atlassian").unwrap(),
             );
             assert!(!req.args.join(" ").contains("fixture-secret"));
+            assert!(!req.args.iter().any(|arg| arg == "--allowedTools"));
             assert!(!req.args.join(" ").contains(&data));
             assert!(req.input.contains("old fixture-secret answer"));
             assert!(req.input.contains("fixture-secret app 1.2.3"));
@@ -569,5 +629,36 @@ mod tests {
             answer(Client::Claude, &completion.replace("false", "true")),
             None
         );
+    }
+
+    #[test]
+    fn reject_ambiguous_truncated_or_malformed_provider_output() {
+        let item = r#"{"type":"item.completed","item":{"type":"agent_message","text":"one"}}"#;
+        let started = r#"{"type":"turn.started"}"#;
+        let done = r#"{"type":"turn.completed"}"#;
+        let valid = format!("{started}\n{item}\n{done}");
+        assert_eq!(answer(Client::Codex, &valid).as_deref(), Some("one"));
+        for reply in [
+            format!("{started}\n{valid}"),
+            format!("{item}\n{item}\n{done}"),
+            format!("{item}\n{started}\n{done}"),
+            format!("{valid}\n{done}"),
+            valid.replace(r#""text":"one""#, r#""text":"one","text":"two""#),
+            valid.replace("one", r"on\u001be"),
+            valid.replace("turn.completed", "turn.cancelled"),
+        ] {
+            assert!(answer(Client::Codex, &reply).is_none());
+        }
+        let complete = r#"{"type":"result","subtype":"success","is_error":false,"result":"one","stop_reason":"end_turn"}"#;
+        assert_eq!(answer(Client::Claude, complete).as_deref(), Some("one"));
+        for reply in [
+            complete.replace("end_turn", "max_tokens"),
+            complete.replace("end_turn", "tool_use"),
+            complete.replace(r#""is_error":false"#, r#""is_error":true,"is_error":false"#),
+        ] {
+            assert!(answer(Client::Claude, &reply).is_none());
+        }
+        assert_eq!(terminal(br#"{"type":"error","type":"result"}"#), None);
+        assert_eq!(terminal(br#"{"type":"stream_event"}"#), None);
     }
 }

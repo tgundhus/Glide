@@ -11,7 +11,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::{
     sync::{
-        LazyLock, Mutex,
+        LazyLock, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -293,6 +293,23 @@ fn probe(
         .ok_or_else(|| format!("Sign in with your {} account.", client.label()))
 }
 
+// Concurrent questions share one probe. A cancelled caller must not wait for
+// another client's process, and later stages may not reset the probe budget.
+fn probe_lock<'a>(
+    cache: &'a Mutex<Option<Ready>>,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<MutexGuard<'a, Option<Ready>>, String> {
+    loop {
+        process::check(cancel, deadline)?;
+        match cache.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(_)) => return Err(SETUP.into()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 fn ready(
     client: Client,
     lease: &trust::Lease,
@@ -300,8 +317,9 @@ fn ready(
     refresh: bool,
 ) -> Result<Features, String> {
     check(cancel)?;
+    let deadline = Instant::now() + Duration::from_secs(6);
     let image = lease.identity();
-    let mut state = client.cache().lock().map_err(|_| SETUP)?;
+    let mut state = probe_lock(client.cache(), cancel, deadline)?;
     check(cancel)?;
     let known = state.as_ref().filter(|s| Some(&s.image) == image.as_ref());
     if let Some(previous) = known
@@ -315,7 +333,7 @@ fn ready(
     let features = probe(client, known, |args| {
         check(cancel)?;
         let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        process::run(&lease.path, &args, None, cancel, None, || true)
+        process::run(&lease.path, &args, None, cancel, deadline, None, || true)
     })?;
     check(cancel)?;
     *state = image.map(|image| Ready {
@@ -391,12 +409,13 @@ impl Connection<'_> {
         current: impl Fn() -> bool,
     ) -> Result<String, String> {
         let Self { settings, lease } = self;
+        let deadline = Instant::now() + Duration::from_secs(60);
         let client = settings.client;
         let features = ready(client, &lease, cancel, false)?;
         check(cancel)?;
         let visual = prompt.visual();
         let planning = prompt.planning();
-        if !planning && settings.sources.enabled() && !features.sources {
+        if !planning && !visual && settings.sources.enabled() && !features.sources {
             return Err("Update Claude to use connectors.".into());
         }
         if visual && !features.images {
@@ -422,6 +441,7 @@ impl Connection<'_> {
             &req.args,
             Some(&req.input),
             cancel,
+            deadline,
             req.file.as_deref(),
             current,
         )
@@ -430,7 +450,7 @@ impl Connection<'_> {
             wire::answer(client, &out).ok_or_else(|| INVALID.to_owned())
         });
         if result.is_err()
-            && let Ok(mut state) = client.cache().lock()
+            && let Ok(mut state) = client.cache().try_lock()
         {
             *state = None;
         }
@@ -446,6 +466,18 @@ impl Connection<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn queued_probes_honor_cancellation_and_expiry() {
+        let cache = Mutex::new(None);
+        let _busy = cache.lock().unwrap();
+        let stop = AtomicBool::new(true);
+        assert!(probe_lock(&cache, &stop, Instant::now() + Duration::from_secs(1)).is_err());
+        stop.store(false, Ordering::Release);
+        assert!(probe_lock(&cache, &stop, Instant::now()).is_err());
+        drop(_busy);
+        assert!(probe_lock(&cache, &stop, Instant::now() + Duration::from_secs(1)).is_ok());
+    }
 
     #[test]
     fn settings_only_accept_supported_profiles_and_valid_options() {

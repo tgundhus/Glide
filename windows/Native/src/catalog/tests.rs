@@ -98,6 +98,31 @@ fn blocked_or_ambiguous_app_cannot_launch() {
 }
 
 #[test]
+fn duplicate_aliases_and_role_candidates_do_not_disappear_into_fallbacks() {
+    let catalog = Catalog::index(
+        vec![
+            package("Microsoft Teams", TEAMS),
+            desktop("Slack", r"C:\Apps\slack.exe"),
+            desktop("SLACK", r"C:\Other\slack.exe"),
+        ],
+        |_| None,
+    );
+    assert!(catalog.resolve("chat").is_none());
+    assert!(!catalog.roles().iter().any(|(id, _)| id == "chat"));
+    assert_eq!(catalog.resolve("Teams").unwrap().name, "Microsoft Teams");
+
+    // The shell can report a duplicate display name before the second
+    // shortcut's target can be read. Its absence must not unlock an alias.
+    let catalog = Catalog::index_snapshot(
+        vec![package("Microsoft Teams", TEAMS)],
+        HashSet::from(["teams".into()]),
+        |_| None,
+    );
+    assert!(catalog.resolve("Teams").is_none());
+    assert!(catalog.resolve("Microsoft Teams").is_some());
+}
+
+#[test]
 fn exact_protocol_and_role_order() {
     let catalog = Catalog::index(vec![package("Samtaler", TEAMS)], |_| None);
     assert_eq!(
