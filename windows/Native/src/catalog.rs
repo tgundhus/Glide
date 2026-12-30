@@ -196,13 +196,13 @@ impl Catalog {
     }
 
     fn index(entries: Vec<Entry>, handler: impl Fn(&str) -> Option<String>) -> Self {
-        Self::index_snapshot(entries, HashSet::new(), handler)
+        Self::index_snapshot(entries, HashSet::new(), |key| Ok(handler(key)))
     }
 
     fn index_snapshot(
         entries: Vec<Entry>,
         mut duplicates: HashSet<String>,
-        handler: impl Fn(&str) -> Option<String>,
+        handler: impl Fn(&str) -> Result<Option<String>, ()>,
     ) -> Self {
         let mut apps = HashMap::new();
         for entry in entries {
@@ -270,6 +270,12 @@ impl Catalog {
                 })
     }
 
+    // Favorites can be imported after the snapshot. Never let a literal
+    // name replace the destination originally bound to a model option.
+    fn bound_role(&self, id: &str) -> Option<&App> {
+        self.roles.get(id).filter(|app| !self.conflicts(id, app))
+    }
+
     /// A generic app description can become one local launch only if its
     /// entire task and the bound role agree with the current Start snapshot.
     pub(crate) fn describes_app(phrase: &str) -> bool {
@@ -291,7 +297,7 @@ impl Catalog {
         phrase: &str,
         (id, task, object): (&'static str, &str, &str),
     ) -> Option<&'static str> {
-        let app = self.roles.get(id)?;
+        let app = self.bound_role(id)?;
         let (_, request) = phrase.split_once(' ')?;
         for name in [
             request,
@@ -299,7 +305,6 @@ impl Catalog {
             task,
             object,
             roles::subject(object),
-            id,
         ] {
             if self.conflicts(name, app) {
                 return None;
@@ -356,7 +361,7 @@ impl Catalog {
         let Ok(hint) = roles::purpose(text) else {
             return Ok(None);
         };
-        if hint.is_some_and(|id| !self.roles.contains_key(id)) {
+        if hint.is_some_and(|id| self.bound_role(id).is_none()) {
             return Ok(None);
         }
         let options = hint
@@ -372,7 +377,9 @@ impl Catalog {
             cancel,
         )?;
         // A classifier must never substitute another role for an explicit one.
-        Ok(answer.filter(|answer| hint.is_none_or(|id| answer == id)))
+        Ok(answer.filter(|answer| {
+            hint.is_none_or(|id| answer == id) && self.bound_role(answer).is_some()
+        }))
     }
 
     pub fn import(&mut self, profile: &Value) {
@@ -422,8 +429,11 @@ impl Catalog {
 
     pub fn resolve(&self, name: &str) -> Option<App> {
         let query = name.trim().to_lowercase();
-        if let Some(role) = roles::named(&query) {
-            let resolved = self.roles.get(role.id)?;
+        if let Some(role) = roles::named(&query)
+            && !(role.allows_literal(&query)
+                && (self.apps.contains_key(&query) || self.favorites.contains_key(&query)))
+        {
+            let resolved = self.bound_role(role.id)?;
             return (!self.conflicts(&query, resolved)
                 && !self.conflicts(roles::subject(&query), resolved))
             .then(|| resolved.clone());

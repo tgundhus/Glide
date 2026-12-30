@@ -3,6 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::LazyLock,
 };
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW,
 };
@@ -412,15 +413,27 @@ pub(super) const ALL: &[Role] = &[
 ];
 
 impl Role {
+    // A Windows association is a default for a task, not an override for
+    // an explicitly named app such as Photos (or its localized name).
+    // Keep reserved builtins and ambiguous descriptions like "word
+    // processor" on the guarded role path.
+    pub(super) fn allows_literal(&self, query: &str) -> bool {
+        match self.default {
+            DefaultApp::Builtin(_) => false,
+            DefaultApp::Association(_) => query == subject(query),
+            DefaultApp::None => query == self.id,
+        }
+    }
+
     pub fn bind(
         &self,
         catalog: &Catalog,
-        handler: &impl Fn(&str) -> Option<String>,
+        handler: &impl Fn(&str) -> Result<Option<String>, ()>,
     ) -> Option<App> {
         match self.default {
             DefaultApp::Builtin(name) => return Some(App::builtin(name)),
             DefaultApp::Association(key) => {
-                if let Some(identity) = handler(key) {
+                if let Some(identity) = handler(key).ok()? {
                     // Windows supplies a hint only. Send the original unmodified Start
                     // entry, never the command, path or arguments in the association.
                     let preferred = catalog.packaged(&identity).or_else(|| {
@@ -428,9 +441,9 @@ impl Role {
                             e.package.is_empty() && e.target.eq_ignore_ascii_case(&identity)
                         }))
                     });
-                    if let Some(entry) = preferred {
-                        return Some(App::installed(entry));
-                    }
+                    // A configured but unverified handler is not permission
+                    // to choose a different candidate from the Start menu.
+                    return preferred.map(App::installed);
                 }
             }
             DefaultApp::None => {}
@@ -634,11 +647,11 @@ pub(super) fn known_app(name: &str) -> bool {
     KNOWN.contains(name)
 }
 
-fn read(root: HKEY, path: &str, name: &str) -> Option<String> {
+fn read(root: HKEY, path: &str, name: &str) -> Result<Option<String>, ()> {
     let mut data = [0u16; 4096];
     let mut size = size_of_val(&data) as u32;
     // SAFETY: Both UTF-16 strings are terminated; size is the buffer capacity in bytes.
-    unsafe {
+    let result = unsafe {
         RegGetValueW(
             root,
             &HSTRING::from(path),
@@ -648,39 +661,47 @@ fn read(root: HKEY, path: &str, name: &str) -> Option<String> {
             Some(data.as_mut_ptr().cast()),
             Some(&mut size),
         )
-        .ok()
-        .ok()?;
+    };
+    if matches!(result, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        return Ok(None);
     }
-    let data = data.get(..size as usize / 2)?.strip_suffix(&[0])?;
+    result.ok().map_err(|_| ())?;
+    let data = data
+        .get(..size as usize / 2)
+        .and_then(|v| v.strip_suffix(&[0]))
+        .ok_or(())?;
     if data.contains(&0) || data.is_empty() {
-        return None;
+        return Err(());
     }
-    String::from_utf16(data).ok()
+    String::from_utf16(data).map(Some).map_err(|_| ())
 }
 
-pub(super) fn default_handler(key: &str) -> Option<String> {
+// Only a missing UserChoice allows a fallback to a unique role candidate.
+pub(super) fn default_handler(key: &str) -> Result<Option<String>, ()> {
     let path = if key.starts_with('.') {
         format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{key}\UserChoice")
     } else {
         format!(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{key}\UserChoice")
     };
-    let id = read(HKEY_CURRENT_USER, &path, "ProgId")?;
+    let Some(id) = read(HKEY_CURRENT_USER, &path, "ProgId")? else {
+        return Ok(None);
+    };
     if id.len() > 200 || id.contains(['\\', '/']) || id.contains(char::is_control) {
-        return None;
+        return Err(());
     }
     if let Some(app) = read(
         HKEY_CLASSES_ROOT,
         &format!(r"{id}\Application"),
         "AppUserModelID",
-    ) {
-        return Some(app);
+    )? {
+        return Ok(Some(app));
     }
-    let command = read(HKEY_CLASSES_ROOT, &format!(r"{id}\shell\open\command"), "")?;
+    let command = read(HKEY_CLASSES_ROOT, &format!(r"{id}\shell\open\command"), "")?.ok_or(())?;
     let command = command.trim();
     let path = if let Some(quoted) = command.strip_prefix('"') {
-        quoted.split_once('"')?.0
+        quoted.split_once('"').ok_or(())?.0
     } else {
-        &command[..command.to_ascii_lowercase().find(".exe")? + 4]
+        &command[..command.to_ascii_lowercase().find(".exe").ok_or(())? + 4]
     };
-    Some(path.to_owned())
+    Ok(Some(path.to_owned()))
 }

@@ -131,6 +131,84 @@ fn default_is_a_hint_to_retrieve_an_exact_catalog_entry() {
 }
 
 #[test]
+fn named_app_wins_over_an_unrelated_association_without_rebinding_a_role() {
+    let photos = desktop("Photos", r"C:\Apps\photos.exe");
+    let paint = desktop("Paint", r"C:\Apps\paint.exe");
+    let handler = |key: &str| (key == ".jpg").then(|| paint.target.clone());
+    let catalog = Catalog::index(vec![photos.clone(), paint.clone()], handler);
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    assert!(matches!(
+        crate::workflow::compile("Open Photos", &catalog, &prefs).as_deref(),
+        Some([crate::workflow::Action::App(app, None)]) if app.installed_entry() == Some(&photos)
+    ));
+    assert!(catalog.bound_role("photos").is_none());
+    assert!(
+        catalog
+            .described_role("Open a program for viewing photos")
+            .is_none()
+    );
+    assert!(!catalog.role_options.iter().any(|(id, _)| id == "photos"));
+
+    let localized = desktop("Bilder", r"C:\Apps\photos.exe");
+    let catalog = Catalog::index(vec![localized.clone(), paint.clone()], handler);
+    assert_eq!(
+        catalog.resolve("Bilder").unwrap().installed_entry(),
+        Some(&localized)
+    );
+    assert_eq!(
+        catalog.resolve("photo viewer").unwrap().installed_entry(),
+        Some(&paint)
+    );
+    assert!(catalog.resolve("bildene mine").is_some());
+
+    let duplicate = Catalog::index(vec![photos.clone(), photos, paint.clone()], handler);
+    assert!(duplicate.resolve("Photos").is_none());
+}
+
+#[test]
+fn late_favorite_cannot_become_the_destination_of_a_cached_role() {
+    let mut catalog = Catalog::index(vec![desktop("OneNote", r"C:\Apps\onenote.exe")], |_| None);
+    assert_eq!(catalog.bound_role("notes").unwrap().name, "OneNote");
+    let favorite =
+        json!({"Name":"Notes", "Path":r"C:\Apps\Notes.exe", "Fingerprint":"A".repeat(64)});
+    catalog.import(&json!({"Favorites":[favorite]}));
+    assert!(matches!(
+        catalog.resolve("Notes").unwrap().source,
+        Source::Favorite(_)
+    ));
+    assert!(catalog.bound_role("notes").is_none());
+    assert!(
+        catalog
+            .described_role("Open something for taking notes")
+            .is_none()
+    );
+    catalog.import(&json!({"Favorites":[favorite, favorite]}));
+    assert!(catalog.resolve("Notes").is_none());
+    catalog.import(&json!({}));
+    assert_eq!(catalog.bound_role("notes").unwrap().name, "OneNote");
+}
+
+#[test]
+fn unverified_default_does_not_make_the_only_other_browser_the_default() {
+    let edge = desktop("Microsoft Edge", r"C:\Apps\msedge.exe");
+    for handler in [Err(()), Ok(Some(r"C:\Other\firefox.exe".to_owned()))] {
+        let catalog =
+            Catalog::index_snapshot(vec![edge.clone()], HashSet::new(), |_| handler.clone());
+        assert!(catalog.resolve("my browser").is_none());
+        assert!(catalog.resolve("nettleseren").is_none());
+        assert!(
+            catalog
+                .described_role("Open a program to browse the web")
+                .is_none()
+        );
+        assert!(!catalog.role_options.iter().any(|(id, _)| id == "browser"));
+        assert_eq!(catalog.resolve("Edge").unwrap().name, edge.name);
+    }
+    let catalog = Catalog::index(vec![edge.clone()], |_| None);
+    assert_eq!(catalog.resolve("my browser").unwrap().name, edge.name);
+}
+
+#[test]
 fn alternate_browser_names_participate_in_ambiguity_checks() {
     let firefox = desktop("Mozilla Firefox", r"C:\Apps\firefox.exe");
     let edge = desktop("Edge", r"C:\Apps\msedge.exe");
@@ -186,7 +264,7 @@ fn duplicate_aliases_and_role_candidates_do_not_disappear_into_fallbacks() {
     let catalog = Catalog::index_snapshot(
         vec![package("Microsoft Teams", TEAMS)],
         HashSet::from(["teams".into()]),
-        |_| None,
+        |_| Ok(None),
     );
     assert!(catalog.resolve("Teams").is_none());
     assert!(catalog.resolve("Microsoft Teams").is_some());
