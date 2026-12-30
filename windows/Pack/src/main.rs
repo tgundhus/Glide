@@ -2,9 +2,11 @@
 mod build;
 mod export;
 mod runtime;
+mod signature;
 mod verify;
 
 use sha2::{Digest, Sha256};
+use signature::Publisher;
 use std::{
     env,
     fs::{self, File},
@@ -19,11 +21,14 @@ const INSTALLER: &str = "Glide-Native-Setup-x64.exe";
 const RELEASE: &str = "Glide-Windows-x64.zip";
 const HELP: &str = "\
 glide-pack prepare [build options] [--with-installer]
+glide-pack prepare [build options] --signed-helpers DIR --require-signed CERT_SHA256
+glide-pack installer --bundle DIR --require-signed CERT_SHA256
 glide-pack release [build options] [--with-installer] [--output DIR]
-glide-pack export --bundle DIR [--with-installer] [--output DIR]
+glide-pack export --bundle DIR [--with-installer] [--output DIR] [--require-signed CERT_SHA256]
 glide-pack import --import ZIP --deps NEW_DIR [--models Bilingual|English|None]
 glide-pack pins [--models Bilingual|English|None]
 glide-pack verify (--bundle DIR | --archive ZIP) [--with-installer] [--check-model]
+                  [--require-signed CERT_SHA256]
 
 Build options: --stage DIR --veya-root DIR --deps DIR --import ZIP
                --models Bilingual|English|None --target DIR --worker-target DIR
@@ -31,7 +36,15 @@ Build options: --stage DIR --veya-root DIR --deps DIR --import ZIP
 Run from the source checkout. Use an unused staging folder and a verified
 local dependency cache. Only verify trusted local builds, as verification
 executes the staged Glide binary. Release and export verify real inference.
-Install Veya English or set CLICKY_VEYA_MODEL to an extracted English model.";
+Install Veya English or set CLICKY_VEYA_MODEL to an extracted English model.
+
+Unsigned builds and one-step release are for private testing. For distribution,
+prepare once, externally sign both helper copies in Glide/runtime, then prepare
+in a new stage with --signed-helpers pointing to that runtime. Use the same
+Cargo targets. Sign Glide.exe before running installer, then sign the resulting
+Setup in the bundle before export. Use --require-signed at every signed step
+with the trusted leaf certificate's SHA-256 fingerprint (64 hex digits).
+Windows must have current chain and revocation data cached locally.";
 
 struct Options {
     windows: PathBuf,
@@ -41,6 +54,8 @@ struct Options {
     import: Option<PathBuf>,
     target: PathBuf,
     worker_target: PathBuf,
+    signed_helpers: Option<PathBuf>,
+    publisher: Option<Publisher>,
     stage: PathBuf,
     output: PathBuf,
     bundle: Option<PathBuf>,
@@ -81,8 +96,10 @@ impl Options {
             import: None,
             target: cache.join("target"),
             worker_target: cache.join("worker"),
+            signed_helpers: None,
+            publisher: None,
             stage: cache.join(temporary_name()),
-            output: root.join("releases/Glide-beta45"),
+            output: root.join("releases/Glide-rc1"),
             bundle: None,
             archive: None,
             installer: false,
@@ -112,6 +129,12 @@ impl Options {
                 "--veya-root" if build => opts.veya = path()?,
                 "--target" if build => opts.target = path()?,
                 "--worker-target" if build => opts.worker_target = path()?,
+                "--signed-helpers" if mode == "prepare" => opts.signed_helpers = Some(path()?),
+                "--require-signed"
+                    if matches!(mode, "prepare" | "export" | "installer" | "verify") =>
+                {
+                    opts.publisher = Some(Publisher::parse(&value()?)?);
+                }
                 "--deps" if build || mode == "import" => opts.deps = path()?,
                 "--import" if build || mode == "import" => opts.import = Some(path()?),
                 "--models" if build || matches!(mode, "import" | "pins") => {
@@ -120,13 +143,28 @@ impl Options {
                         return Err("Expected Bilingual, English or None".into());
                     }
                 }
-                "--with-installer" if !matches!(mode, "import" | "pins") => opts.installer = true,
+                "--with-installer" if build || matches!(mode, "verify" | "export") => {
+                    opts.installer = true
+                }
                 "--check-model" if mode == "verify" => opts.check_model = true,
                 "--output" if matches!(mode, "release" | "export") => opts.output = path()?,
-                "--bundle" if matches!(mode, "verify" | "export") => opts.bundle = Some(path()?),
+                "--bundle" if matches!(mode, "verify" | "export" | "installer") => {
+                    opts.bundle = Some(path()?)
+                }
                 "--archive" if mode == "verify" => opts.archive = Some(path()?),
                 _ => return Err(format!("Unexpected option {flag} for {mode}\n{HELP}").into()),
             }
+        }
+        if mode == "prepare" && opts.publisher.is_some() != opts.signed_helpers.is_some() {
+            return Err(
+                "Use --signed-helpers DIR and --require-signed CERT_SHA256 together".into(),
+            );
+        }
+        if mode == "prepare" && opts.publisher.is_some() && opts.installer {
+            return Err("Sign Glide.exe first, then run the installer command".into());
+        }
+        if mode == "installer" && opts.publisher.is_none() {
+            return Err("The installer command requires --require-signed CERT_SHA256".into());
         }
         Ok(opts)
     }
@@ -146,7 +184,7 @@ fn run() -> Result<()> {
             println!("{HELP}");
             return Ok(());
         }
-        "prepare" | "release" | "verify" | "export" | "import" | "pins" => {}
+        "prepare" | "release" | "verify" | "export" | "installer" | "import" | "pins" => {}
         _ => return Err(HELP.into()),
     }
     let opts = Options::parse(&mode, args)?;
@@ -163,34 +201,60 @@ fn run() -> Result<()> {
     if mode == "import" {
         return opts.import.ok_or("Specify --import ZIP".into()).map(|_| ());
     }
+    let publisher = opts.publisher.as_ref();
+    if publisher.is_none() {
+        eprintln!("Private test build. Publisher signatures are not required.");
+    }
     if mode == "verify" {
         match (&opts.archive, &opts.bundle) {
-            (Some(zip), None) => verify::release(zip, opts.installer, opts.check_model)?,
+            (Some(zip), None) => verify::release(zip, opts.installer, opts.check_model, publisher)?,
             (None, Some(bundle)) => {
-                verify::bundle(bundle, opts.check_model)?;
-                if opts.installer && !bundle.join(INSTALLER).is_file() {
-                    return Err("Missing installer".into());
-                }
+                verify::bundle(bundle, opts.installer, opts.check_model, publisher)?;
             }
             _ => return Err("Specify either --bundle DIR or --archive ZIP".into()),
         }
         println!("Glide verified.");
         return Ok(());
     }
-    let bundle = if mode == "export" {
-        opts.bundle.clone().ok_or("Specify --bundle DIR")?
+    let (bundle, expected_signer) = if matches!(mode.as_str(), "export" | "installer") {
+        let bundle = opts.bundle.clone().ok_or("Specify --bundle DIR")?;
+        if mode == "installer" && bundle.join(INSTALLER).try_exists()? {
+            return Err("Installer already exists. Choose a fresh bundle".into());
+        }
+        (bundle, publisher)
     } else {
-        build::prepare(&opts)?
+        // The freshly compiled shell must pass its pin checks before external signing.
+        (build::prepare(&opts)?, None)
     };
-    verify::bundle(&bundle, false)?;
-    if opts.installer && !bundle.join(INSTALLER).is_file() {
+    let verified = verify::bundle(
+        &bundle,
+        opts.installer && expected_signer.is_some(),
+        false,
+        expected_signer,
+    )?;
+    if mode == "installer"
+        || (opts.installer && publisher.is_none() && !bundle.join(INSTALLER).is_file())
+    {
         let setup = opts.stage.join("setup");
         fs::create_dir_all(&opts.stage)?;
-        build::installer(&opts.windows, &bundle, &setup)?;
+        // Inno expands wildcards. Give it only the validated private copy.
+        // The model ZIPs are external files beside Setup on the portable medium.
+        build::installer(&opts.windows, &verified.app(), &bundle, &setup)?;
     }
+    drop(verified);
     println!("Glide for Windows x64 in {}", bundle.display());
-    if mode != "prepare" {
-        export::package(&bundle, &opts.output)?;
+    if matches!(mode.as_str(), "export" | "release") {
+        export::package(&bundle, &opts.output, opts.installer, publisher)?;
+    } else if publisher.is_some() {
+        let file = if mode == "installer" {
+            INSTALLER
+        } else {
+            "Glide.exe"
+        };
+        println!(
+            "Awaiting external signature on {}",
+            bundle.join(file).display()
+        );
     }
     Ok(())
 }
@@ -215,6 +279,32 @@ mod tests {
             ("release", "--models None --models English"),
         ] {
             assert!(Options::parse(mode, raw.split_whitespace().map(str::to_owned)).is_err());
+        }
+    }
+
+    #[test]
+    fn signed_releases_require_the_complete_staged_workflow() {
+        let pin = "12".repeat(32);
+        let parse =
+            |mode: &str, raw: &str| Options::parse(mode, raw.split_whitespace().map(str::to_owned));
+        let gate = format!("--require-signed {pin}");
+        let helpers = format!("--signed-helpers signed {gate}");
+        assert!(parse("prepare", &helpers).is_ok());
+        assert!(parse("prepare", &format!("{helpers} --with-installer")).is_err());
+        assert!(parse("prepare", "--signed-helpers signed").is_err());
+        assert!(parse("prepare", &gate).is_err());
+        assert!(parse("release", &gate).is_err());
+        assert!(parse("installer", "--bundle bundle").is_err());
+        for mode in ["installer", "export", "verify"] {
+            assert!(
+                parse(mode, &format!("--bundle bundle {gate}"))
+                    .unwrap()
+                    .publisher
+                    .is_some()
+            );
+            assert!(parse(mode, "--require-signed").is_err());
+            assert!(parse(mode, "--require-signed abc").is_err());
+            assert!(parse(mode, &format!("{gate} {gate}")).is_err());
         }
     }
 

@@ -1,6 +1,6 @@
 # Glide for Windows
 
-**0.9.0-beta.45 · Windows 11 x64 · Private test build**
+**0.9.0-rc.1 · Windows 11 x64 · Private test build**
 
 Glide is a Rust desktop companion for English and Norwegian commands. You can open apps, navigate visible controls and prepare drafts locally. Voice models, meeting transcription and an AI provider are optional. The app, Veya worker and execution helper ship together. This private build is unsigned.
 
@@ -54,7 +54,7 @@ In **Provider**, choose **No provider** to keep questions local. To handle eligi
 
 - **ChatGPT · Codex** or **Claude** uses a verified installed client. Leave the path and arguments empty for automatic discovery and model selection. Use **Sign in**, then **Check again**. A client running on your PC can send questions to its service.
 - **Local server** supports Ollama and LM Studio presets. Enter the loaded model ID and a loopback endpoint ending in `/v1/chat/completions`. **Check port** checks only whether a listener answers.
-- A [Clicky gateway](../worker/WINDOWS.md) needs a Worker URL, model ID and gateway token. Keep vendor keys on the Worker. Windows protects the saved token for your account and that exact URL.
+- A [Glide gateway](Gateway/README.md) needs a Worker URL, model ID and gateway token. Keep vendor keys on the Worker. Windows protects the saved token for your account and that exact URL.
 
 **Ask automatically** allows eligible unanswered questions to go to the chosen provider. With window recognition and sharing enabled, a visual question can include one fresh image of the active window, app metadata and an available game build. Verified game windows can qualify for automatic sharing. Other eligible windows require review. Glide stops if it cannot verify the original window. It does not share a whole monitor or retain images in chat history.
 
@@ -78,18 +78,18 @@ Use an existing verified cache when available. For the initial import from the p
 
 ```powershell
 $deps = Join-Path $PWD '.tmp\glide-pack\deps'
-$seed = Join-Path $PWD 'releases\Glide-beta44\Glide-Windows-x64.zip'
+$seed = Join-Path $PWD 'releases\Glide-beta45\Glide-Windows-x64.zip'
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- import --import $seed --deps $deps --models Bilingual
 ```
 
 The seed ZIP is needed only for this import. Subsequent builds use the verified cache. See [notices and dependency inputs](Notices/README.txt). The bilingual cache supplies both optional Veya archives. Speech packs install through Glide.
 
-### Package and verify beta 45
+### Package and verify RC 1 for private testing
 
 Set `$deps` to the absolute path of the verified native cache. Choose a fresh output directory on a volume supporting hard links. The Rust packager verifies each ZIP before publishing it and its SHA-256 sidecar. The last command repeats verification against a trusted release. Install Veya English locally or set `$env:CLICKY_VEYA_MODEL` to the absolute path of an extracted Veya English model directory before packaging.
 
 ```powershell
-$release = Join-Path $PWD 'releases\Glide-beta45'
+$release = Join-Path $PWD 'releases\Glide-rc1'
 $archive = Join-Path $release 'Glide-Windows-x64.zip'
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- release --models Bilingual --with-installer --deps $deps --output $release
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- verify --archive $archive --with-installer --check-model
@@ -100,3 +100,40 @@ Packaging builds the Rust app, executor and Veya worker from source and pins the
 Use `prepare` in place of `release` and omit `--output` for a local staging build. The packager prints the path to the staged `Glide` directory. Use `verify --bundle <directory>` to check that folder or `export --bundle <directory> --output <new-directory>` to package it. Both verification modes execute Glide. Use only trusted local builds.
 
 The executable’s `--check-install` mode checks hidden Windows controls, helper identity and a local mail/calendar plan. `--check-model` adds real Veya inference. These checks do not establish speech accuracy, message delivery or meeting attribution. See the [release review](GLIDE-REVIEW.md) for live acceptance criteria and [product direction](PRODUCT.md) for interaction requirements.
+
+### Sign a distribution build
+
+Use the organization's existing Windows signing service. Supply the SHA-256 fingerprint of its trusted leaf certificate as `$fingerprint`. Keep the signing key outside the checkout. The verifier uses the Windows trust store and cached revocation information. Use a release machine with current trust data.
+
+Run from the Clicky root. Use the same Cargo target directories throughout the build. Supply the verified native cache path as `$deps`. Start with two unused staging directories.
+
+```powershell
+$pack = (Resolve-Path 'windows/Pack/target/release/glide-pack.exe').Path
+$first = Join-Path $PWD '.tmp/glide-sign/first'
+$second = Join-Path $PWD '.tmp/glide-sign/second'
+$bundle = Join-Path $second 'Glide'
+$runtime = Join-Path $first 'Glide/runtime'
+$release = Join-Path $PWD 'releases/Glide-signed-rc1'
+& $pack prepare --stage $first --deps $deps --models Bilingual
+```
+
+Sign `glide-executor.exe` and `veya-worker.exe` in `$runtime`. Prepare again with those signatures so Glide pins the signed bytes. The packager checks the helpers against the fresh binaries.
+
+```powershell
+& $pack prepare --stage $second --deps $deps --models Bilingual --signed-helpers $runtime --require-signed $fingerprint
+```
+
+Sign `Glide.exe` in `$bundle`. Build Setup from the checked payload.
+
+```powershell
+& $pack installer --bundle $bundle --require-signed $fingerprint
+```
+
+Sign `Glide-Native-Setup-x64.exe` in `$bundle`. Export and verify the complete archive. Stop on any nonzero exit. Keep unsigned test ZIPs out of the distribution channel.
+
+```powershell
+& $pack export --bundle $bundle --with-installer --require-signed $fingerprint --output $release
+& $pack verify --archive (Join-Path $release 'Glide-Windows-x64.zip') --with-installer --require-signed $fingerprint --check-model
+```
+
+The [release review](GLIDE-REVIEW.md) covers live acceptance. The optional [Rust gateway](Gateway/README.md) deploys independently.

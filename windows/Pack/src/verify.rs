@@ -1,6 +1,6 @@
 //! Verification for trusted local builds. Checksums detect corruption, not publisher identity.
 //! Only run the self-checks on private copies. Never modify the supplied binaries.
-use crate::{INSTALLER, Result, runtime, temporary_name};
+use crate::{INSTALLER, Publisher, Result, runtime, temporary_name};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -76,7 +76,7 @@ fn validate(names: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn check_size(name: &str, size: u64) -> Result<()> {
+pub(super) fn check_size(name: &str, size: u64) -> Result<()> {
     let limit = if name.ends_with(".zip") {
         965_000_000
     } else {
@@ -162,12 +162,16 @@ pub(super) fn native(mut source: impl Read + Seek, name: &str) -> Result<()> {
     Ok(())
 }
 
-struct Stage {
+pub(super) struct Stage {
     dir: PathBuf,
     pins: BTreeMap<String, String>,
 }
 
 impl Stage {
+    pub(super) fn app(&self) -> PathBuf {
+        self.dir.join("Glide")
+    }
+
     fn new() -> Result<Self> {
         let project = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -194,7 +198,13 @@ impl Stage {
 
     // The name must already have passed validate(). Never unpack the nested
     // checkpoints: stream their entire contents through SHA-256 instead.
-    fn accept(&self, name: &str, size: u64, input: impl Read) -> Result<()> {
+    fn accept(
+        &self,
+        name: &str,
+        size: u64,
+        input: impl Read,
+        publisher: Option<&Publisher>,
+    ) -> Result<()> {
         check_size(name, size)?;
         let pin = name
             .strip_prefix("runtime/")
@@ -208,7 +218,7 @@ impl Stage {
                 name,
             );
         }
-        let path = self.dir.join("Glide").join(name);
+        let path = self.app().join(name);
         fs::create_dir_all(path.parent().unwrap())?;
         let mut output = File::create_new(&path)?;
         if let Some(hash) = pin {
@@ -219,6 +229,13 @@ impl Stage {
         drop(output);
         if name.ends_with(".dll") || name.ends_with(".exe") {
             native(File::open(&path)?, name)?;
+        }
+        // The allowlist admits only first-party EXEs. Check setup whenever
+        // present, even if the caller didn't require it to be included.
+        if name.ends_with(".exe")
+            && let Some(publisher) = publisher
+        {
+            publisher.verify(&path, &runtime::read_locked(&path)?)?;
         }
         Ok(())
     }
@@ -275,7 +292,7 @@ impl Stage {
     }
 
     fn check(&self, check_model: bool) -> Result<()> {
-        let app = self.dir.join("Glide");
+        let app = self.app();
         let runtime = app.join("runtime");
         if digest(File::open(app.join("vcruntime140.dll"))?)?
             != digest(File::open(runtime.join("vcruntime140.dll"))?)?
@@ -317,7 +334,7 @@ impl Drop for Stage {
     fn drop(&mut self) {
         // Only files from the immutable allowlist under this invocation's
         // exclusive directory. Unknown entries are left in place.
-        let app = self.dir.join("Glide");
+        let app = self.app();
         for name in REQUIRED
             .iter()
             .copied()
@@ -339,17 +356,36 @@ impl Drop for Stage {
     }
 }
 
-pub fn bundle(bundle: &Path, check_model: bool) -> Result<()> {
+pub(super) fn bundle(
+    bundle: &Path,
+    with_installer: bool,
+    check_model: bool,
+    publisher: Option<&Publisher>,
+) -> Result<Stage> {
     let names = layout(bundle)?;
+    if with_installer && !names.iter().any(|name| name == INSTALLER) {
+        return Err("Missing native installer".into());
+    }
     let stage = Stage::new()?;
     for name in names {
         let file = runtime::read_locked(&bundle.join(&name))?;
-        stage.accept(&name, file.metadata()?.len(), BufReader::new(file))?;
+        stage.accept(
+            &name,
+            file.metadata()?.len(),
+            BufReader::new(file),
+            publisher,
+        )?;
     }
-    stage.check(check_model)
+    stage.check(check_model)?;
+    Ok(stage)
 }
 
-pub fn release(archive: &Path, with_installer: bool, check_model: bool) -> Result<()> {
+pub fn release(
+    archive: &Path,
+    with_installer: bool,
+    check_model: bool,
+    publisher: Option<&Publisher>,
+) -> Result<()> {
     let mut file = runtime::read_locked(archive)?;
     let name = archive
         .file_name()
@@ -390,7 +426,7 @@ pub fn release(archive: &Path, with_installer: bool, check_model: bool) -> Resul
     let stage = Stage::new()?;
     for (index, name) in names.iter().enumerate() {
         let entry = zip.by_index(index)?;
-        stage.accept(name, entry.size(), entry)?;
+        stage.accept(name, entry.size(), entry, publisher)?;
     }
     stage.check(check_model)
 }
@@ -430,8 +466,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reject_clr_wrong_machine_and_wrong_kind() {
+    fn unsigned_pe() -> Vec<u8> {
         let mut header = vec![0; 328];
         header[..2].copy_from_slice(b"MZ");
         header[60] = 64;
@@ -439,6 +474,30 @@ mod tests {
         header[84] = 240;
         header[86] = 2;
         header[88..90].copy_from_slice(&0x20b_u16.to_le_bytes());
+        header
+    }
+
+    #[test]
+    fn signed_verification_checks_every_exe_including_optional_setup() {
+        let stage = Stage::new().unwrap();
+        let publisher = Publisher::parse(&"ab".repeat(32)).unwrap();
+        let image = unsigned_pe();
+        for name in REQUIRED
+            .iter()
+            .copied()
+            .chain([INSTALLER])
+            .filter(|n| n.ends_with(".exe"))
+        {
+            let err = stage
+                .accept(name, image.len() as u64, &image[..], Some(&publisher))
+                .unwrap_err();
+            assert!(err.to_string().contains("Authenticode"), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn reject_clr_wrong_machine_and_wrong_kind() {
+        let mut header = unsigned_pe();
         let check = |input: &[u8], name| native(io::Cursor::new(input), name);
         assert!(check(&header, "Glide.exe").is_ok());
         assert!(check(&header, "model.dll").is_err());

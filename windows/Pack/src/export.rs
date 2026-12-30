@@ -1,4 +1,4 @@
-use crate::{INSTALLER, RELEASE, Result, sha256, temporary_name, verify};
+use crate::{Publisher, RELEASE, Result, sha256, temporary_name, verify};
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
@@ -38,7 +38,14 @@ fn archive(bundle: &Path, names: &[String], target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn publish(bundle: &Path, names: &[String], tmp: &Path, output: &Path) -> Result<()> {
+fn publish(
+    bundle: &Path,
+    names: &[String],
+    tmp: &Path,
+    output: &Path,
+    with_installer: bool,
+    publisher: Option<&Publisher>,
+) -> Result<()> {
     let file = tmp.join(RELEASE);
     let checksum = format!("{RELEASE}.sha256");
     let sidecar = tmp.join(&checksum);
@@ -47,7 +54,7 @@ fn publish(bundle: &Path, names: &[String], tmp: &Path, output: &Path) -> Result
     let mut digest = File::create_new(&sidecar)?;
     writeln!(digest, "{hash}  {RELEASE}")?;
     drop(digest);
-    verify::release(&file, names.iter().any(|n| n == INSTALLER), true)?;
+    verify::release(&file, with_installer, true, publisher)?;
 
     // Publish the already verified bytes, refusing to replace an earlier release.
     let public_sidecar = output.join(checksum);
@@ -60,7 +67,12 @@ fn publish(bundle: &Path, names: &[String], tmp: &Path, output: &Path) -> Result
     Ok(())
 }
 
-pub(super) fn package(bundle: &Path, output: &Path) -> Result<()> {
+pub(super) fn package(
+    bundle: &Path,
+    output: &Path,
+    with_installer: bool,
+    publisher: Option<&Publisher>,
+) -> Result<()> {
     let names = verify::layout(bundle)?;
     fs::create_dir_all(output)?;
     let output = output.canonicalize()?;
@@ -74,7 +86,7 @@ pub(super) fn package(bundle: &Path, output: &Path) -> Result<()> {
     }
     let tmp = output.join(temporary_name());
     fs::create_dir(&tmp)?;
-    let result = publish(bundle, &names, &tmp, &output);
+    let result = publish(bundle, &names, &tmp, &output, with_installer, publisher);
     // The only disposable files in the staging directory are these two.
     let _ = fs::remove_file(tmp.join(RELEASE));
     let _ = fs::remove_file(tmp.join(format!("{RELEASE}.sha256")));

@@ -95,22 +95,32 @@ pub(super) fn prepare(opts: &Options) -> Result<PathBuf> {
         &opts.deps,
         &opts.models,
     )?;
-    for (name, dir, target) in [
-        (
-            "veya-worker",
-            opts.veya.join("veya-rust"),
-            &opts.worker_target,
-        ),
-        (
-            "glide-executor",
-            opts.windows.join("Executor"),
-            &opts.target,
-        ),
-    ] {
+    let helper = |name: &str, dir: PathBuf, target: &Path| -> Result<String> {
         run(&mut cargo(&dir, target, name, &flags, false))?;
         let file = format!("{name}.exe");
-        fs::copy(target.join("release").join(&file), runtime.join(&file))?;
-    }
+        let built = target.join("release").join(&file);
+        let staged = runtime.join(&file);
+        match (&opts.publisher, &opts.signed_helpers) {
+            (Some(publisher), Some(signed)) => {
+                publisher.stage_helper(&built, &signed.join(&file), &staged)
+            }
+            (None, None) => {
+                fs::copy(built, &staged)?;
+                sha256(&staged)
+            }
+            _ => Err("Missing signed helpers or publisher certificate fingerprint".into()),
+        }
+    };
+    let worker = helper(
+        "veya-worker",
+        opts.veya.join("veya-rust"),
+        &opts.worker_target,
+    )?;
+    let executor = helper(
+        "glide-executor",
+        opts.windows.join("Executor"),
+        &opts.target,
+    )?;
 
     let native = opts.windows.join("Native");
     run(Command::new(rc)
@@ -119,14 +129,8 @@ pub(super) fn prepare(opts: &Options) -> Result<PathBuf> {
         .arg(&resource)
         .arg("Glide.rc"))?;
     run(cargo(&native, &opts.target, "glide-native", &flags, true)
-        .env(
-            "GLIDE_EXECUTOR_HASH",
-            sha256(&runtime.join("glide-executor.exe"))?,
-        )
-        .env(
-            "GLIDE_WORKER_HASH",
-            sha256(&runtime.join("veya-worker.exe"))?,
-        )
+        .env("GLIDE_EXECUTOR_HASH", executor)
+        .env("GLIDE_WORKER_HASH", worker)
         .args(["--", "-C"])
         .arg(format!("link-arg={}", resource.display()))
         .args(["-C", "strip=symbols"]))?;
@@ -150,7 +154,7 @@ pub(super) fn prepare(opts: &Options) -> Result<PathBuf> {
     Ok(bundle)
 }
 
-pub(super) fn installer(windows: &Path, bundle: &Path, setup: &Path) -> Result<()> {
+pub(super) fn installer(windows: &Path, payload: &Path, bundle: &Path, setup: &Path) -> Result<()> {
     let compiler = ["LOCALAPPDATA", "ProgramFiles(x86)", "ProgramFiles"]
         .into_iter()
         .filter_map(|name| {
@@ -165,7 +169,7 @@ pub(super) fn installer(windows: &Path, bundle: &Path, setup: &Path) -> Result<(
     fs::create_dir(setup)?;
     run(Command::new(compiler)
         .arg("/Q")
-        .arg(format!("/DSourceFolder={}", bundle.display()))
+        .arg(format!("/DSourceFolder={}", payload.display()))
         .arg(format!("/O{}", setup.display()))
         .arg(windows.join("Installer/GlideNative.iss")))?;
     let built = setup.join(INSTALLER);
