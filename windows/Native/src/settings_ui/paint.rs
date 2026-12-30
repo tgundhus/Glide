@@ -82,13 +82,7 @@ impl Panel<'_> {
                 bottom: px(HEIGHT),
                 ..Default::default()
             };
-            AdjustWindowRectExForDpi(
-                &mut frame,
-                STYLE,
-                0,
-                WS_EX_TOOLWINDOW,
-                self.dpi.get() as u32,
-            );
+            AdjustWindowRectExForDpi(&mut frame, STYLE, 0, WS_EX_APPWINDOW, self.dpi.get() as u32);
             let w = frame.right - frame.left;
             let h = frame.bottom - frame.top;
             let (x, y) = if center {

@@ -428,14 +428,9 @@ pub(crate) fn check(
         body: String::new(),
     };
     message.validate(true)?;
-    let bound = bind(&target, &message, false)?;
-    let empty = bound.initial.contains("").map_err(|_| Failure::Changed)?;
-    target.check()?;
-    if empty {
-        Ok(())
-    } else {
-        Err(Failure::TeamsOccupied)
-    }
+    // Navigation requires the verified direct chat, never an empty composer.
+    // Leave any draft unread. The write path checks emptiness before SetValue.
+    bind(&target, &message, false).map(drop)
 }
 
 fn row_header(label: &str) -> Option<&str> {

@@ -7,6 +7,7 @@ mod favorite;
 mod field;
 mod input;
 mod launch;
+mod mail;
 mod mattermost;
 mod navigation;
 mod notepad;

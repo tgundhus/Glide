@@ -11,6 +11,7 @@ use std::{
     ptr::{null, null_mut},
     sync::atomic::{AtomicIsize, Ordering},
     sync::mpsc::{self, Receiver, Sender},
+    time::Instant,
 };
 use windows_sys::{
     Win32::{
@@ -24,7 +25,7 @@ use windows_sys::{
 
 const CLASS: PCWSTR = w!("Glide.Native.CommandBar");
 const TRAY: u32 = WM_APP + 1;
-const OPEN: u32 = WM_APP + 2;
+pub(crate) const OPEN: u32 = WM_APP + 2;
 const RESPONSE: u32 = WM_APP + 3;
 
 // A wake-up carries no message contents or pointers. Only the UI thread can
@@ -78,7 +79,10 @@ struct Panel {
     tx: Sender<Request>,
     rx: Receiver<Reply>,
     busy: Cell<bool>,
-    review: Cell<bool>,
+    review: Cell<Option<Instant>>,
+    escape: Cell<bool>,
+    preserve_draft: Cell<bool>,
+    shortcut_notice: RefCell<Option<String>>,
     cancelling: Cell<bool>,
     origin: Cell<isize>,
     pid: Cell<u32>,
@@ -114,9 +118,16 @@ impl Panel {
             .set(voice.as_deref().and_then(shortcut::parse));
         self.voice_label.replace(voice);
         self.voice_toggle.set(prefs.voice_toggle);
+        self.shortcut_notice.replace(shortcut::notice(
+            &prefs.type_shortcut,
+            self.type_key.borrow().as_deref(),
+            &prefs.voice_shortcut,
+            self.voice_label.borrow().as_deref(),
+        ));
     }
 
     fn unregister(&self) {
+        self.escape.set(false);
         // SAFETY: these IDs are reserved only on our own window.
         unsafe {
             for id in [KEY_TYPE, KEY_VOICE, KEY_STOP] {
@@ -160,6 +171,22 @@ impl Panel {
 
     fn show(&self) {
         if self.suspended.get() {
+            // Settings runs on its own thread. Ask the active panel to restore
+            // itself, including when the user launches Glide a second time.
+            // SAFETY: only post a pointer-free wake-up to our own windows.
+            unsafe {
+                for class in [crate::advanced::CLASS, crate::settings_ui::CLASS] {
+                    let settings = FindWindowW(class, null());
+                    let mut pid = 0;
+                    if !settings.is_null()
+                        && GetWindowThreadProcessId(settings, &mut pid) != 0
+                        && pid == GetCurrentProcessId()
+                    {
+                        PostMessageW(settings, OPEN, 0, 0);
+                        break;
+                    }
+                }
+            }
             return;
         }
         self.remember();
@@ -192,6 +219,27 @@ impl Panel {
         }
     }
 
+    fn update_interrupts(&self) -> bool {
+        let pending = self.busy.get() || self.review.get().is_some();
+        let capture = pending && !self.cancelling.get() && !self.suspended.get();
+        // SAFETY: only the UI thread owns the hotkey and the timer. Poll
+        // while cancelling too, so a lost wake-up cannot leave the bar busy.
+        unsafe {
+            if capture && !self.escape.get() {
+                self.escape
+                    .set(RegisterHotKey(self.hwnd, KEY_STOP, MOD_NOREPEAT, VK_ESCAPE as u32) != 0);
+            } else if !capture && self.escape.replace(false) {
+                UnregisterHotKey(self.hwnd, KEY_STOP);
+            }
+            if pending {
+                SetTimer(self.hwnd, 1, if self.hold.get() { 16 } else { 250 }, None) != 0
+            } else {
+                KillTimer(self.hwnd, 1);
+                true
+            }
+        }
+    }
+
     fn busy(&self, working: bool) {
         if self.busy.replace(working) == working {
             return;
@@ -203,23 +251,39 @@ impl Panel {
             SetWindowTextW(run, if working { w!("Stop") } else { w!("Run") });
             self.layout_input(false);
             InvalidateRect(run, null(), 0);
-            if working {
-                RegisterHotKey(self.hwnd, KEY_STOP, MOD_NOREPEAT, VK_ESCAPE as u32);
-                // Notifications are event driven. Only hold-to-talk needs frequent
-                // sampling. The slower timer recovers a full Windows event queue.
-                SetTimer(self.hwnd, 1, if self.hold.get() { 16 } else { 250 }, None);
-            } else {
-                UnregisterHotKey(self.hwnd, KEY_STOP);
-                KillTimer(self.hwnd, 1);
-            }
         }
+        self.update_interrupts();
+    }
+
+    fn clear_review(&self) -> bool {
+        if self.review.take().is_none() {
+            return false;
+        }
+        self.update_interrupts();
+        // SAFETY: return the single-use approval button to its ordinary state.
+        unsafe {
+            SetWindowTextW(self.buttons[1], w!("Run"));
+            self.layout_input(true);
+        }
+        true
+    }
+
+    fn expire_review(&self, now: Instant) -> bool {
+        if self.review.get().is_some_and(|until| now >= until) {
+            self.clear_review();
+            let _ = self.tx.send(Request::StopReply);
+            self.message("Preview expired. Ask again.");
+            return true;
+        }
+        false
     }
 
     fn dismiss(&self) {
-        self.review.set(false);
+        self.clear_review();
         self.hold.set(false);
         self.listening.set(false);
         if self.busy.get() && !self.cancelling.replace(true) {
+            self.update_interrupts();
             let _ = self.tx.send(Request::Cancel);
         }
         let _ = self.tx.send(Request::StopReply);
@@ -260,10 +324,15 @@ impl Panel {
         if self.busy.get() || self.suspended.get() {
             return;
         }
-        self.review.set(false);
+        self.clear_review();
         self.hide();
-        if !matches!(request, Request::Submit { .. }) {
-            // SAFETY: a voice or settings session cannot reuse a previous draft.
+        // SAFETY: leave the original draft in the hidden, read-only edit
+        // while settings are open. It must never trigger a submission.
+        self.preserve_draft.set(
+            matches!(request, Request::Settings) && unsafe { GetWindowTextLengthW(self.edit) > 0 },
+        );
+        if !matches!(request, Request::Submit { .. } | Request::Settings) {
+            // SAFETY: a voice session cannot reuse a previous draft.
             unsafe {
                 SetWindowTextW(self.edit, w!(""));
             }
@@ -285,7 +354,7 @@ impl Panel {
                 self.hold.set(false);
                 self.unregister();
                 self.hide();
-                self.tray(NIM_DELETE);
+                self.tray(NIM_MODIFY);
                 let _ = ack.send(());
                 return;
             }
@@ -293,15 +362,10 @@ impl Panel {
                 self.unregister();
                 self.register(&prefs);
                 self.suspended.set(false);
-                self.tray(NIM_ADD);
+                self.tray(NIM_MODIFY);
                 self.message("");
                 // The controller sends a terminal reply separately. Keep the request
                 // busy and preserve cancellations until that reply has arrived.
-                // SAFETY: this UI thread owns both the edit and the registration.
-                unsafe {
-                    SetWindowTextW(self.edit, w!(""));
-                    RegisterHotKey(self.hwnd, KEY_STOP, MOD_NOREPEAT, VK_ESCAPE as u32);
-                }
                 return;
             }
             Reply::Listening => {
@@ -322,28 +386,50 @@ impl Panel {
         }
         let finished = !matches!(reply, Reply::Status(_));
         let cancelled = self.cancelling.get();
+        let restore = finished && self.preserve_draft.take() && !cancelled;
         if finished {
+            self.clear_review();
             self.busy(false);
             self.cancelling.set(false);
             self.listening.set(false);
             self.hold.set(false);
-            // SAFETY: Enter cannot repeat a completed command or submit a reply.
-            unsafe {
-                SetWindowTextW(self.edit, w!(""));
+            if !restore {
+                // SAFETY: Enter cannot repeat a completed command or submit a reply.
+                unsafe {
+                    SetWindowTextW(self.edit, w!(""));
+                }
             }
         }
         if cancelled || matches!(reply, Reply::Hide) {
             if finished {
-                self.message("");
-                self.hide();
+                let notice = self.shortcut_notice.take();
+                if !cancelled && (restore || notice.is_some()) {
+                    self.message(notice.as_deref().unwrap_or_default());
+                    // SAFETY: settings may have closed while another app had focus.
+                    unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                } else {
+                    self.message("");
+                    self.hide();
+                }
             }
-        } else if let Reply::ReviewNavigation(text) = reply {
-            self.review.set(true);
-            self.message(&format!("{text}\nChoose ✓ to continue or Esc to cancel."));
+        } else if let Reply::ReviewNavigation(text, until) = reply {
+            self.review.set(Some(until));
+            if !self.update_interrupts() {
+                self.clear_review();
+                let _ = self.tx.send(Request::StopReply);
+                self.message("Couldn't start the preview. Ask again.");
+            } else if !self.expire_review(Instant::now()) {
+                let cancel = if self.escape.get() { "Esc" } else { "×" };
+                self.message(&format!(
+                    "{text}\nChoose ✓ to continue or {cancel} to cancel."
+                ));
+            }
             // SAFETY: The same native run button becomes a single-use review control.
             unsafe {
-                SetWindowTextW(self.buttons[1], w!("Continue"));
-                self.layout_input(true);
+                if self.review.get().is_some() {
+                    SetWindowTextW(self.buttons[1], w!("Continue"));
+                    self.layout_input(true);
+                }
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
         } else if let Reply::Suggest(text) = reply {
@@ -371,6 +457,7 @@ impl Panel {
     }
 
     fn poll(&self) {
+        self.expire_review(Instant::now());
         if self.hold.get() && !self.voice_key.get().is_some_and(shortcut::held) {
             self.voice(false);
         }
@@ -392,10 +479,15 @@ impl Panel {
         match id {
             MIC => self.voice(false),
             RUN if self.busy.get() => self.dismiss(),
-            RUN if self.review.get() => self.dispatch(Request::Approve {
-                origin: self.origin.get(),
-                pid: self.pid.get(),
-            }),
+            RUN if self.review.get().is_some() => {
+                // A button click can beat WM_TIMER after sleep or a queued drag.
+                if !self.expire_review(Instant::now()) {
+                    self.dispatch(Request::Approve {
+                        origin: self.origin.get(),
+                        pid: self.pid.get(),
+                    });
+                }
+            }
             RUN => self.submit(),
             SETTINGS => self.dispatch(Request::Settings),
             HIDE => self.dismiss(),
@@ -461,8 +553,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         };
         match msg {
             WM_COMMAND if wp >> 16 == EN_CHANGE as usize && lp as HWND == panel.edit => {
-                if panel.review.replace(false) {
-                    SetWindowTextW(panel.buttons[1], w!("Run"));
+                if panel.clear_review() {
+                    let _ = panel.tx.send(Request::StopReply);
                     panel.message("");
                 }
                 panel.layout_input(false);
@@ -487,7 +579,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     panel.remember();
                     panel.voice(true);
                 }
-                KEY_STOP if panel.busy.get() => panel.dismiss(),
+                KEY_STOP if panel.escape.get() => panel.dismiss(),
                 _ => {}
             },
             WM_TIMER if wp == 1 => panel.poll(),
@@ -525,9 +617,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 WM_RBUTTONUP => panel.menu(),
                 _ => {}
             },
-            _ if msg != 0 && msg == panel.explorer_restart && !panel.suspended.get() => {
-                panel.tray(NIM_ADD)
-            }
+            _ if msg != 0 && msg == panel.explorer_restart => panel.tray(NIM_ADD),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
@@ -668,7 +758,10 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
             tx,
             rx,
             busy: Cell::new(false),
-            review: Cell::new(false),
+            review: Cell::new(None),
+            escape: Cell::new(false),
+            preserve_draft: Cell::new(false),
+            shortcut_notice: RefCell::new(None),
             cancelling: Cell::new(false),
             origin: Cell::new(0),
             pid: Cell::new(0),
@@ -694,8 +787,8 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
             panel.place();
             panel.remember();
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            if panel.type_key.borrow().is_none() {
-                panel.message("The keyboard shortcut is in use. Open Settings to change it.");
+            if let Some(notice) = panel.shortcut_notice.take() {
+                panel.message(&notice);
             }
             panel.poll();
             let r = panel.pump();
@@ -713,6 +806,8 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
                 && GetWindowLongW(buttons[1], GWL_STYLE) as u32 & WS_VISIBLE != 0;
             SetWindowTextW(edit, w!(""));
             let ok = ok && GetWindowLongW(buttons[1], GWL_STYLE) as u32 & WS_VISIBLE == 0;
+            #[cfg(test)]
+            check_hidden_reviews(&panel);
             if ok {
                 Ok(())
             } else {
@@ -737,8 +832,61 @@ pub fn smoke() -> Result<(), String> {
 }
 
 #[cfg(test)]
+fn check_hidden_reviews(panel: &Panel) {
+    use std::time::Duration;
+
+    // Exercise the actual button, edit and Escape handlers without acquiring
+    // a global hotkey or running the app's controller.
+    let arm = |until| {
+        panel.review.set(Some(until));
+        panel.layout_input(true);
+    };
+    let closed = || {
+        assert!(panel.review.get().is_none());
+        assert!(!panel.escape.get());
+        assert!(!panel.busy.get());
+        // SAFETY: the hidden panel owns both controls.
+        unsafe {
+            assert_eq!(IsWindowVisible(panel.hwnd), 0);
+            assert_eq!(
+                GetWindowLongW(panel.buttons[1], GWL_STYLE) as u32 & WS_VISIBLE,
+                0
+            );
+        }
+    };
+    let now = Instant::now();
+    arm(now);
+    panel.command(RUN);
+    closed();
+    arm(now + Duration::from_secs(28));
+    assert!(!panel.expire_review(now));
+    assert!(panel.expire_review(now + Duration::from_secs(28)));
+    closed();
+    arm(now + Duration::from_secs(60));
+    // Simulate a successful hotkey registration on the hidden window only.
+    panel.escape.set(true);
+    // SAFETY: no real keyboard events are sent. The message targets this thread's HWND.
+    unsafe { SendMessageW(panel.hwnd, WM_HOTKEY, KEY_STOP as usize, 0) };
+    closed();
+    arm(now + Duration::from_secs(60));
+    // SAFETY: the standard edit sends EN_CHANGE synchronously to our window.
+    unsafe {
+        SetWindowTextW(panel.edit, w!("Replacement"));
+        assert!(panel.review.get().is_none());
+        SetWindowTextW(panel.edit, w!(""));
+    }
+    closed();
+}
+
+#[cfg(test)]
 #[test]
-fn native_controls_can_be_created_and_released_twice() {
-    smoke().unwrap();
-    smoke().unwrap();
+fn hidden_controls_cancel_stale_reviews_and_can_be_released_twice() {
+    for _ in 0..2 {
+        let (tx, requests) = mpsc::channel();
+        window(tx, mpsc::channel().1, None).unwrap();
+        for _ in 0..4 {
+            assert!(matches!(requests.try_recv(), Ok(Request::StopReply)));
+        }
+        assert!(requests.try_recv().is_err());
+    }
 }

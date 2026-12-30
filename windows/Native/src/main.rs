@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod advanced;
+mod aliases;
 mod calculator;
 mod catalog;
 mod chat;
@@ -80,7 +81,7 @@ pub enum Reply {
     Listening,
     Resume(Prefs),
     Suggest(String),
-    ReviewNavigation(String),
+    ReviewNavigation(String, std::time::Instant),
 }
 
 fn main() -> std::process::ExitCode {

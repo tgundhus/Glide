@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod browser;
+
 const CHANGED: &str = "The active window changed. I stopped here.";
 const CANCELLED: &str = "Stopped.";
 
@@ -30,7 +32,8 @@ pub enum Action {
 
 // Compile all app identities and reject uncertain transitions before launching the first app.
 pub fn compile(text: &str, apps: &Catalog, prefs: &crate::Prefs) -> Option<Vec<Action>> {
-    resolve(&plan::parse(text)?, apps, prefs)
+    let steps = plan::parse_with_catalog(text, |label| apps.has_direct_name(label))?;
+    resolve(&steps, apps, prefs)
 }
 
 pub fn resolve(steps: &[Step], apps: &Catalog, prefs: &crate::Prefs) -> Option<Vec<Action>> {
@@ -174,7 +177,8 @@ pub fn run(
     stop: &AtomicBool,
 ) -> Result<String, String> {
     let mut result = String::new();
-    for action in plan {
+    let mut plan = plan.into_iter().peekable();
+    while let Some(action) = plan.next() {
         cancelled(stop)?;
         let mut send = |action: Value| executor.execute(action, stop);
         match action {
@@ -196,8 +200,7 @@ pub fn run(
             Action::View(app, view) => {
                 let t = open(&app, None, current, apps, executor, stop)?;
                 current = (t.window, t.pid);
-                let rail = if view == "tomorrow" { "today" } else { view };
-                let navigate = json!({"window":t.window,"pid":t.pid,"view":rail});
+                let navigate = json!({"window":t.window,"pid":t.pid,"view":view});
                 executor.execute(json!({"outlook_navigate":navigate}), stop)?;
                 live(current)?;
                 executor.execute(json!({"outlook_check":navigate}), stop)?;
@@ -207,7 +210,7 @@ pub fn run(
                         .filter(|v| !v.is_empty())
                         .map(|v| v.join("\n"))
                         .unwrap_or_else(|| {
-                            "Today is open. I couldn’t verify tomorrow’s appointment count.".into()
+                            "Tomorrow is selected. I couldn’t verify the appointment count.".into()
                         }),
                     "today" => screen::read_agenda(t.window, t.pid)
                         .ok()
@@ -229,9 +232,10 @@ pub fn run(
             }
             Action::Browser(key) => {
                 let t = live(current)?;
-                send(json!({"shortcut":{"window":t.window,"pid":t.pid,"action":key}}))?;
+                result = browser::run(&t, &key, plan.peek(), stop, || {
+                    send(json!({"shortcut":{"window":t.window,"pid":t.pid,"action":key}})).map(drop)
+                })?;
                 live(current)?;
-                result = "Shortcut sent.".into();
             }
             Action::Point(label) => {
                 let t = live(current)?;

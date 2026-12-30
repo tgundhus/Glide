@@ -138,7 +138,8 @@ struct Thread {
     target: Target,
     provider: String,
     updated: Instant,
-    visual: bool,
+    // Describes the topic only. Attaching an image requires a fresh decision.
+    visual_topic: bool,
     turns: Vec<(String, String)>,
 }
 
@@ -150,7 +151,7 @@ impl Thread {
         if re!(r"^(?:new (?:topic|question)|unrelated|change of topic|nytt (?:tema|spørsmål)|bytt tema)\b").is_match(text) {
             return false;
         }
-        if image && self.visual && version(text) && version(&normalize(question)) {
+        if image && self.visual_topic && version(text) && version(&normalize(question)) {
             return true;
         }
         if re!(
@@ -185,6 +186,12 @@ impl Thread {
                     | "retail"
             )
     }
+}
+
+// A request for instructions takes priority over "show me <control>".
+// A literal Guide button is still a navigation target.
+pub(crate) fn guide_request(text: &str) -> bool {
+    re!(r"(?i)^(?:find|show me|finn|vis meg) (?:a |an |en )?(?:(?:guide|walkthrough|gjennomgang|veiledning) (?:for|to|til|om|av|through) |(?:how|hvordan) )").is_match(text)
 }
 
 impl History {
@@ -230,10 +237,11 @@ impl History {
         if words.is_empty() || private(&normalized) || command(&normalized) {
             return (Route::Review, false);
         }
-        let guide = re!(
-            r"^(?:find|show me|finn|vis meg) (?:a |an |en )?(?:guide|walkthrough|how|hvordan)\b"
-        )
-        .is_match(words);
+        let guide = guide_request(words)
+            || re!(
+                r"^(?:find|show me|finn|vis meg) (?:a |an |en )?(?:guide|walkthrough|how|hvordan)\b"
+            )
+            .is_match(words);
         if !guide
             && re!(r"^(?:find|show me|where is|where's|finn|vis meg|hvor er)\b").is_match(words)
         {
@@ -241,7 +249,7 @@ impl History {
         }
         let image = visual(words, target)
             || saved.as_ref().is_some_and(|thread| {
-                thread.visual
+                thread.visual_topic
                     && matches!(
                         words,
                         "which version"
@@ -283,17 +291,14 @@ impl History {
         target: &Target,
         provider: &str,
         allow_history: bool,
-        visual: bool,
+        attach_image: bool,
     ) -> Vec<Value> {
         let (route, follow) = self.classify(text, target, provider, allow_history);
-        if route == Route::Review || (visual && route != Route::Visual) {
+        if route == Route::Review || (attach_image && route != Route::Visual) {
             return Vec::new();
         }
         let mut messages = vec![json!({"role":"system", "content": SYSTEM})];
-        if follow
-            && visual == (route == Route::Visual)
-            && let Some(thread) = self.0.borrow().as_ref()
-        {
+        if follow && let Some(thread) = self.0.borrow().as_ref() {
             for (question, answer) in &thread.turns {
                 messages.push(json!({"role":"user", "content":question}));
                 messages.push(json!({"role":"assistant", "content":answer}));
@@ -309,12 +314,12 @@ impl History {
         answer: &str,
         target: &Target,
         provider: &str,
-        visual: bool,
+        attached_image: bool,
     ) {
         let (route, follow) = self.classify(text, target, provider, true);
         let previous = self.0.get_mut().take();
         if route == Route::Review
-            || visual != (route == Route::Visual)
+            || (attached_image && route != Route::Visual)
             || answer.trim().is_empty()
             || answer.len() > 64 * 1024
             || private(&normalize(answer))
@@ -324,7 +329,8 @@ impl History {
         // 9 × (120 + 190) + 400 + 768 = 3958 UTF-16 units at most. The
         // latest answer gets enough space for the provider's clarification.
         let previous = previous.filter(|_| follow);
-        let visual = visual || previous.as_ref().is_some_and(|thread| thread.visual);
+        let visual_topic =
+            route == Route::Visual || previous.as_ref().is_some_and(|thread| thread.visual_topic);
         let mut turns = previous.map(|thread| thread.turns).unwrap_or_default();
         if turns.len() == 10 {
             turns.remove(0);
@@ -337,7 +343,7 @@ impl History {
         *self.0.get_mut() = Some(Thread {
             target: target.clone(),
             provider: provider.to_owned(),
-            visual,
+            visual_topic,
             updated: Instant::now(),
             turns,
         });
@@ -392,6 +398,29 @@ mod tests {
             window: 11,
             pid: 22,
             process: process.into(),
+        }
+    }
+
+    #[test]
+    fn guide_requests_precede_short_control_labels() {
+        for q in [
+            "Show me a guide for this quest",
+            "Show me a guide for my current quest",
+            "Vis meg en guide til dette oppdraget",
+        ] {
+            let text = crate::natural::normalize(q);
+            assert!(guide_request(&text));
+            assert_eq!(
+                History::default().route(&text, &target("Wow"), MODEL, false),
+                Route::Visual
+            );
+        }
+        for control in [
+            "Show me Downloads",
+            "Show me the Guide button",
+            "Vis meg Last ned",
+        ] {
+            assert!(!guide_request(control));
         }
     }
 
@@ -539,14 +568,15 @@ mod tests {
                 .len(),
             2
         );
-        assert_eq!(h.messages(NEXT, &game, MODEL, true, false).len(), 2);
+        assert_eq!(h.messages(NEXT, &game, MODEL, true, false).len(), 6);
         h.remember("Yes", "Classic Era.", &game, MODEL, false);
         assert_eq!(
             h.route("What about now?", &game, MODEL, true),
             Route::Visual
         );
         h.remember(NEXT, "Text only.", &game, MODEL, false);
-        assert_eq!(h.messages(NEXT, &game, MODEL, true, true).len(), 2);
+        let messages = h.messages(NEXT, &game, MODEL, true, true);
+        assert_eq!(messages[messages.len() - 2]["content"], "Text only.");
     }
 
     #[test]

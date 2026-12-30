@@ -153,6 +153,52 @@ fn stale_chat_window(target: &Target) -> bool {
             == Some("Chrome_WidgetWin_1")
 }
 
+pub(crate) fn verified_install(app: &catalog::App, teams: bool) -> bool {
+    let Some(entry) = app.installed_entry().filter(|e| e.arguments.is_empty()) else {
+        return false;
+    };
+    if teams {
+        entry.id == "MSTeams_8wekyb3d8bbwe!MSTeams"
+            && entry.package == "MSTeams_8wekyb3d8bbwe"
+            && entry.target.is_empty()
+    } else {
+        entry.package.is_empty()
+            && entry
+                .target
+                .eq_ignore_ascii_case(r"C:\Program Files\Mattermost\Mattermost.exe")
+    }
+}
+
+fn open_chat(
+    app: &catalog::App,
+    original: Barrier<'_>,
+    apps: &Catalog,
+    helper: &mut Executor,
+) -> Result<Target, String> {
+    original.check()?;
+    let from = original.target;
+    if app.matches(from) {
+        return Ok(from.clone());
+    }
+    // An app name doesn't specify an account. Never use stacking order to
+    // choose a workspace, even when one of its windows is minimized.
+    let pinned = apps.unique_running(app)?;
+    let target = workflow::open(
+        app,
+        pinned.as_ref(),
+        (from.window, from.pid),
+        apps,
+        helper,
+        original.stop,
+    )?;
+    // A cold launch can restore several signed-in windows. Verify the
+    // destination again before inspecting contacts or selecting a row.
+    if apps.unique_running(app)?.as_ref() != Some(&target) {
+        return Err(CHANGED.into());
+    }
+    Ok(target)
+}
+
 pub fn run(
     text: &str,
     origin: (isize, u32),
@@ -223,15 +269,17 @@ pub fn run(
             let app = apps
                 .resolve("teams")
                 .ok_or("Refresh Apps to locate Microsoft Teams.")?;
-            let entry = &app.action["installed"];
-            if entry["id"] != "MSTeams_8wekyb3d8bbwe!MSTeams"
-                || entry["package"] != "MSTeams_8wekyb3d8bbwe"
-                || entry["target"] != ""
-                || entry["arguments"] != ""
-            {
+            if !verified_install(&app, true) {
                 return Err("I couldn’t verify the Teams installation.".into());
             }
-            workflow::open(&app, None, origin, apps, helper, stop)?
+            if teams::needs_current(&req) {
+                if !app.matches(&from) {
+                    return Err(teams::FULL_NAME.into());
+                }
+                from
+            } else {
+                open_chat(&app, original, apps, helper)?
+            }
         }
         Channel::Mattermost => {
             if req.body.is_none() {
@@ -248,14 +296,10 @@ pub fn run(
                 let app = apps
                     .resolve("mattermost")
                     .ok_or("Open Mattermost and try again.")?;
-                let entry = &app.action["installed"];
-                if !entry["target"].as_str().is_some_and(|p| {
-                    p.eq_ignore_ascii_case(r"C:\Program Files\Mattermost\Mattermost.exe")
-                }) || entry["arguments"] != ""
-                {
+                if !verified_install(&app, false) {
                     return Err("I couldn’t verify the Mattermost installation.".into());
                 }
-                workflow::open(&app, None, origin, apps, helper, stop).map_err(|error| {
+                open_chat(&app, original, apps, helper).map_err(|error| {
                     if !stop.load(Ordering::Acquire)
                         && catalog::foreground()
                             .as_ref()

@@ -109,6 +109,7 @@ pub(super) fn local(
     goal: &Goal,
     nodes: &[Node],
     model: &mut veya::Client,
+    language: Option<crate::synth::Language>,
     stop: &AtomicBool,
 ) -> Option<Node> {
     let list = ranked(goal, nodes);
@@ -135,14 +136,34 @@ pub(super) fn local(
         })
         .collect::<Vec<_>>();
     let winner = model
-        .choose(
+        .choose_in(
             &goal.text,
             "Which visible control matches the requested action?",
             &options,
             0.85,
+            language,
             stop,
         )
-        .ok()??;
+        .ok()?;
+    let Some(winner) = winner else {
+        // A single extended label can still be offered for review when
+        // the ranker abstains. Never infer a press, selection or translation.
+        let node = &list[0];
+        if literal
+            && matches!(goal.effect, Some(Effect::Expand | Effect::Focus))
+            && node.effect == goal.effect?
+            && !stop.load(Ordering::Acquire)
+        {
+            let visible = terms(&node.label);
+            let wanted = terms(&goal.subject);
+            if visible.len() == wanted.len() + 1
+                && (visible.starts_with(&wanted) || visible.ends_with(&wanted))
+            {
+                return Some(node.clone());
+            }
+        }
+        return None;
+    };
     let index = options.iter().position(|(id, _)| *id == winner)?;
     let node = &list[index];
     (reaches(goal, node) && (!literal || index == 0)).then(|| node.clone())
@@ -224,6 +245,54 @@ pub(super) fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a verified Veya worker and English checkpoint"]
+    fn successive_non_exact_reviews_use_the_same_local_worker() {
+        let dir = std::path::PathBuf::from(std::env::var_os("GLIDE_TEST_VEYA_DIR").unwrap());
+        let digest = std::env::var("GLIDE_TEST_VEYA_HASH").unwrap();
+        let mut model = veya::open(&dir, &digest, true).unwrap();
+        let stop = AtomicBool::new(false);
+        for (text, subject, effect, role, labels) in [
+            (
+                "Expand Details",
+                "Details",
+                Effect::Expand,
+                "tree",
+                ["More details", "Advanced"],
+            ),
+            (
+                "Focus the Search field",
+                "Search",
+                Effect::Focus,
+                "field",
+                ["Search products", "Address"],
+            ),
+        ] {
+            let goal = Goal {
+                text: text.into(),
+                subject: subject.into(),
+                effect: Some(effect),
+            };
+            let mut nodes = labels.map(|label| Node {
+                label: label.into(),
+                role,
+                id: label.into(),
+                effect,
+                done: false,
+                bounds: [1, 2, 3, 4],
+            });
+            assert!(exact(&goal, &nodes).unwrap().is_none());
+            model.last_route = None;
+            let suggestion = local(&goal, &nodes, &mut model, None, &stop).unwrap();
+            assert_eq!(suggestion.label, labels[0]);
+            assert!(matches!(model.last_route.take(), Some((_, false, _))));
+            nodes[1].label = format!("Other {subject}");
+            assert!(local(&goal, &nodes, &mut model, None, &stop).is_none());
+            assert!(model.last_route.is_none());
+        }
+    }
+
     #[test]
     fn only_ids_in_the_current_snapshot() {
         assert_eq!(selected("Choose 13", 12, 2), Some(1));

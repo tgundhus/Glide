@@ -477,7 +477,12 @@ fn opening(text: &str) -> Option<&str> {
         .captures(text)?.get(1).map(|m| m.as_str())
 }
 
-fn clause(text: &str, previous: Option<&Step>, list_item: bool) -> Option<Step> {
+fn clause(
+    text: &str,
+    previous: Option<&Step>,
+    list_item: bool,
+    installed: &mut impl FnMut(&str) -> bool,
+) -> Option<Step> {
     let phrase = text.to_lowercase();
     if let Some(action) = shortcut(&phrase) {
         return Some(Step::Browser(action.to_owned()));
@@ -503,6 +508,16 @@ fn clause(text: &str, previous: Option<&Step>, list_item: bool) -> Option<Step> 
         _ => {}
     }
     let open = opening(text);
+    if let Some(value) = open
+        && re!(r"^(?:open|launch|start|åpne|opne) ").is_match(text)
+        && let label = without_suffix(value, re!(r"(?: (?:app|application|program)|-appen)$"))
+        && re!(r"^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+$").is_match(label)
+    {
+        // Explicit URLs, browser phrases and tab lists never use this path.
+        if value != label || re!(r"^(?:launch|start) ").is_match(text) || installed(label) {
+            return Some(Step::Launch(label.into()));
+        }
+    }
     let site = open.or_else(|| {
         re!(r"^(?:visit|browse(?: to)?|besøk|show me|vis meg|read|check out|look at) +(.+)$")
             .captures(text)?
@@ -532,6 +547,13 @@ fn clause(text: &str, previous: Option<&Step>, list_item: bool) -> Option<Step> 
 }
 
 pub fn parse(text: &str) -> Option<Vec<Step>> {
+    parse_with_catalog(text, |_| false)
+}
+
+pub(crate) fn parse_with_catalog(
+    text: &str,
+    mut installed: impl FnMut(&str) -> bool,
+) -> Option<Vec<Step>> {
     if text.is_empty()
         || text.len() > 16_384
         || text.encode_utf16().count() > 4096
@@ -624,7 +646,9 @@ pub fn parse(text: &str) -> Option<Vec<Step>> {
             piece,
             re!(r" (?:in (?:separate|different|new) tabs|i (?:egne|nye) faner)$"),
         );
-        let step = clause(target, steps.last(), list_item)?;
+        let step = clause(target, steps.last(), list_item, &mut |label| {
+            target == piece && installed(label)
+        })?;
         if target != piece && !matches!(step, Step::Website(_)) {
             return None;
         }

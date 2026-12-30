@@ -101,7 +101,7 @@ impl Panel {
             }
             let labels = [
                 w!("Talk or finish recording"),
-                w!("Run (Enter) or stop (Esc)"),
+                w!("Run, approve the preview or stop a request"),
                 w!("Settings (Ctrl + ,)"),
                 w!("Hide (Esc)"),
             ];
@@ -224,8 +224,9 @@ impl Panel {
         // style even when the entire bar is hidden between requests.
         unsafe {
             let run = self.buttons[1];
-            let needed =
-                self.busy.get() || self.review.get() || GetWindowTextLengthW(self.edit) > 0;
+            let needed = self.busy.get()
+                || self.review.get().is_some()
+                || GetWindowTextLengthW(self.edit) > 0;
             let visible = GetWindowLongW(run, GWL_STYLE) as u32 & WS_VISIBLE != 0;
             if !force && needed == visible {
                 return;
@@ -393,7 +394,7 @@ impl Panel {
             match id {
                 MIC => "\u{e720}",
                 RUN if self.busy.get() => "\u{e71a}",
-                RUN if self.review.get() => "\u{e73e}",
+                RUN if self.review.get().is_some() => "\u{e73e}",
                 RUN => "\u{e74a}",
                 SETTINGS => "\u{e712}",
                 HIDE => "\u{e711}",

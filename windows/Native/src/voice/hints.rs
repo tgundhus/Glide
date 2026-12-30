@@ -1,5 +1,5 @@
-//! A fixed vocabulary filtered by the current Start catalog. No shortcut
-//! captions, contact names, activity history, or microphone audio are cached.
+//! Local spelling hints for one listening session. Approved names influence
+//! recognition only. They are never resolved to a recipient or executable here.
 use crate::{Prefs, catalog::Catalog};
 use std::{ffi::CString, sync::Arc};
 
@@ -27,10 +27,36 @@ pub(crate) struct Hints(Option<Arc<str>>);
 
 impl Hints {
     pub(crate) fn for_catalog(apps: &Catalog, prefs: &Prefs) -> Self {
-        Self::select(prefs.context && !prefs.anonymous, |name| {
+        let allowed = prefs.context && !prefs.anonymous;
+        let hints = Self::select(allowed, |name| {
             apps.resolve(name)
                 .is_some_and(|app| app.name.eq_ignore_ascii_case(name))
-        })
+        });
+        if allowed
+            && let Ok(profile) = crate::profile::Profile::read()
+            && profile.key() == prefs.profile_key
+        {
+            return hints.with_spellings(crate::aliases::spellings(&profile.value));
+        }
+        hints
+    }
+
+    fn with_spellings(self, names: Vec<String>) -> Self {
+        if names.is_empty() {
+            return self;
+        }
+        let mut terms = self.0.as_deref().unwrap_or_default().to_owned();
+        for name in names {
+            let separator = if terms.is_empty() { "" } else { ", " };
+            if terms.len() + name.len() + separator.len() <= 200
+                && !name.is_empty()
+                && !terms.split(", ").any(|s| s.eq_ignore_ascii_case(&name))
+            {
+                terms.push_str(separator);
+                terms.push_str(&name);
+            }
+        }
+        Self((!terms.is_empty()).then(|| Arc::from(terms)))
     }
 
     fn select(enabled: bool, installed: impl Fn(&str) -> bool) -> Self {
@@ -78,20 +104,27 @@ impl Hints {
         }
         // Reject a glossary (including a partial echo) instead of dispatching
         // it as dictation or offering it to an AI provider.
+        let text = text.to_lowercase();
+        let words = words.to_lowercase();
         let tokens = text
             .split(|c: char| !c.is_alphanumeric())
             .filter(|s| !s.is_empty());
         let mut count = 0;
         for token in tokens {
             if !words
-                .split(", ")
-                .any(|word| word.eq_ignore_ascii_case(token))
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == token)
             {
                 return false;
             }
             count += 1;
         }
-        count >= 2 || words.eq_ignore_ascii_case(text)
+        count >= 2
+            || words == text
+            || count == 1
+                && !PRODUCTS
+                    .iter()
+                    .any(|(product, _)| product.eq_ignore_ascii_case(&text))
     }
 }
 
@@ -133,6 +166,25 @@ mod tests {
                 .len()
                 <= 212
         );
+    }
+
+    #[test]
+    fn approved_spellings_are_bounded_and_cannot_be_dispatched_as_echoes() {
+        let hints = Hints::select(true, |name| name == "Teams").with_spellings(vec![
+            "Åse Nord".into(),
+            "Sondre".into(),
+            "a".repeat(201),
+        ]);
+        assert_eq!(
+            hints.prompt("auto").unwrap().to_str().unwrap(),
+            "Teams, Åse Nord, Sondre."
+        );
+        assert!(hints.echoed("åse nord."));
+        assert!(hints.echoed("ÅSE!"));
+        assert!(hints.echoed("Nord"));
+        assert!(hints.echoed("Teams, Åse Nord."));
+        assert!(hints.echoed("Sondre"));
+        assert!(!hints.echoed("Skriv til Åse Nord."));
     }
 
     #[test]

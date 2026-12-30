@@ -1,188 +1,24 @@
-use super::{Origin, Run, catalog, screen};
+use super::{Origin, Run, catalog, chrome, screen};
 use crate::plan::{self, Step};
 use std::{
-    collections::VecDeque,
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
-use windows::{
-    Win32::{Foundation::E_FAIL, UI::Accessibility::*},
-    core::Result as Read,
-};
+use windows::{Win32::UI::Accessibility::*, core::Result as Read};
 
-// Only inspect browser chrome. Never descend into a page or read a search
-// box, an editable password, a focused address or the user's browsing history.
 fn toolbar(view: &screen::View) -> Read<(String, IUIAutomationElement)> {
-    let mut queue = VecDeque::from([(view.root.clone(), false, false)]);
-    let mut document = None;
-    let mut address = None;
-    let mut budget = 384;
-    // SAFETY: All UIA objects belong to the same bounded observation apartment.
-    // Iterate only checked array indices. The foreground is rechecked per branch.
-    unsafe {
-        let all = view.client.CreateTrueCondition()?;
-        let cache = view.client.CreateCacheRequest()?;
-        for id in [
-            UIA_ControlTypePropertyId,
-            UIA_ProcessIdPropertyId,
-            UIA_IsOffscreenPropertyId,
-            UIA_IsPasswordPropertyId,
-            UIA_BoundingRectanglePropertyId,
-        ] {
-            cache.AddProperty(id)?;
-        }
-        while let Some((node, bar, page)) = queue.pop_front() {
-            screen::check(view.hwnd, view.pid, view.deadline)?;
-            let children = node.FindAllBuildCache(TreeScope_Children, &all, &cache)?;
-            let count = children.Length()?;
-            screen::require((0..=budget).contains(&count))?;
-            budget -= count;
-            for i in 0..count {
-                let item = children.GetElement(i)?;
-                if item.CachedIsOffscreen()?.as_bool() || item.CachedIsPassword()?.as_bool() {
-                    continue;
-                }
-                let role = item.CachedControlType()?;
-                let renderer = page || item.CachedProcessId()? as u32 != view.pid;
-                if role == UIA_DocumentControlTypeId {
-                    let bounds = item.CachedBoundingRectangle()?;
-                    if bounds.right > bounds.left && bounds.bottom > bounds.top {
-                        screen::require(document.is_none())?;
-                        document = Some(item);
-                    }
-                    continue;
-                }
-                if !renderer
-                    && bar
-                    && [UIA_ComboBoxControlTypeId, UIA_EditControlTypeId].contains(&role)
-                    && (matches!(
-                        item.CurrentClassName()?.to_string().as_str(),
-                        "OmniboxViewViews" | "OmniboxView"
-                    ) || matches!(
-                        item.CurrentAutomationId()?.to_string().as_str(),
-                        "urlbar-input" | "addressEditBox" | "address-bar"
-                    ) || matches!(
-                        item.CurrentName()?.to_string().as_str(),
-                        "Address and search bar"
-                            | "Search or enter web address"
-                            | "Adresse- og søkefelt"
-                            | "Adresse- og søkelinje"
-                    ))
-                {
-                    let bounds = item.CachedBoundingRectangle()?;
-                    screen::require(
-                        address.is_none()
-                            && item.CurrentIsEnabled()?.as_bool()
-                            && bounds.right > bounds.left
-                            && bounds.bottom > bounds.top,
-                    )?;
-                    address = Some(item);
-                    continue;
-                }
-                if [
-                    UIA_PaneControlTypeId,
-                    UIA_GroupControlTypeId,
-                    UIA_CustomControlTypeId,
-                ]
-                .contains(&role)
-                    || (!renderer
-                        && [
-                            UIA_ToolBarControlTypeId,
-                            UIA_TabControlTypeId,
-                            UIA_ComboBoxControlTypeId,
-                        ]
-                        .contains(&role))
-                {
-                    queue.push_back((item, bar || role == UIA_ToolBarControlTypeId, renderer));
-                }
-            }
-        }
-        let address = address.ok_or(E_FAIL)?;
-        screen::require(
-            !address.CurrentIsPassword()?.as_bool()
-                && !address.CurrentIsOffscreen()?.as_bool()
-                && !address.CurrentHasKeyboardFocus()?.as_bool(),
-        )?;
-        let pattern: IUIAutomationValuePattern = address.GetCurrentPatternAs(UIA_ValuePatternId)?;
-        let url = pattern.CurrentValue()?.to_string();
-        screen::require(!address.CurrentHasKeyboardFocus()?.as_bool() && url.len() <= 4096)?;
-        Ok((url, document.ok_or(E_FAIL)?))
-    }
+    chrome::toolbar(&view.client, &view.root, view.pid, || {
+        screen::check(view.hwnd, view.pid, view.deadline)
+    })
 }
 
-// The URL can remain unchanged after the user edits the fields. Require the
-// live form to expose exactly one address and the original literal message.
-fn unchanged_form(
-    view: &screen::View,
-    document: &IUIAutomationElement,
-    to: &str,
-    body: &str,
-) -> Read<()> {
-    let a = &view.client;
-    // SAFETY: This runs only within the bounded UIA reader for the verified
-    // foreground document. Do not read unknown fields or password values.
-    unsafe {
-        let fields = document.FindAll(
-            TreeScope_Descendants,
-            &a.CreateAndCondition(
-                &a.CreatePropertyCondition(
-                    UIA_ControlTypePropertyId,
-                    &UIA_EditControlTypeId.0.into(),
-                )?,
-                &a.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?,
-            )?,
-        )?;
-        let count = fields.Length()?;
-        screen::require((2..=12).contains(&count))?;
-        let (mut confirmed_to, mut confirmed_body) = (false, false);
-        for i in 0..count {
-            screen::check(view.hwnd, view.pid, view.deadline)?;
-            let edit = fields.GetElement(i)?;
-            screen::require(
-                !edit.CurrentIsPassword()?.as_bool() && edit.CurrentIsEnabled()?.as_bool(),
-            )?;
-            let expected = match edit
-                .CurrentName()?
-                .to_string()
-                .trim_end_matches(':')
-                .to_lowercase()
-                .as_str()
-            {
-                "to" | "til" | "recipients" | "mottakere" if !confirmed_to => {
-                    confirmed_to = true;
-                    to
-                }
-                "message body" | "message" | "meldingstekst" | "melding" if !confirmed_body => {
-                    confirmed_body = true;
-                    body
-                }
-                "subject" | "emne" | "cc" | "bcc" | "kopi" | "blindkopi" => "",
-                _ => return Err(E_FAIL.into()),
-            };
-            let value: IUIAutomationValuePattern = edit.GetCurrentPatternAs(UIA_ValuePatternId)?;
-            screen::require(value.CurrentValue()? == expected)?;
-        }
-        screen::require(confirmed_to && confirmed_body)
-    }
-}
-
-pub(super) fn evidence(
-    target: &catalog::Target,
-    expected: Option<(&str, &str, &str)>,
-) -> Option<String> {
+fn host(target: &catalog::Target) -> Option<String> {
     if !catalog::browser(target) {
         return None;
     }
-    let expected =
-        expected.map(|(request, to, body)| (request.to_owned(), to.to_owned(), body.to_owned()));
     let result = screen::observe(target.window, target.pid, 950, move |view| {
-        let (url, document) = toolbar(view)?;
+        let (url, _) = toolbar(view)?;
         let address = url.strip_prefix("https://").unwrap_or(&url);
-        if let Some((request, to, body)) = expected {
-            // A different compose page on the same host is not the reviewed draft.
-            screen::require(request.strip_prefix("https://") == Some(address))?;
-            unchanged_form(view, &document, &to, &body)?;
-        }
         screen::require(
             address.bytes().all(|b| b.is_ascii_graphic()) && !address.contains(['@', '\\']),
         )?;
@@ -196,9 +32,83 @@ pub(super) fn evidence(
     catalog::browser(target).then_some(result)
 }
 
-// This proves only that browser chrome shows the expected inbox service.
-// Account hints can disappear during redirects. Never infer who signed in.
-fn inbox(expected: &str, observed: &str) -> bool {
+fn account_label(label: &str, sender: &str, google: bool) -> bool {
+    let prefix = if google {
+        ["Google Account:", "Google-konto:"]
+    } else {
+        ["Account manager for ", "Kontoadministrator for "]
+    };
+    prefix.iter().any(|p| {
+        label
+            .strip_prefix(p)
+            .is_some_and(|part| chrome::exact_sender(part, sender))
+    })
+}
+
+// Only the service's account menu qualifies. Do not use a message title,
+// recipient, search field or an address anywhere else in the page as evidence.
+fn account(
+    view: &screen::View,
+    page: &IUIAutomationElement,
+    sender: &str,
+    google: bool,
+) -> Read<()> {
+    let a = &view.client;
+    // SAFETY: This is a bounded observation on the active document in this MTA.
+    unsafe {
+        let scope = if google {
+            let banners = page.FindAll(
+                TreeScope_Descendants,
+                &a.CreatePropertyCondition(UIA_AriaRolePropertyId, &"banner".into())?,
+            )?;
+            screen::require(banners.Length()? == 1)?;
+            banners.GetElement(0)?
+        } else {
+            page.clone()
+        };
+        let identity = if google {
+            a.CreateOrCondition(
+                &a.CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &UIA_ButtonControlTypeId.0.into(),
+                )?,
+                &a.CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &UIA_HyperlinkControlTypeId.0.into(),
+                )?,
+            )?
+        } else {
+            a.CreatePropertyCondition(UIA_AutomationIdPropertyId, &"mectrl_main_trigger".into())?
+        };
+        let controls = scope.FindAll(
+            TreeScope_Descendants,
+            &a.CreateAndCondition(
+                &identity,
+                &a.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?,
+            )?,
+        )?;
+        let n = controls.Length()?;
+        screen::require((1..=48).contains(&n))?;
+        let mut found = false;
+        for i in 0..n {
+            screen::check(view.hwnd, view.pid, view.deadline)?;
+            let item = controls.GetElement(i)?;
+            screen::require(!item.CurrentIsPassword()?.as_bool())?;
+            let label = item.CurrentName()?.to_string();
+            if google
+                && !label.starts_with("Google Account:")
+                && !label.starts_with("Google-konto:")
+            {
+                continue;
+            }
+            screen::require(!found && account_label(&label, sender, google))?;
+            found = true;
+        }
+        screen::require(found)
+    }
+}
+
+fn destination(expected: &str, observed: &str) -> bool {
     let Some((host, hint)) = expected
         .strip_prefix("https://")
         .and_then(|s| s.split_once('/'))
@@ -221,6 +131,25 @@ fn inbox(expected: &str, observed: &str) -> bool {
     } else {
         path
     };
+    if let Some(calendar) = hint.strip_prefix("calendar/") {
+        let expected = calendar.split('?').next().unwrap_or_default();
+        let Some(path) = re!(r"\Acalendar/(?:(?:u/)?[0-9]{1,3}/)?(.*)\z").captures(path) else {
+            return false;
+        };
+        return fragment.is_empty()
+            && (path[1].trim_end_matches('/') == expected
+                || expected.is_empty()
+                    && matches!(
+                        &path[1],
+                        "r" | "r/"
+                            | "r/day"
+                            | "r/week"
+                            | "r/month"
+                            | "view/day"
+                            | "view/week"
+                            | "view/month"
+                    ));
+    }
     match host {
         "mail.google.com" => {
             matches!(fragment, "" | "inbox") && re!(r"\Amail/(?:u/[0-9]{1,3}/)?\z").is_match(path)
@@ -232,8 +161,36 @@ fn inbox(expected: &str, observed: &str) -> bool {
     }
 }
 
-pub(super) fn await_inbox(run: &Run<'_>, expected: &str) -> Result<Origin, String> {
-    let deadline = Instant::now() + Duration::from_secs(3);
+pub(super) fn before(run: &Run<'_>) -> Option<String> {
+    let t =
+        catalog::foreground().filter(|t| (t.window, t.pid) == run.origin && catalog::browser(t))?;
+    screen::observe(t.window, t.pid, 500, |view| {
+        toolbar(view).map(|(url, _)| url)
+    })
+    .ok()
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum View<'a> {
+    Compose,
+    Mailbox(Option<&'a str>),
+}
+
+fn transition(prior: Option<&str>, address: &str, same_window: bool) -> bool {
+    !same_window
+        || prior.is_some_and(|old| {
+            old.strip_prefix("https://").unwrap_or(old)
+                != address.strip_prefix("https://").unwrap_or(address)
+        })
+}
+
+pub(super) fn await_view(
+    run: &Run<'_>,
+    expected: &str,
+    purpose: View<'_>,
+    prior: Option<&str>,
+) -> Result<Origin, String> {
+    let deadline = Instant::now() + Duration::from_secs(4);
     let unchanged = run.profile.guard();
     let mut pinned = None;
     while Instant::now() < deadline {
@@ -241,7 +198,7 @@ pub(super) fn await_inbox(run: &Run<'_>, expected: &str) -> Result<Origin, Strin
             return Err("Stopped.".into());
         }
         if !unchanged() {
-            break;
+            return Err(super::CHANGED.into());
         }
         if let Some(target) = catalog::foreground() {
             let current = (target.window, target.pid);
@@ -249,18 +206,38 @@ pub(super) fn await_inbox(run: &Run<'_>, expected: &str) -> Result<Origin, Strin
                 break;
             }
             if catalog::browser(&target) {
-                // The original browser may still have focus while Windows
-                // activates a different default browser for the mail link.
                 if current != run.origin {
                     pinned = Some(current);
                 }
                 let requested = expected.to_owned();
-                let ready = screen::observe(target.window, target.pid, 500, move |view| {
-                    let (address, _) = toolbar(view)?;
-                    Ok(inbox(&requested, &address))
+                let sender = match purpose {
+                    View::Mailbox(Some(owner)) => Some(owner.to_owned()),
+                    _ => None,
+                };
+                let compose = matches!(purpose, View::Compose);
+                let ready = screen::observe(target.window, target.pid, 700, move |view| {
+                    let (address, page) = toolbar(view)?;
+                    if compose {
+                        screen::require(chrome::composer(&requested, &address))?;
+                    } else {
+                        screen::require(destination(&requested, &address))?;
+                    }
+                    if let Some(sender) = sender {
+                        let google = requested.starts_with("https://mail.google.com/")
+                            || requested.starts_with("https://calendar.google.com/");
+                        account(view, &page, &sender, google)?;
+                        let (url, live) = toolbar(view)?;
+                        // SAFETY: Both documents were resolved in this observation.
+                        let same = unsafe { view.client.CompareElements(&page, &live)? }.as_bool();
+                        screen::require(address == url && same)?;
+                    }
+                    Ok(address)
                 });
-                if matches!(ready, Ok(true))
+                if let Ok(url) = ready
+                    && (matches!(purpose, View::Mailbox(Some(_)))
+                        || transition(prior, &url, current == run.origin))
                     && Instant::now() < deadline
+                    && unchanged()
                     && catalog::browser(&target)
                     && catalog::foreground().as_ref() == Some(&target)
                 {
@@ -273,9 +250,9 @@ pub(super) fn await_inbox(run: &Run<'_>, expected: &str) -> Result<Origin, Strin
         std::thread::sleep(Duration::from_millis(90));
     }
     Err(if run.no {
-        "Jeg kunne ikke bekrefte innboksen i nettleseren. Kalenderen ble ikke åpnet."
+        "Jeg kunne ikke bekrefte kontoen og visningen i nettleseren. Jeg stoppet her."
     } else {
-        "I couldn’t verify the inbox in your browser. I didn’t open the calendar."
+        "I couldn’t verify the account and view in your browser. I stopped here."
     }
     .into())
 }
@@ -357,7 +334,7 @@ pub(super) fn open_search(run: &mut Run<'_>, search: Search<'_>) -> Result<Strin
     let host = if run.prefs.context && search.engine.is_none() {
         catalog::foreground()
             .filter(|t| (t.window, t.pid) == run.origin)
-            .and_then(|t| evidence(&t, None))
+            .and_then(|t| host(&t))
     } else {
         None
     };
@@ -379,10 +356,64 @@ pub(super) fn open_search(run: &mut Run<'_>, search: Search<'_>) -> Result<Strin
 mod tests {
     use super::*;
     #[test]
-    fn browser_transition_requires_inbox_evidence_and_no_conflicting_account_hint() {
+    fn only_the_matching_account_menu_can_authorize_a_named_transition() {
+        let requested = "work@example.org";
+        assert!(account_label(
+            "Google Account: Name (work@example.org)",
+            requested,
+            true
+        ));
+        assert!(account_label(
+            "Google-konto: Name (WORK@example.org)",
+            requested,
+            true
+        ));
+        assert!(!account_label(
+            "Google Account: Name (other@example.org)",
+            requested,
+            true
+        ));
+        assert!(!account_label(
+            "Message to work@example.org",
+            requested,
+            true
+        ));
+        assert!(!account_label("Google Account: Name", requested, true));
+        assert!(account_label(
+            "Account manager for Name <work@example.org>",
+            requested,
+            false
+        ));
+        assert!(!account_label(
+            "Account manager for Name <work@example.org>",
+            requested,
+            true
+        ));
+        let old = "mail.google.com/mail/u/1/#inbox";
+        assert!(!transition(Some(old), old, true));
+        assert!(!transition(None, old, true));
+        assert!(transition(
+            Some(old),
+            "mail.google.com/mail/u/2/#inbox",
+            true
+        ));
+        let today =
+            "https://calendar.google.com/calendar/r/day/2026/1/4?authuser=work%40example.org";
+        assert!(destination(
+            today,
+            "calendar.google.com/calendar/u/2/r/day/2026/1/4"
+        ));
+        assert!(!destination(
+            today,
+            "calendar.google.com/calendar/u/2/r/day/2026/1/5"
+        ));
+    }
+
+    #[test]
+    fn routes_allow_redirects_but_reject_conflicting_hints() {
         let gmail = "https://mail.google.com/mail/?authuser=me%40example.org";
-        assert!(inbox(gmail, "mail.google.com/mail/u/1/#inbox"));
-        assert!(inbox(gmail, gmail));
+        assert!(destination(gmail, "mail.google.com/mail/u/1/#inbox"));
+        assert!(destination(gmail, gmail));
         for invalid in [
             "http://mail.google.com/mail/u/0/#inbox",
             "https://mail.google.com.evil.example/mail/u/0/#inbox",
@@ -394,16 +425,22 @@ mod tests {
             "mail.google.com/",
             "outlook.office.com/mail/inbox",
         ] {
-            assert!(!inbox(gmail, invalid), "{invalid}");
+            assert!(!destination(gmail, invalid), "{invalid}");
         }
         let office = "https://outlook.office.com/mail/";
-        assert!(inbox(office, "https://outlook.office.com/mail/0/inbox"));
-        assert!(!inbox(office, "https://outlook.live.com/mail/0/inbox"));
-        assert!(!inbox(
+        assert!(destination(
+            office,
+            "https://outlook.office.com/mail/0/inbox"
+        ));
+        assert!(!destination(
+            office,
+            "https://outlook.live.com/mail/0/inbox"
+        ));
+        assert!(!destination(
             office,
             "https://outlook.office.com/mail/deeplink/compose"
         ));
-        assert!(!inbox(office, "https://outlook.office.com/calendar/"));
+        assert!(!destination(office, "https://outlook.office.com/calendar/"));
     }
 
     #[test]

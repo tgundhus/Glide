@@ -1,4 +1,4 @@
-use super::{encode, valid_address};
+use super::{chrome::Service, encode, valid_address};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -261,19 +261,18 @@ impl Target<'_> {
         )
     }
 
-    pub(super) fn compose(&self, to: &str, body: &str) -> String {
-        let data = format!("to={}&body={}", encode(to), encode(body));
+    pub(super) fn sender(&self) -> Option<(Service, &str)> {
         match self {
-            Self::Google(account) => format!(
-                "https://mail.google.com/mail/?view=cm&fs=1&{data}{}",
-                account
-                    .map(|a| format!("&authuser={}", encode(a)))
-                    .unwrap_or_default()
-            ),
-            Self::Outlook(Some(a)) if personal(a) => {
-                format!("https://outlook.live.com/mail/0/deeplink/compose?{data}")
-            }
-            _ => format!("https://outlook.office.com/mail/deeplink/compose?{data}"),
+            Self::Google(Some(address)) => Some((Service::Google, address)),
+            Self::Outlook(Some(address)) => Some((
+                if personal(address) {
+                    Service::Live
+                } else {
+                    Service::Office
+                },
+                address,
+            )),
+            Self::Google(None) | Self::Outlook(None) | Self::Desktop => None,
         }
     }
 }
@@ -516,10 +515,31 @@ mod tests {
         );
         assert_eq!(next((2024, 2, 28)), (2024, 2, 29));
         assert_eq!(next((2025, 2, 28)), (2025, 3, 1));
-        let google = Target::Google(Some("work+demo@example.org"));
+    }
+
+    #[test]
+    fn only_saved_web_accounts_can_open_empty_composers() {
+        let compose = |account: Target<'_>| {
+            account
+                .sender()
+                .map(|(service, address)| service.compose(address))
+        };
+        for target in [Target::Desktop, Target::Google(None), Target::Outlook(None)] {
+            assert_eq!(compose(target), None);
+        }
+        for (a, b) in [
+            ("work@example.org", "other@example.org"),
+            ("me@live.com", "other@live.com"),
+        ] {
+            let first = compose(Target::Outlook(Some(a))).unwrap();
+            let second = compose(Target::Outlook(Some(b))).unwrap();
+            assert_ne!(first, second);
+            assert!(first.ends_with(&format!("?login_hint={}", encode(a))));
+            assert!(!first.contains("/mail/0/"));
+        }
         assert_eq!(
-            google.compose("test@example.org", "Hei & hjelp?"),
-            "https://mail.google.com/mail/?view=cm&fs=1&to=test%40example.org&body=Hei%20%26%20hjelp%3F&authuser=work%2Bdemo%40example.org"
+            compose(Target::Google(Some("work+demo@example.org"))).unwrap(),
+            "https://mail.google.com/mail/?view=cm&fs=1&authuser=work%2Bdemo%40example.org"
         );
     }
 }

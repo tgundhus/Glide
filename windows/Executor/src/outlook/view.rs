@@ -1,5 +1,6 @@
 //! The new Outlook desktop app exposes Mail and Calendar as two toggle buttons
 //! in a separate Edge WebView. Never look up a label in the message list.
+mod date;
 mod today;
 
 use crate::{Failure, Target, activate, button, check_deadline, now};
@@ -30,6 +31,7 @@ enum View {
     Mail,
     Calendar,
     Today,
+    Tomorrow,
 }
 
 #[derive(Deserialize)]
@@ -279,7 +281,7 @@ impl Request {
     fn app(&self) -> View {
         match self.view {
             View::Mail => View::Mail,
-            View::Calendar | View::Today => View::Calendar,
+            View::Calendar | View::Today | View::Tomorrow => View::Calendar,
         }
     }
 
@@ -297,8 +299,8 @@ impl Request {
         if window.rail().map_err(changed)?.current()? != self.app() {
             return Err(Failure::Changed);
         }
-        if self.view == View::Today {
-            window.check_today()?;
+        if matches!(self.view, View::Today | View::Tomorrow) {
+            window.check_date(date::local(), self.view == View::Tomorrow)?;
         }
         window.validate(false)
     }
@@ -306,6 +308,7 @@ impl Request {
     pub(crate) fn navigate(self, expires: u64) -> Result<(), Failure> {
         let target = self.target(expires);
         target.check()?;
+        let local = date::local();
         let (window, rail) = wait_for(&target, || {
             let window = Window::bind(&target).ok()?;
             let rail = window.rail().ok()?;
@@ -313,7 +316,7 @@ impl Request {
         })?;
         let button = match self.view {
             View::Mail => &rail.mail,
-            View::Calendar | View::Today => &rail.calendar,
+            View::Calendar | View::Today | View::Tomorrow => &rail.calendar,
         };
         if rail.current()? != self.app() {
             window.validate(true)?;
@@ -324,8 +327,8 @@ impl Request {
                 (selected == self.app()).then_some(())
             })?;
         }
-        if self.view == View::Today {
-            window.navigate_today()?;
+        if matches!(self.view, View::Today | View::Tomorrow) {
+            window.navigate_date(local, self.view == View::Tomorrow)?;
         }
         window.validate(true)
     }

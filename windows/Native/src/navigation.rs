@@ -24,6 +24,7 @@ mod choice;
 mod intent;
 mod snapshot;
 use intent::{Goal, Intent};
+pub(crate) use snapshot::runtime_id;
 
 const CHANGED: &str = "The active window or control changed. I stopped there.";
 const MISSING: &str = "I couldn't verify a matching control in this window.";
@@ -72,6 +73,7 @@ struct Node {
 
 struct Route {
     target: Target,
+    language: Option<crate::synth::Language>,
     goals: VecDeque<Goal>,
     provider: String,
     key: String,
@@ -158,12 +160,13 @@ fn review(
     stop: &AtomicBool,
 ) -> Result<Reply, String> {
     current(&target, stop)?;
+    let until = Instant::now() + Duration::from_secs(28);
     PENDING.set(Some(Pending {
         target,
-        until: Instant::now() + Duration::from_secs(28),
+        until,
         review: action,
     }));
-    Ok(Reply::ReviewNavigation(message))
+    Ok(Reply::ReviewNavigation(message, until))
 }
 
 pub fn matches(text: &str) -> bool {
@@ -176,6 +179,7 @@ pub fn run(
     helper: &mut Executor,
     model: Option<&mut veya::Client>,
     prefs: &Prefs,
+    language: Option<crate::synth::Language>,
     stop: &AtomicBool,
 ) -> Result<Reply, String> {
     clear();
@@ -240,6 +244,7 @@ pub fn run(
         Intent::Navigate(goals) => drive(
             Route {
                 target,
+                language,
                 goals,
                 provider: prefs.provider_name.clone(),
                 key: prefs.profile_key.clone(),
@@ -410,7 +415,7 @@ fn drive(
         }
         let proposed = if let Some(n) = model
             .as_deref_mut()
-            .and_then(|m| choice::local(goal, &nodes, m, stop))
+            .and_then(|m| choice::local(goal, &nodes, m, route.language, stop))
         {
             n
         } else if !route.shared {
@@ -462,6 +467,7 @@ fn drive(
 pub fn approve(
     origin: (isize, u32),
     helper: &mut Executor,
+    model: Option<&mut veya::Client>,
     stop: &AtomicBool,
 ) -> Result<Reply, String> {
     let pending = PENDING.take().ok_or(EXPIRED)?;
@@ -497,7 +503,7 @@ pub fn approve(
             if reached {
                 route.goals.pop_front();
             }
-            drive(route, helper, None, stop)
+            drive(route, helper, model, stop)
         }
     }
 }

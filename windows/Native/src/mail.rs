@@ -20,6 +20,8 @@ macro_rules! re {
 }
 
 mod browser;
+#[path = "../../Executor/src/mail/chrome.rs"]
+mod chrome;
 mod compose;
 mod discovery;
 mod navigation;
@@ -183,14 +185,40 @@ impl<'a> Run<'a> {
                 }
                 .into());
             }
+            let owner = target.sender().map(|(_, address)| address.to_owned());
+            let verify = self.prefs.context && (owner.is_some() || next.is_some());
+            let before = if verify && owner.is_none() {
+                browser::before(self)
+            } else {
+                None
+            };
             self.website(&url)?;
+            if verify {
+                self.origin = browser::await_view(
+                    self,
+                    &url,
+                    browser::View::Mailbox(owner.as_deref()),
+                    before.as_deref(),
+                )?;
+            }
             if let Some(calendar) = next {
-                self.origin = browser::await_inbox(self, &url)?;
-                self.website(&calendar)?;
-                return Ok(if self.no {
-                    "Innboksen er åpen. Åpner kalenderen. Kontroller kontoen og avtalene i nettleseren."
+                // A newly verified inbox is the starting page for the second transition.
+                let before = if owner.is_none() {
+                    browser::before(self)
                 } else {
-                    "Inbox open. Opening the calendar. Check the account and events in your browser."
+                    None
+                };
+                self.website(&calendar)?;
+                self.origin = browser::await_view(
+                    self,
+                    &calendar,
+                    browser::View::Mailbox(owner.as_deref()),
+                    before.as_deref(),
+                )?;
+                return Ok(if self.no {
+                    "Innboksen og kalenderen er åpne. Kontroller avtalene i nettleseren."
+                } else {
+                    "Inbox and calendar open. Check events in your browser."
                 }
                 .into());
             }

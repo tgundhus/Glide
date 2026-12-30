@@ -17,11 +17,14 @@ impl Panel {
             hIcon: self.icon,
             ..Default::default()
         };
-        let hint = self
-            .type_key
-            .borrow()
-            .as_ref()
-            .map_or_else(|| "Glide".to_owned(), |key| format!("Glide · {key}"));
+        let hint = if self.suspended.get() {
+            "Glide settings".to_owned()
+        } else {
+            self.type_key
+                .borrow()
+                .as_ref()
+                .map_or_else(|| "Glide".to_owned(), |key| format!("Glide · {key}"))
+        };
         for (out, unit) in icon.szTip.iter_mut().zip(hint.encode_utf16().take(127)) {
             *out = unit;
         }
@@ -51,6 +54,10 @@ impl Panel {
     }
 
     pub(super) fn menu(&self) {
+        if self.suspended.get() {
+            self.show();
+            return;
+        }
         self.remember();
         // SAFETY: TrackPopupMenu runs on the owner thread. Windows copies string
         // items and owner-drawn entries contain IDs only. No user text is retained.
@@ -61,7 +68,9 @@ impl Panel {
             }
             for id in [SHOW, TALK, STATUS, PREFS, EXIT] {
                 let flags = if id == STATUS
-                    && (self.busy.get() || self.review.get() || GetWindowTextLengthW(self.edit) > 0)
+                    && (self.busy.get()
+                        || self.review.get().is_some()
+                        || GetWindowTextLengthW(self.edit) > 0)
                 {
                     MF_GRAYED
                 } else {

@@ -42,6 +42,8 @@ fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"«[^«»]*»|“[^“”]*”|‘[^‘’]*’|"[^"]*"|\B'[^']*'\B|\x60[^\x60]*\x60|(?:https?://|\w+[.@]\w)\S*|windows hello\b|microsoft to do\b|(?P<word>\w+)"#).unwrap()
     });
+    // “to” can be an English preposition or a Norwegian number. “min” can
+    // mean minutes or a possessive. Neither should switch the voice by itself.
     static NO: LazyLock<HashSet<&str>> = LazyLock::new(|| {
         "hva hvem hvor hvordan hvilken hvilket hvilke hvorfor når kva kven kor korleis kvifor forstår
         jeg eg dere meg deg mitt ditt vil kunne skal blir dette ikke ikkje og eller til fra nå også
@@ -49,20 +51,20 @@ fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
         kveld gjør gjøre gjere betyr svar svare svaret snakker snakke norsk engelsk forklare åpne opne
         klart selvfølgelig sjølvsagt spørsmål ferdig åpnet åpner opna opnar finnes fant funnet skjermen
         møte møtet møter møtene avtale avtalen avtaler kalenderen innboksen meldingen meldinga
-        ingen ledig opptatt sendt lagret lagra utkast vedlegg minutter gjenstår begynner
+        ingen ledig opptatt sendt lagret lagra utkast vedlegg sekunder minutter dager uker gjenstår begynner
         mandag tirsdag onsdag torsdag fredag lørdag søndag
         vennligst vær snill velg avbryt stopp tilbake tillbake frem fram neste forrige fane fanen
         opp ned oppover nedover inn ut litt rull skroll oppdater siden søk vis skriv sjekk
-        hallo ja dag morgen kan du vi min din er var har det den med på så".split_whitespace().collect()
+        hallo ja dag morgen kan du vi din er var har det den med på så".split_whitespace().collect()
     });
     static EN: LazyLock<HashSet<&str>> = LazyLock::new(|| {
         "what who where how which why when whose can could would should will do does did have has
-        you your my me we this that these those the it is are not and or with from to
+        you your my me we this that these those the it is are not and or with from
         please thanks thank hello hi hey help welcome yes sure today means answer speak try use english
         good morning evening ready absolutely question select show find search write check
         stop cancel back forward next previous tab page up down out little reload refresh switch
         meeting meetings appointment appointments calendar inbox message messages sent saved
-        minutes hours remaining starts tomorrow monday tuesday wednesday thursday friday saturday sunday
+        seconds minutes hours days weeks remaining starts tomorrow monday tuesday wednesday thursday friday saturday sunday
         done opened selected buttons visible in was am".split_whitespace().collect()
     });
     let mut score = 0i32;
@@ -630,6 +632,36 @@ mod tests {
         );
         assert_eq!(
             reply_language("Open Teams", "Jeg kan hjelpe.", Some(English)),
+            Some(Norwegian)
+        );
+    }
+
+    #[test]
+    fn ambiguous_times_do_not_change_the_conversation_language() {
+        for answer in ["To timer.", "15 min.", "14.30", "Microsoft To Do"] {
+            assert_eq!(
+                reply_language("Hvor lenge varer møtet?", answer, Some(Norwegian)),
+                Some(Norwegian),
+                "{answer}"
+            );
+        }
+        for answer in ["15 min.", "14:30", "Microsoft To Do"] {
+            assert_eq!(
+                reply_language("How long is the meeting?", answer, Some(English)),
+                Some(English),
+                "{answer}"
+            );
+        }
+        assert_eq!(
+            reply_language("Hvor lenge varer møtet?", "Two hours.", Some(Norwegian)),
+            Some(English)
+        );
+        assert_eq!(
+            reply_language("How long is the meeting?", "To minutter.", Some(English)),
+            Some(Norwegian)
+        );
+        assert_eq!(
+            reply_language("Hvor lenge varer møtet?", "To timer.", Some(English)),
             Some(Norwegian)
         );
     }

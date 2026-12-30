@@ -56,6 +56,10 @@ impl Panel<'_> {
     }
 
     pub(super) fn apps(&self) {
+        if self.editor.get() != vocabulary::Page::Closed {
+            self.vocabulary();
+            return;
+        }
         let favorites = self.favorites();
         self.item(ADD_APP,[20,65,134,34],"Add app…",Action,"Choose a trusted local executable missing from Start. Glide checks its fingerprint before use.");
         if let Some(name) = favorites.get(self.favorite.get()) {
@@ -100,7 +104,7 @@ impl Panel<'_> {
             self.item(
                 112,
                 [20, 184, 500, 46],
-                "Anonymous mode pauses saved inboxes and account discovery.",
+                "Anonymous mode pauses saved inboxes, account discovery and spelling hints.",
                 Note,
                 "",
             );
@@ -161,11 +165,18 @@ impl Panel<'_> {
             );
         }
         self.item(
-            113,
-            [20, 334, 490, 38],
-            "Saved addresses stay on this PC until you open an inbox.",
-            Note,
-            "",
+            vocabulary::NAMES,
+            [20, 334, 200, 34],
+            "Spelling hints",
+            Action,
+            "Teach local speech recognition how to spell a name or app.",
+        );
+        self.item(
+            vocabulary::IMPORT,
+            [233, 334, 297, 34],
+            "Import names and inboxes",
+            Action,
+            "Review suggestions from another assistant. Only approved items are saved.",
         );
     }
 
@@ -258,6 +269,7 @@ impl Panel<'_> {
                     self.refresh();
                 }
             }
+            _ if !self.flag("AnonymousMode") => self.vocabulary_command(id),
             _ => {}
         }
     }

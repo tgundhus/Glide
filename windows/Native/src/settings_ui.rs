@@ -29,7 +29,7 @@ pub enum Outcome {
     More(Prefs),
 }
 
-const CLASS: PCWSTR = w!("Glide.Native.QuickSettings");
+pub(crate) const CLASS: PCWSTR = w!("Glide.Native.QuickSettings");
 // SS_NOTIFY lets static labels receive mouse messages for their tooltips.
 const SS_NOTIFY: u32 = 0x100;
 const STYLE: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
@@ -63,7 +63,7 @@ const ROWS: &[Row] = &[
         Bar,
         8,
         "Command bar",
-        w!("Open the command bar. Change shortcuts in All settings."),
+        w!("Saved shortcut. The tray menu shows the active shortcut. Change it in All settings."),
     ),
     Row(
         Follow,
@@ -89,7 +89,7 @@ const ROWS: &[Row] = &[
         Voice,
         140,
         "Voice",
-        w!("Start speaking. Change the shortcut in All settings."),
+        w!("Saved shortcut. The tray menu shows the active shortcut. Change it in All settings."),
     ),
     Row(
         Toggle,
@@ -354,7 +354,7 @@ impl Panel<'_> {
     fn run(&self) -> Result<Outcome, String> {
         let mut msg = MSG::default();
         // SAFETY: only this explicit open activates the window. Pump on the
-        // creating thread. No global hotkeys, tray icon or nested app instance.
+        // creating thread. The tray can restore this window without starting a request.
         unsafe {
             ShowWindow(self.hwnd, SW_SHOW);
             SetForegroundWindow(self.hwnd);
@@ -458,6 +458,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     }
                 }
             }
+            crate::ui::OPEN => {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
             WM_CLOSE | WM_DESTROY => panel.exit.set(Some(Cancel)),
             WM_ERASEBKGND => return 1,
             WM_PAINT => panel.background(),
@@ -503,7 +507,7 @@ fn with_panel<T>(
             &mut monitor,
         );
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
+            WS_EX_APPWINDOW,
             CLASS,
             w!("Glide settings"),
             STYLE,

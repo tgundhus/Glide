@@ -53,6 +53,9 @@ pub(crate) struct Command {
 
 #[derive(Default)]
 struct State {
+    // Shared with the current session's executor. Stopping capture alone
+    // must leave the in-flight task alone.
+    cancel_action: Arc<AtomicBool>,
     // Every mute invalidates all the audio and results from the previous
     // listening period, even when mute/unmute both happen between two frames.
     aborted: Arc<AtomicBool>,
@@ -79,6 +82,14 @@ impl State {
 #[derive(Clone, Default)]
 pub(crate) struct Gate(Arc<(Mutex<State>, Condvar)>);
 impl Gate {
+    fn new(cancel_action: Arc<AtomicBool>) -> Self {
+        let state = State {
+            cancel_action,
+            ..State::default()
+        };
+        Self(Arc::new((Mutex::new(state), Condvar::new())))
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -130,8 +141,8 @@ pub(crate) struct Continuous {
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Continuous {
-    pub fn start(pack: Pack, hints: Hints) -> Result<Self, String> {
-        let gate = Gate::default();
+    pub fn start(pack: Pack, hints: Hints, cancel_action: Arc<AtomicBool>) -> Result<Self, String> {
+        let gate = Gate::new(cancel_action);
         let control = gate.clone();
         let thread = thread::Builder::new()
             .name("Glide listening".into())
@@ -449,6 +460,18 @@ impl Utterances {
         let plain = text.trim().trim_end_matches(['.', '!', '?', ',', '…', ' ']);
         let normalized = plain.to_lowercase();
         if STOP.is_match(&normalized) {
+            s.cancel_action.store(true, Ordering::Release);
+            s.stop(None);
+            return false;
+        }
+        if matches!(
+            normalized.as_str(),
+            "stop listening"
+                | "finish listening"
+                | "slutt å lytte"
+                | "stopp lytting"
+                | "avslutt lyttingen"
+        ) {
             s.stop(None);
             return false;
         }
@@ -876,6 +899,59 @@ mod tests {
         gate.stop();
         assert!(stream.next(&no, &no).unwrap().is_none());
     }
+    #[test]
+    fn spoken_cancel_prevents_the_next_write_and_clears_queued_commands() {
+        for phrase in ["Avbryt!", "Stopp", "Cancel.", "Never mind"] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let gate = Gate::new(cancel.clone());
+            let aborted = gate.state().aborted.clone();
+            gate.state()
+                .commands
+                .push_back(command("Open calculator", false));
+            let (ready_tx, ready) = mpsc::sync_channel(0);
+            let (release_tx, release) = mpsc::sync_channel(0);
+            let executor = thread::spawn(move || {
+                let mut writes = Vec::new();
+                ready_tx.send(()).unwrap();
+                release.recv().unwrap();
+                if !cancel.load(Ordering::Acquire) {
+                    writes.push("mock write");
+                }
+                writes
+            });
+            ready.recv().unwrap();
+            let (tx, result) = mpsc::channel();
+            let mut listening = Listening::default();
+            listening.pending.push_back(Pending {
+                at: Instant::now(),
+                scope: APP,
+                result,
+            });
+            tx.send(Ok(line(phrase))).unwrap();
+            listening
+                .drain(&gate, &aborted, &mut Instant::now())
+                .unwrap();
+            release_tx.send(()).unwrap();
+            assert!(executor.join().unwrap().is_empty(), "{phrase}");
+            assert!(gate.state().commands.is_empty());
+            assert!(gate.state().stopped);
+        }
+    }
+
+    #[test]
+    fn ending_listening_preserves_the_active_task() {
+        for phrase in ["Finish listening", "Stop listening.", "Slutt å lytte"] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let gate = Gate::new(cancel.clone());
+            Utterances::default().accept(&mut gate.state(), line(phrase), Instant::now(), APP);
+            assert!(gate.state().stopped, "{phrase}");
+            assert!(!cancel.load(Ordering::Acquire));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        Gate::new(cancel.clone()).stop();
+        assert!(!cancel.load(Ordering::Acquire));
+    }
+
     #[test]
     fn cancellation_drops_the_remaining_queue() {
         let stream = fake();

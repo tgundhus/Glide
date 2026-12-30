@@ -21,6 +21,65 @@ fn package(name: &str, id: &str) -> Entry {
 }
 
 #[test]
+fn dotted_product_names_respect_explicit_web_intent_and_ambiguity() {
+    use crate::workflow::{Action, compile};
+    let paint = desktop("paint.net", r"C:\Apps\paintdotnet.exe");
+    let catalog = Catalog::index(
+        vec![
+            desktop("Battle.net", r"C:\Apps\Battle.net.exe"),
+            paint.clone(),
+        ],
+        |_| None,
+    );
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    for command in [
+        "Launch Battle.net",
+        "Open paint.net",
+        "Åpne paint.net-appen",
+    ] {
+        assert!(
+            matches!(
+                compile(command, &catalog, &prefs).as_deref(),
+                Some([Action::App(..)])
+            ),
+            "{command}"
+        );
+    }
+    for command in [
+        "Open paint.net in my browser",
+        "Open https://battle.net",
+        "Open vg.no",
+        "Visit paint.net",
+    ] {
+        assert!(
+            matches!(
+                compile(command, &catalog, &prefs).as_deref(),
+                Some([Action::Site(_)])
+            ),
+            "{command}"
+        );
+    }
+    let duplicate = Catalog::index(vec![paint.clone(), paint], |_| None);
+    assert!(compile("Open paint.net", &duplicate, &prefs).is_none());
+}
+
+#[test]
+fn chat_verification_uses_the_installed_identity() {
+    let catalog = Catalog::index(
+        vec![
+            package("Microsoft Teams", TEAMS),
+            desktop("Mattermost", r"C:\Program Files\Mattermost\Mattermost.exe"),
+        ],
+        |_| None,
+    );
+    for (name, teams) in [("Teams", true), ("Mattermost", false)] {
+        let app = catalog.resolve(name).unwrap();
+        assert!(crate::messages::verified_install(&app, teams));
+        assert!(!crate::messages::verified_install(&app, !teams));
+    }
+}
+
+#[test]
 fn roles_require_an_unambiguous_installed_identity() {
     let team = package("Microsoft Teams", TEAMS);
     let mail = package("Outlook (ny)", OUTLOOK);
@@ -309,7 +368,9 @@ fn real_bilingual_desktop_routes() {
             let mut first = None;
             for repeat in [false, true] {
                 let start = Instant::now();
-                let choice = catalog.suggest_role(&mut client, text, &cancel).unwrap();
+                let choice = catalog
+                    .suggest_role(&mut client, text, None, &cancel)
+                    .unwrap();
                 let elapsed = start.elapsed();
                 let (used, cached, reason) = client.last_route.take().unwrap();
                 eprintln!(

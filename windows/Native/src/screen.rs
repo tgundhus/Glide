@@ -14,7 +14,6 @@ use windows::Win32::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
             CoUninitialize,
         },
-        SystemInformation::GetLocalTime,
         Threading::{
             OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
@@ -23,6 +22,9 @@ use windows::Win32::{
     UI::{Accessibility::*, Input::KeyboardAndMouse::IsWindowEnabled, WindowsAndMessaging::*},
 };
 use windows::core::{Owned, PWSTR, Result as Read};
+
+#[path = "../../Executor/src/outlook/view/date.rs"]
+mod date;
 
 type Element = IUIAutomationElement;
 
@@ -288,96 +290,19 @@ struct Day {
     count: usize,
 }
 
-impl Day {
-    fn tomorrow(self) -> Option<Self> {
-        let index = self.index + 1;
-        (index < self.count).then_some(Self { index, ..self })
-    }
-}
-
 pub(crate) fn current_date() -> (u16, u16, u16) {
-    // SAFETY: GetLocalTime has no arguments or preconditions.
-    let t = unsafe { GetLocalTime() };
-    (t.wYear, t.wMonth, t.wDay)
+    date::local()
 }
 
 fn locate(
-    (year, month, day): (u16, u16, u16),
+    local: date::Date,
+    tomorrow: bool,
     picker: &str,
-    today: &str,
+    command: &str,
     range: &str,
 ) -> Option<Day> {
-    let months = [
-        ("January", "januar"),
-        ("February", "februar"),
-        ("March", "mars"),
-        ("April", "april"),
-        ("May", "mai"),
-        ("June", "juni"),
-        ("July", "juli"),
-        ("August", "august"),
-        ("September", "september"),
-        ("October", "oktober"),
-        ("November", "november"),
-        ("December", "desember"),
-    ];
-    let max_day = match month {
-        2 if year.is_multiple_of(400) || (year.is_multiple_of(4) && !year.is_multiple_of(100)) => {
-            29
-        }
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1..=12 => 31,
-        _ => return None,
-    };
-    let (en, nb) = months[month as usize - 1];
-    let days = if today.starts_with("Gå til i dag ") {
-        let date = format!("{day}. {nb} {year}");
-        if today != format!("Gå til i dag {date}")
-            || !picker.ends_with(&format!(", Valgt dato {date}, Dagens dato {date}"))
-        {
-            return None;
-        }
-        let (span, hint) = range.strip_prefix(&format!("{year}, "))?.split_once(", ")?;
-        if !hint.starts_with("Gå til ")
-            || !hint.contains("dato")
-            || !hint
-                .chars()
-                .all(|c| c.is_alphabetic() || matches!(c, ' ' | '.'))
-        {
-            return None;
-        }
-        span.strip_prefix(&format!("{nb} "))
-            .or_else(|| span.strip_suffix(&format!(". {nb}")))?
-            .replace(".–", "–")
-    } else {
-        let date = format!("{en} {day}, {year}");
-        if today != format!("Go to today {date}")
-            || !picker.ends_with(&format!(", Selected date {date}, Today's date {date}"))
-        {
-            return None;
-        }
-        range
-            .strip_prefix(&format!("{year}, {en} "))?
-            .strip_suffix(", Jump to a specific date or date range.")?
-            .to_owned()
-    };
-    let days = days.as_str();
-    let (first, last) = days.split_once('–').unwrap_or((days, days));
-    let number = |s: &str| {
-        if s.len() > 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        s.parse::<u16>().ok()
-    };
-    let (first, last) = (number(first)?, number(last)?);
-    if first == 0 || first > day || last < day || last > max_day || last - first > 6 {
-        return None;
-    }
-    Some(Day {
-        index: (day - first) as usize,
-        count: (last - first + 1) as usize,
-    })
+    let (index, count) = date::locate(local, tomorrow, picker, command, range)?;
+    Some(Day { index, count })
 }
 
 fn height(r: RECT) -> i64 {
@@ -710,13 +635,15 @@ fn agenda(view: &View, tomorrow: bool) -> Read<Vec<String>> {
         require(norwegian || command.starts_with("Go to today "))?;
         let picker = grid.CurrentName()?;
         let range = last.CurrentName()?;
-        let day = locate(date, &picker.to_string(), &command, &range.to_string()).ok_or(E_FAIL)?;
-        // Use only a consecutive column in the verified range. Never change the selected date.
-        let day = if tomorrow {
-            day.tomorrow().ok_or(E_FAIL)?
-        } else {
-            day
-        };
+        // The selected date, OS clock and toolbar span must all agree.
+        let day = locate(
+            date,
+            tomorrow,
+            &picker.to_string(),
+            &command,
+            &range.to_string(),
+        )
+        .ok_or(E_FAIL)?;
         let parent = walker.GetParentElement(&toolbar)?;
         require(parent.CurrentProcessId()? == pid)?;
         let scroll = sole(parent.FindAll(
@@ -797,20 +724,20 @@ mod tests {
         let today = "Go to today December 17, 2026";
         let range = "2026, December 14–18, Jump to a specific date or date range.";
         assert_eq!(
-            locate(date, picker, today, range),
+            locate(date, false, picker, today, range),
             Some(Day { index: 3, count: 5 })
         );
         assert_eq!(
-            locate(date, picker, today, &range.replace("14–18", "17")),
+            locate(date, false, picker, today, &range.replace("14–18", "17")),
             Some(Day { index: 0, count: 1 })
         );
-        assert!(locate((2026, 12, 18), picker, today, range).is_none());
-        assert!(locate(date, &picker.replacen("17", "16", 1), today, range).is_none());
-        assert!(locate(date, picker, &today.replace("17", "16"), range).is_none());
+        assert!(locate((2026, 12, 18), false, picker, today, range).is_none());
+        assert!(locate(date, false, &picker.replacen("17", "16", 1), today, range).is_none());
+        assert!(locate(date, false, picker, &today.replace("17", "16"), range).is_none());
         for bad in [
             "11–22", "18–19", "17–16", "17–32", "0–17", "–17", "17,18", "17-18",
         ] {
-            assert!(locate(date, picker, today, &range.replace("14–18", bad)).is_none());
+            assert!(locate(date, false, picker, today, &range.replace("14–18", bad)).is_none());
         }
     }
 
@@ -821,12 +748,21 @@ mod tests {
         let today = "Gå til i dag 17. desember 2026";
         let range = "2026, 14.–18. desember, Gå til en bestemt dato eller et datointervall.";
         assert_eq!(
-            locate(date, picker, today, range),
+            locate(date, false, picker, today, range),
             Some(Day { index: 3, count: 5 })
         );
-        assert!(locate(date, picker, today, &range.replace("desember", "oktober")).is_none());
-        assert!(locate(date, picker, &today.replace("17.", "16."), range).is_none());
-        assert!(locate(date, &picker.replacen("17.", "16.", 1), today, range).is_none());
+        assert!(
+            locate(
+                date,
+                false,
+                picker,
+                today,
+                &range.replace("desember", "oktober")
+            )
+            .is_none()
+        );
+        assert!(locate(date, false, picker, &today.replace("17.", "16."), range).is_none());
+        assert!(locate(date, false, &picker.replacen("17.", "16.", 1), today, range).is_none());
     }
 
     #[test]
@@ -874,8 +810,5 @@ mod tests {
         );
         assert!(summary.lines(true, true).unwrap()[0].starts_with("I morgen "));
         assert!(summary.lines(false, true).unwrap()[0].starts_with("Tomorrow "));
-        let last = Day { index: 3, count: 5 }.tomorrow().unwrap();
-        assert_eq!(last.index, 4);
-        assert!(last.tomorrow().is_none());
     }
 }

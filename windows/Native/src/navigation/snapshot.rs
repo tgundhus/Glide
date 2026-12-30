@@ -24,7 +24,7 @@ pub(super) fn safe_label(s: &str) -> bool {
     && !re!(r"\b(?:accounts?|address|password|passcode|token|secret|credentials?|api key|credit card|e-?mail|konto|passord|e-?post|adresse|clipboard|private key|sk-[a-z])\b|\d{5}|[a-z0-9]{24}").is_match(s)
 }
 
-fn runtime_id(item: &IUIAutomationElement) -> Read<String> {
+pub(crate) fn runtime_id(item: &IUIAutomationElement) -> Read<String> {
     // SAFETY: Borrow only the array arm of a checked VT_ARRAY | VT_I4 value.
     // Its owning VARIANT lives through the copy. Using the cache here avoids a
     // cross-process GetRuntimeId call for every control in every observation.

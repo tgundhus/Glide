@@ -3,6 +3,7 @@
 mod apps;
 mod jobs;
 mod providers;
+mod vocabulary;
 mod widgets;
 
 use crate::{Prefs, client, downloads, mail, provider, ui::shortcut};
@@ -29,7 +30,7 @@ use windows_sys::{
     core::w,
 };
 
-const CLASS: *const u16 = w!("Glide.Native.Settings");
+pub(crate) const CLASS: *const u16 = w!("Glide.Native.Settings");
 const STYLE: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 const WIDTH: i32 = 548;
 const HEIGHT: i32 = 454;
@@ -147,6 +148,7 @@ struct Panel<'a> {
     favorite: Cell<usize>,
     discovered: RefCell<Vec<(String, String)>>,
     service: Cell<usize>,
+    editor: Cell<vocabulary::Page>,
 }
 
 impl Panel<'_> {
@@ -254,13 +256,15 @@ impl Panel<'_> {
             Action,
             "Discard unsaved settings (Esc)",
         );
-        self.item(
-            SAVE,
-            [444, 402, 86, 34],
-            "Save",
-            Primary,
-            "Apply changes and close",
-        );
+        if self.editor.get() == vocabulary::Page::Closed {
+            self.item(
+                SAVE,
+                [444, 402, 86, 34],
+                "Save",
+                Primary,
+                "Apply changes and close",
+            );
+        }
         self.finish_layout();
         self.initializing.set(false);
     }
@@ -283,6 +287,7 @@ impl Panel<'_> {
             return;
         }
         self.stop_background();
+        self.close_editor();
         self.page.set(page);
         self.note("");
         self.refresh();
@@ -508,6 +513,7 @@ impl Panel<'_> {
         match id {
             PROVIDER..=DOWNLOADS => self.change_page(id),
             CANCEL => self.cancel(),
+            SAVE if self.editor.get() != vocabulary::Page::Closed => {}
             SAVE => {
                 if self.running_install() {
                     self.note("Finish or stop installation before saving.");
@@ -563,6 +569,7 @@ impl Panel<'_> {
                     let value = !self.flag(key);
                     self.draft.borrow_mut()[key] = json!(value);
                     if key == "AnonymousMode" && value {
+                        self.close_editor();
                         self.discovered.borrow_mut().clear();
                         self.set_text(apps::ADDRESS, "");
                         self.mailbox.set(0);
@@ -623,6 +630,8 @@ impl Panel<'_> {
                                 let id = GetDlgCtrlID(msg.hwnd) as usize;
                                 if id == apps::ADDRESS {
                                     self.command(apps::ADD_MAIL);
+                                } else if let Some(action) = vocabulary::enter(id) {
+                                    self.command(action);
                                 } else if self.is_edit(id) {
                                     self.command(SAVE);
                                 } else {
@@ -654,6 +663,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return DefWindowProcW(hwnd, msg, wp, lp);
         };
         match msg {
+            crate::ui::OPEN => {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
             WM_CLOSE => panel.cancel(),
             WM_DESTROY => panel.exit.set(Some(false)),
             WM_TIMER if wp == 1 => panel.poll(),
@@ -726,7 +739,7 @@ fn with_panel(
         };
         GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &mut info);
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
+            WS_EX_APPWINDOW,
             CLASS,
             w!("Glide settings"),
             STYLE,
@@ -766,6 +779,7 @@ fn with_panel(
             favorite: Cell::new(0),
             discovered: RefCell::new(vec![]),
             service: Cell::new(0),
+            editor: Cell::new(vocabulary::Page::Closed),
         };
         let data = (&panel as *const Panel) as isize;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, data);
@@ -779,7 +793,9 @@ fn with_panel(
         }
         let save = run(&panel)?;
         if save {
-            *profile = panel.draft.take();
+            let mut draft = panel.draft.take();
+            crate::aliases::respect_anonymity(profile, &mut draft);
+            *profile = draft;
         }
         Ok(save)
     }

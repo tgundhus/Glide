@@ -34,6 +34,13 @@ enum Source {
 }
 
 impl App {
+    pub(crate) fn installed_entry(&self) -> Option<&Entry> {
+        match &self.source {
+            Source::Installed(entry) => Some(entry),
+            _ => None,
+        }
+    }
+
     fn builtin(name: &'static str) -> Self {
         Self {
             name: match name {
@@ -259,6 +266,7 @@ impl Catalog {
         &self,
         client: &mut crate::veya::Client,
         text: &str,
+        language: Option<crate::synth::Language>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<String>, String> {
         if !self.can_suggest_role(text) {
@@ -283,11 +291,12 @@ impl Catalog {
                 .collect();
             &shortlist
         };
-        let answer = client.choose(
+        let answer = client.choose_in(
             text,
             "Which kind of app is this request about?",
             options,
             0.75,
+            language,
             cancel,
         )?;
         // A classifier must never substitute another role for an explicit one.
@@ -327,6 +336,13 @@ impl Catalog {
                 },
             );
         }
+    }
+
+    pub(crate) fn has_direct_name(&self, name: &str) -> bool {
+        let key = name.to_lowercase();
+        self.duplicates.contains(&key)
+            || self.apps.contains_key(&key)
+            || self.favorites.contains_key(&key)
     }
 
     pub fn resolve(&self, name: &str) -> Option<App> {

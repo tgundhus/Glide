@@ -344,7 +344,7 @@ impl Catalog {
         self.locate(app, true)
     }
 
-    fn locate(&self, app: &App, unique_visible: bool) -> Option<Target> {
+    fn windows() -> Option<Vec<HWND>> {
         unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> BOOL {
             // SAFETY: EnumWindows calls synchronously with this exact caller-owned vector.
             unsafe { (&mut *(data.0 as *mut Vec<HWND>)).push(window) };
@@ -355,6 +355,28 @@ impl Catalog {
         unsafe {
             EnumWindows(Some(collect), LPARAM((&raw mut windows) as isize)).ok()?;
         }
+        Some(windows)
+    }
+
+    // A chat named without an account cannot inherit the first workspace in Z order.
+    pub(crate) fn unique_running(&self, app: &App) -> Result<Option<Target>, String> {
+        let windows = Self::windows().ok_or("Couldn’t check the open chat windows.")?;
+        let mut candidates = windows.into_iter().filter_map(|window| {
+            app.inspect(window, false)
+                .or_else(|| app.inspect(window, true))
+        });
+        let first = candidates.next();
+        if candidates.next().is_some() {
+            return Err(format!(
+                "Switch to the {} window you want to use.",
+                app.name
+            ));
+        }
+        Ok(first)
+    }
+
+    fn locate(&self, app: &App, unique_visible: bool) -> Option<Target> {
+        let windows = Self::windows()?;
         if unique_visible {
             let mut matches = windows.into_iter().filter_map(|w| app.inspect(w, false));
             let candidate = matches.next()?;

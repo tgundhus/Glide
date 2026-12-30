@@ -402,6 +402,18 @@ impl Client {
         min_confidence: f64,
         cancel: &AtomicBool,
     ) -> Result<Option<String>, String> {
+        self.choose_in(text, instructions, options, min_confidence, None, cancel)
+    }
+
+    pub fn choose_in(
+        &mut self,
+        text: &str,
+        instructions: &str,
+        options: &[(String, String)],
+        min_confidence: f64,
+        language: Option<crate::synth::Language>,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, String> {
         if cancel.load(Ordering::Acquire) {
             return Err(CANCELLED.into());
         }
@@ -413,6 +425,7 @@ impl Client {
             options,
             min_confidence,
             self.anonymous,
+            language,
         )?;
         let reply = self.exchange(line, cancel, Duration::from_secs(10))?;
         #[cfg(test)]
@@ -489,6 +502,7 @@ fn request(
     options: &[(String, String)],
     min: f64,
     anonymous: bool,
+    language: Option<crate::synth::Language>,
 ) -> Result<Vec<u8>, &'static str> {
     let mut labels = HashSet::new();
     if !(0.0..=1.0).contains(&min)
@@ -513,6 +527,7 @@ fn request(
         instructions: &'a str,
         options: &'a [(String, String)],
         min_confidence: f64,
+        language: &'static str,
         verify_order: bool,
         canonical_order: bool,
         cache: bool,
@@ -528,6 +543,11 @@ fn request(
             instructions,
             options,
             min_confidence: min,
+            language: match language {
+                Some(crate::synth::Language::English) => "en",
+                Some(crate::synth::Language::Norwegian) => "nb",
+                None => "auto",
+            },
             verify_order: false,
             canonical_order: false,
             cache: !anonymous,
@@ -579,20 +599,31 @@ mod tests {
     #[test]
     fn requests_are_bounded_and_keep_evaluated_order() {
         let options = catalog();
-        let bytes = request(1, "A\nB", "Which?", &options, 0.8, true).unwrap();
+        let bytes = request(1, "A\nB", "Which?", &options, 0.8, true, None).unwrap();
         let request_body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
         assert_eq!(request_body["options"], json!(options));
+        assert_eq!(request_body["language"], "auto");
+        for (lang, tag) in [
+            (crate::synth::Language::English, "en"),
+            (crate::synth::Language::Norwegian, "nb"),
+        ] {
+            let request = request(1, "Near", "Which?", &options, 0.8, false, Some(lang)).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request).unwrap()["language"],
+                tag
+            );
+        }
         for key in ["cache", "verify_order", "canonical_order"] {
             assert_eq!(request_body[key], false);
         }
         for label in ["payment", "other", "   ", "a\nb"] {
             let mut bad = catalog();
             bad[1].0 = label.into();
-            assert!(request(1, "", "", &bad, 0.8, false).is_err());
+            assert!(request(1, "", "", &bad, 0.8, false, None).is_err());
         }
-        assert!(request(1, "", "", &options, f64::NAN, false).is_err());
-        assert!(request(1, &"ø".repeat(LIMIT / 2), "", &options, 0.8, false).is_err());
+        assert!(request(1, "", "", &options, f64::NAN, false, None).is_err());
+        assert!(request(1, &"ø".repeat(LIMIT / 2), "", &options, 0.8, false, None).is_err());
     }
 
     #[test]
@@ -666,7 +697,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let query = |client: &mut Client, hit| {
             let id = client.next_id();
-            let data = request(id, state, prompt, &options, 0.75, false).unwrap();
+            let data = request(id, state, prompt, &options, 0.75, false, None).unwrap();
             let result = client
                 .exchange(data, &cancel, Duration::from_secs(5))
                 .unwrap();
@@ -684,7 +715,7 @@ mod tests {
         // Simulate the caller disappearing while the pipe thread processes a
         // request. The next response must still match its own correlation ID.
         let id = client.next_id();
-        let line = request(id, state, prompt, &options, 0.75, false).unwrap();
+        let line = request(id, state, prompt, &options, 0.75, false, None).unwrap();
         let (reply, abandoned) = mpsc::sync_channel(1);
         drop(abandoned);
         client.jobs.send(Job { id, line, reply }).unwrap();

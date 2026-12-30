@@ -81,9 +81,15 @@ impl Panel<'_> {
         }
         // SAFETY: the limit includes room for the NUL. Secrets never use this accessor.
         unsafe {
-            let mut data = vec![0; GetWindowTextLengthW(handle).clamp(0, 4096) as usize + 1];
+            let limit = if id == vocabulary::INPUT { 4097 } else { 4096 };
+            let mut data = vec![0; GetWindowTextLengthW(handle).clamp(0, limit) as usize + 1];
             let n = GetWindowTextW(handle, data.as_mut_ptr(), data.len() as i32);
-            String::from_utf16_lossy(&data[..n as usize]).trim().into()
+            let raw = String::from_utf16_lossy(&data[..n as usize]);
+            if id == vocabulary::INPUT {
+                raw
+            } else {
+                raw.trim().into()
+            }
         }
     }
 
@@ -130,6 +136,18 @@ impl Panel<'_> {
             if creation {
                 let (class, flags) = match style {
                     Note | Caption => (w!("STATIC"), 0),
+                    Field(_, false) if matches!(id, vocabulary::PROMPT | vocabulary::INPUT) => (
+                        w!("EDIT"),
+                        WS_TABSTOP
+                            | WS_VSCROLL
+                            | ES_MULTILINE as u32
+                            | ES_AUTOVSCROLL as u32
+                            | if id == vocabulary::PROMPT {
+                                ES_READONLY as u32
+                            } else {
+                                0
+                            },
+                    ),
                     Field(_, secret) => (
                         w!("EDIT"),
                         WS_TABSTOP
@@ -339,13 +357,7 @@ impl Panel<'_> {
                 bottom: px(HEIGHT),
                 ..Default::default()
             };
-            AdjustWindowRectExForDpi(
-                &mut frame,
-                STYLE,
-                0,
-                WS_EX_TOOLWINDOW,
-                self.dpi.get() as u32,
-            );
+            AdjustWindowRectExForDpi(&mut frame, STYLE, 0, WS_EX_APPWINDOW, self.dpi.get() as u32);
             let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
             let (x, y) = if center {
                 (

@@ -85,6 +85,15 @@ enum Input {
     Voice(Option<crate::synth::Language>),
 }
 
+impl Input {
+    fn locale(self) -> Option<crate::synth::Language> {
+        match self {
+            Self::Typed => None,
+            Self::Voice(language) => language,
+        }
+    }
+}
+
 enum Review {
     Navigation,
     Question(String, chat::Consent, Input),
@@ -240,7 +249,6 @@ impl Host {
         // Release verified file leases before the user updates a model.
         self.speaker = reply::Speaker::default();
         self.model = LocalModel::Released;
-        self.chat.clear();
         let mut profile = Profile::read()?;
         let original = profile.value.clone();
         if advanced::show(&mut profile.value, &self.dir)? && original != profile.value {
@@ -304,18 +312,19 @@ impl Host {
     }
 
     fn review(&mut self, action: Review, origin: (isize, u32), message: String) -> Reply {
-        self.pending_review = Some((Instant::now(), origin, action));
-        Reply::ReviewNavigation(message)
+        let until = Instant::now() + Duration::from_secs(60);
+        self.pending_review = Some((until, origin, action));
+        Reply::ReviewNavigation(message, until)
     }
 
     fn approve(&mut self, origin: (isize, u32), stop: &AtomicBool) -> Result<Reply, String> {
         const CHANGED: &str = "The preview expired or the app changed. Ask again.";
-        let (when, expected, review) = self.pending_review.take().ok_or(CHANGED)?;
+        let (until, expected, review) = self.pending_review.take().ok_or(CHANGED)?;
         let Some(target) = catalog::foreground().filter(|t| (t.window, t.pid) == origin) else {
             return Err(CHANGED.into());
         };
         if origin != expected
-            || when.elapsed() > Duration::from_secs(60)
+            || Instant::now() >= until
             || stop.load(Ordering::Acquire)
             || Profile::read()?.key() != self.prefs.profile_key
         {
@@ -343,18 +352,18 @@ impl Host {
                     navigation::clear();
                     return Err(CHANGED.into());
                 };
-                let result = navigation::approve(origin, helper, stop)?;
+                let model = self.model.get(&self.dir, self.prefs.anonymous);
+                let result = navigation::approve(origin, helper, model, stop)?;
                 Ok(self.navigation_reply(result, origin))
             }
         }
     }
 
     fn navigation_reply(&mut self, reply: Reply, origin: (isize, u32)) -> Reply {
-        if let Reply::ReviewNavigation(message) = reply {
-            self.review(Review::Navigation, origin, message)
-        } else {
-            reply
+        if let Reply::ReviewNavigation(_, until) = &reply {
+            self.pending_review = Some((*until, origin, Review::Navigation));
         }
+        reply
     }
 
     fn question(
@@ -388,12 +397,15 @@ impl Host {
         }
     }
 
-    fn suggest(&mut self, text: &str, cancel: &AtomicBool) -> Option<String> {
+    fn suggest(&mut self, text: &str, input: Input, cancel: &AtomicBool) -> Option<String> {
         if !app_purpose(text) {
             return None;
         }
         let client = self.model.get(&self.dir, self.prefs.anonymous)?;
-        let id = self.catalog.suggest_role(client, text, cancel).ok()??;
+        let id = self
+            .catalog
+            .suggest_role(client, text, input.locale(), cancel)
+            .ok()??;
         let app = self.catalog.resolve(&id)?;
         // Never parse a model label or observed Start menu name as a command. Only propose
         // a known role, and make sure that exact command resolves to the same app.
@@ -549,6 +561,11 @@ impl Host {
             };
             return Ok(Reply::Done(format!("{prompt}\n{}", choices.join(" · "))));
         }
+        if let Some(question) = natural::provider_question(text, &self.prefs.provider_name)? {
+            return self.question(&question, binding, input, stop, None)?.ok_or_else(|| {
+                "I couldn’t share this question. Rephrase it without private details or actions.".into()
+            });
+        }
         if messages::matches(text) {
             self.chat.clear();
             if let Some(edit) = messages::suggest(text, binding, &self.prefs, stop) {
@@ -566,6 +583,11 @@ impl Host {
         }
         let normalized = natural::normalize(text);
         let text = normalized.as_str();
+        if crate::questions::guide_request(text) {
+            return self.question(text, binding, input, stop, None)?.ok_or_else(|| {
+                "I couldn’t find a guide locally. Check the active window and your provider settings.".into()
+            });
+        }
         if calculator::matches(text) {
             self.chat.clear();
             return calculator::run(
@@ -577,7 +599,26 @@ impl Host {
             )
             .map(Reply::Done);
         }
-        let steps = plan::parse(text).unwrap_or_default();
+        // Only an ambiguous bare hostname can be both a site and an app.
+        // Consult the startup scan once before deciding to open a browser.
+        let mut ready = true;
+        let steps = plan::parse_with_catalog(text, |label| {
+            if ready && let Some(pending) = &self.pending {
+                match pending.recv_timeout(Duration::from_millis(600)) {
+                    Ok(snapshot) => {
+                        self.catalog = snapshot;
+                        self.pending = None;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => self.pending = None,
+                    Err(mpsc::RecvTimeoutError::Timeout) => ready = false,
+                }
+            }
+            self.catalog.has_direct_name(label)
+        })
+        .unwrap_or_default();
+        if !ready {
+            return Err("Still checking installed apps. Try again or specify a browser.".into());
+        }
         let mut actions = workflow::resolve(&steps, &self.catalog, &self.prefs);
         // Only these commands could become valid when the Start menu scan finishes.
         // Questions and incomplete plans never have to wait for an app index.
@@ -620,7 +661,7 @@ impl Host {
                 )
                 .map(Reply::Done);
         }
-        if let Some(proposal) = self.suggest(text, stop) {
+        if let Some(proposal) = self.suggest(text, input, stop) {
             self.chat.clear();
             return Ok(Reply::Suggest(proposal));
         }
@@ -654,6 +695,7 @@ impl Host {
                 executor::Executor::for_request(&mut self.helper, &self.dir, EXECUTOR)?,
                 self.model.get(&self.dir, self.prefs.anonymous),
                 &self.prefs,
+                input.locale(),
                 stop,
             )?;
             return Ok(self.navigation_reply(result, binding));
@@ -689,7 +731,7 @@ impl Host {
         pack: voice::Pack,
         hints: voice::Hints,
     ) -> Result<Reply, String> {
-        let stream = voice::Continuous::start(pack, hints)?;
+        let stream = voice::Continuous::start(pack, hints, signals.cancel.clone())?;
         let gate = stream.gate();
         *signals.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
         self.speaker.gate = Some(gate.clone());
@@ -801,7 +843,7 @@ impl Host {
 struct Signals {
     gate: std::sync::Mutex<Option<voice::Gate>>,
     stop: AtomicBool,
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
 }
 
 fn desktop(dir: PathBuf) -> Result<(), String> {
@@ -851,34 +893,35 @@ fn desktop(dir: PathBuf) -> Result<(), String> {
             let review = host
                 .pending_review
                 .as_ref()
-                .map(|(time, _, _)| Duration::from_secs(60).saturating_sub(time.elapsed()));
-            let job =
-                if let Some(left) = [host.chat.expires_in(), review, mail::expires_in()]
-                    .into_iter()
-                    .flatten()
-                    .min()
-                {
-                    match jobs.recv_timeout(left) {
-                        Ok(job) => Some(job),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if host.chat.expires_in().is_some_and(|d| d.is_zero()) {
-                                host.chat.clear();
-                            }
-                            if mail::expires_in().is_some_and(|d| d.is_zero()) {
-                                mail::clear();
-                            }
-                            if host.pending_review.as_ref().is_some_and(|(time, _, _)| {
-                                time.elapsed() >= Duration::from_secs(60)
-                            }) {
-                                host.clear_pending();
-                            }
-                            continue;
+                .map(|(until, _, _)| until.saturating_duration_since(Instant::now()));
+            let job = if let Some(left) = [host.chat.expires_in(), review, mail::expires_in()]
+                .into_iter()
+                .flatten()
+                .min()
+            {
+                match jobs.recv_timeout(left) {
+                    Ok(job) => Some(job),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if host.chat.expires_in().is_some_and(|d| d.is_zero()) {
+                            host.chat.clear();
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                        if mail::expires_in().is_some_and(|d| d.is_zero()) {
+                            mail::clear();
+                        }
+                        if host
+                            .pending_review
+                            .as_ref()
+                            .is_some_and(|(until, _, _)| Instant::now() >= *until)
+                        {
+                            host.clear_pending();
+                        }
+                        continue;
                     }
-                } else {
-                    jobs.recv().ok()
-                };
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                }
+            } else {
+                jobs.recv().ok()
+            };
             let Some((request, signals)) = job else { break };
             host.speaker.stop();
             if matches!(request, Request::StopReply) {

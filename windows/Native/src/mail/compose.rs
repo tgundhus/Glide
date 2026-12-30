@@ -1,9 +1,9 @@
 //! A pending draft belongs to this workflow, foreground and profile only.
 //! Consume it before opening any website so an uncertain effect cannot replay.
-use super::{CHANGED, Origin, Run, browser, catalog, navigation, polite, screen, valid_address};
+use super::{CHANGED, Origin, Run, browser, navigation, polite, valid_address};
 use serde_json::json;
 use std::{
-    sync::{Mutex, atomic::Ordering},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -187,23 +187,7 @@ pub(super) fn handle(run: &mut Run<'_>, text: &str) -> Result<String, String> {
     };
     let complete = !draft.to.is_empty() && !draft.body.is_empty();
     if complete && (open || send) {
-        let target = run.destination(&navigation::Plan::default())?;
-        let url = target.compose(&draft.to, &draft.body);
-        run.website(&url)?;
-        if send && run.prefs.context && press_once(run, &url, &draft)? {
-            return Ok(if run.no {
-                "Trykket Send. Levering er ikke bekreftet."
-            } else {
-                "Pressed Send. Delivery is unverified."
-            }
-            .into());
-        }
-        return Ok(if run.no {
-            "Åpner utkastet i nettleseren. Glide har ikke trykket Send. Kontroller konto og mottaker først."
-        } else {
-            "Opening the draft in your browser. Glide hasn’t pressed Send. Check the account and recipient first."
-        }
-        .into());
+        return finish(run, draft, send);
     }
     let prompt = match (run.no, draft.body.is_empty(), draft.to.is_empty()) {
         (true, true, _) => "Si «skriv» og teksten.",
@@ -221,6 +205,11 @@ pub(super) fn handle(run: &mut Run<'_>, text: &str) -> Result<String, String> {
         summary.push_str(&format!("“{}”\n", draft.body));
     }
     summary.push_str(prompt);
+    keep(run, draft)?;
+    Ok(summary)
+}
+
+fn keep(run: &Run<'_>, draft: Draft) -> Result<(), String> {
     run.check()?;
     *PENDING.lock().map_err(|_| CHANGED)? = Some(Pending {
         draft,
@@ -229,50 +218,99 @@ pub(super) fn handle(run: &mut Run<'_>, text: &str) -> Result<String, String> {
         profile: run.prefs.profile_key.clone(),
         no: run.no,
     });
-    Ok(summary)
+    Ok(())
 }
 
-fn press_once(run: &mut Run<'_>, url: &str, draft: &Draft) -> Result<bool, String> {
-    let deadline = Instant::now() + Duration::from_secs(7);
-    let mut pinned = None;
-    let unchanged = run.profile.guard();
-    let expected = Some((url, draft.to.as_str(), draft.body.as_str()));
-    while Instant::now() < deadline {
-        if run.stop.load(Ordering::Acquire) || !unchanged() {
-            return Ok(false);
-        }
-        std::thread::sleep(Duration::from_millis(180));
-        let Some(t) = catalog::foreground() else {
-            continue;
-        };
-        if pinned.as_ref().is_some_and(|p| p != &t) {
-            return Ok(false);
-        }
-        if browser::evidence(&t, expected).is_none() {
-            continue;
-        }
-        pinned = Some(t.clone());
-        let Ok((label, bounds)) = screen::find_control(t.window, t.pid, "send") else {
-            continue;
-        };
-        if !unchanged() || browser::evidence(&t, expected).is_none() {
-            return Ok(false);
-        }
-        let receipt = run.helper.execute(
-            json!({"preview":{"window":t.window,"pid":t.pid,"label":label,"bounds":bounds}}),
-            run.stop,
-        )?;
-        let preview = receipt["seq"].as_u64().ok_or("Missing preview.")?;
-        if browser::evidence(&t, expected).is_none() || !unchanged() {
-            return Ok(false);
-        }
-        run.helper.execute(
-            json!({"click":{"window":t.window,"pid":t.pid,"preview":preview}}),
-            run.stop,
-        )?;
-        return Ok(true);
+fn finish(run: &mut Run<'_>, draft: Draft, send: bool) -> Result<String, String> {
+    let local = |reason: &str| format!("{reason}\n{}\n“{}”", draft.to, draft.body);
+    let unavailable = if run.no {
+        "Utkastet er her i Glide. Velg en lagret nettkonto og slå på vindusgjenkjenning for å bruke e-post."
+    } else {
+        "Your draft is here in Glide. Choose a saved web mailbox and enable window recognition to use email."
+    };
+    let Some((service, sender)) = run
+        .destination(&navigation::Plan::default())
+        .ok()
+        .and_then(|target| {
+            target
+                .sender()
+                .map(|(service, sender)| (service, sender.to_owned()))
+        })
+        .filter(|_| run.prefs.context)
+    else {
+        let summary = local(unavailable);
+        keep(run, draft)?;
+        return Ok(summary);
+    };
+    let url = service.compose(&sender);
+    let before = browser::before(run);
+    // No draft text leaves this process until the empty compose page is open.
+    // The helper must independently verify From and both empty editors before writing.
+    if run.website(&url).is_err() {
+        let summary = local(if run.no {
+            "Kunne ikke åpne e-postvinduet. Utkastet er her i Glide."
+        } else {
+            "I couldn’t open the compose window. Your draft is here in Glide."
+        });
+        keep(run, draft)?;
+        return Ok(summary);
     }
-    Ok(false)
+    let origin = browser::await_view(run, &url, browser::View::Compose, before.as_deref());
+    let Ok((window, pid)) = origin else {
+        if run.stop.load(std::sync::atomic::Ordering::Acquire) || !(run.profile.guard())() {
+            return Err(CHANGED.into());
+        }
+        return Ok(local(if run.no {
+            "Fant ikke et bekreftet e-postvindu. Ingenting ble sendt."
+        } else {
+            "I couldn’t verify the compose window. Nothing was sent."
+        }));
+    };
+    run.origin = (window, pid);
+    run.check()?;
+    let receipt = run.helper.execute(
+        json!({"mail_draft":{
+            "window":window,"pid":pid,"service":service,"sender":sender,
+            "recipient":draft.to,"body":draft.body,"for_send":send
+        }}),
+        run.stop,
+    );
+    let Ok(receipt) = receipt else {
+        run.check()?;
+        return Ok(local(if run.no {
+            "Kunne ikke bekrefte avsender og utkast. Sjekk e-postvinduet. Ingenting ble sendt."
+        } else {
+            "I couldn’t verify the sender and draft. Check the compose window. Nothing was sent."
+        }));
+    };
+    if !send {
+        return Ok(if run.no {
+            "Utkastet er klart. Ingenting ble sendt."
+        } else {
+            "Draft ready. Nothing was sent."
+        }
+        .into());
+    }
+    run.check()?;
+    let draft_id = receipt["seq"].as_u64().ok_or(CHANGED)?;
+    run.helper
+        .execute(
+            json!({"mail_send":{"window":window,"pid":pid,"draft":draft_id}}),
+            run.stop,
+        )
+        .map_err(|_| {
+            if run.no {
+                "Sjekk utkast og sendte e-poster før du prøver igjen."
+            } else {
+                "Check Drafts and Sent before trying again."
+            }
+        })?;
+    Ok(if run.no {
+        "Trykket Send. Levering er ikke bekreftet."
+    } else {
+        "Pressed Send. Delivery is unverified."
+    }
+    .into())
 }
 
 #[cfg(test)]

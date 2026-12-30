@@ -99,20 +99,54 @@ fn lead(text: &str) -> &str {
     courtesy(text)
 }
 
-fn explicit_question(text: &str) -> Option<String> {
-    let question = re!(
-        r"^(ask|spør) (?:claude|chat ?gpt|gpt|codex|gemini|the ai|the assistant|ai|assistenten)",
-        r"(?: (to tell me|to explain|about|om))?,? +(.+)$"
-    )
-    .captures(text)?;
-    let body = question[3].trim();
+// Match the explicit destination before removing it from the submitted text.
+// A named request must never become a message or fall through to another provider.
+pub fn provider_question(text: &str, selected: &str) -> Result<Option<String>, String> {
+    if !re!(r"\b(?:ask|spør(?:re)?)\b").is_match(text) {
+        return Ok(None);
+    }
+    let request = lead(text.trim()).trim_end_matches(['.', '!', '?', ' ']);
+    let Some(prefix) = re!(
+        r"^(ask|spør(?:re)?) +(claude|chat ?gpt|gpt|codex|gemini|openai|openrouter|ollama|lm studio|the ai|the assistant|ai|assistenten)\b"
+    ).captures(request) else {
+        return Ok(None);
+    };
+    let provider = match prefix[2].to_ascii_lowercase().as_str() {
+        "chatgpt" | "chat gpt" | "gpt" | "codex" => "ChatGPT",
+        "claude" => "Claude",
+        "gemini" => "Gemini",
+        "openai" => "OpenAI",
+        "openrouter" => "OpenRouter",
+        "ollama" => "Ollama",
+        "lm studio" => "LM Studio",
+        _ => selected,
+    };
+    if provider.is_empty() {
+        return Err("Choose a provider in Settings to ask a question.".into());
+    }
+    if provider != selected {
+        return Err(format!(
+            "Select {provider} in Settings first. Nothing was shared."
+        ));
+    }
+    let rest = &request[prefix.get(0).unwrap().end()..];
+    if plain(text, 600)
+        && let Some(question) = explicit_question(rest, !prefix[1].eq_ignore_ascii_case("ask"))
+    {
+        return Ok(Some(question));
+    }
+    Err("Ask a single question without private details or actions.".into())
+}
+
+fn explicit_question(rest: &str, norwegian: bool) -> Option<String> {
+    let question = re!(r"^(?: +(to tell me|to explain|about|om))?[, :]+(.+)$").captures(rest)?;
+    let body = question[2].trim();
     if body.len()<4 || body.contains([';',':','!','?','@']) ||
         re!(
             r"\b(?:send|message|dm|call|reply|email|password|passord|secret|token|open|launch|switch|click|press|paste|write|delete|",
             r"pay|buy|install|record|then|sende|melding|ring|skriv|åpne|klikk|trykk|slett|betal|kjøp|deretter)\b"
         ).is_match(body) {return None;}
-    let no = question[1].eq_ignore_ascii_case("spør");
-    let explain = if no { "Forklar" } else { "Explain" };
+    let explain = if norwegian { "Forklar" } else { "Explain" };
     if re!(r"^(?:where is|where['’]s|hvor er)\b").is_match(body) {
         return Some(format!("{explain} {body}?"));
     }
@@ -125,7 +159,7 @@ fn explicit_question(text: &str) -> Option<String> {
         return Some(format!("{body}?"));
     }
     question
-        .get(2)
+        .get(1)
         .filter(|m| !m.as_str().eq_ignore_ascii_case("to tell me"))
         .map(|_| format!("{explain} {body}"))
 }
@@ -232,9 +266,6 @@ pub fn normalize(text: &str) -> String {
     }
     if let Some(note) = note_alias(request) {
         return note;
-    }
-    if let Some(question) = explicit_question(request.trim_end_matches(['.', '!', '?', ' '])) {
-        return question;
     }
     if literal(text)||re!(
         r"(?:^|[ ,;])no\b|\b(?:not|never|don['’]?t|won['’]?t|unless|without|instead|except|if|but|or|ignore|",
@@ -392,14 +423,6 @@ mod tests {
             ("Jeg vil høre på litt musikk.", "Open music player"),
             ("Give me a place to write.", "Open Notepad"),
             ("Hent frem Outlook-vinduet.", "Switch to Outlook-vinduet"),
-            (
-                "Ask Claude how tall Mount Everest is.",
-                "how tall Mount Everest is?",
-            ),
-            (
-                "Spør ChatGPT hvem som skrev Hamlet.",
-                "hvem som skrev Hamlet?",
-            ),
         ] {
             assert_eq!(normalize(spoken), canonical, "{spoken}");
         }
@@ -409,6 +432,54 @@ mod tests {
             "bbc.com"
         );
         assert!(news("I want to read the news, open vg.no.").is_none());
+    }
+
+    #[test]
+    fn explicit_provider_cannot_fall_back_to_another_connection() {
+        for (request, name, expected) in [
+            (
+                "Ask Claude how tall Mount Everest is.",
+                "Claude",
+                "how tall Mount Everest is?",
+            ),
+            (
+                "Spør ChatGPT hvem som skrev Hamlet.",
+                "ChatGPT",
+                "hvem som skrev Hamlet?",
+            ),
+            (
+                "Kan du spørre Gemini om Saturn?",
+                "Gemini",
+                "Forklar Saturn",
+            ),
+            (
+                "Could you ask Codex: what is Rust?",
+                "ChatGPT",
+                "what is Rust?",
+            ),
+            ("Ask OpenAI about Saturn.", "OpenAI", "Explain Saturn"),
+        ] {
+            assert_eq!(
+                provider_question(request, name).unwrap().as_deref(),
+                Some(expected)
+            );
+            for other in ["", "ChatGPT", "Claude", "OpenAI", "Local server"] {
+                if other != name {
+                    assert!(provider_question(request, other).is_err(), "{request}");
+                }
+            }
+        }
+        assert!(provider_question("Ask Claude to send a message", "Claude").is_err());
+        assert_eq!(
+            provider_question("Ask Alex if he can join", "Claude"),
+            Ok(None)
+        );
+        assert_eq!(
+            provider_question("Ask the AI what is Rust?", "Local server")
+                .unwrap()
+                .as_deref(),
+            Some("what is Rust?")
+        );
     }
 
     #[test]

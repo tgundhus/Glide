@@ -63,9 +63,53 @@ pub(super) fn register(hwnd: HWND, id: i32, choices: &[&str]) -> Option<String> 
     None
 }
 
+pub(super) fn notice(
+    bar: &str,
+    bar_active: Option<&str>,
+    voice: &str,
+    voice_active: Option<&str>,
+) -> Option<String> {
+    let mut lines = Vec::new();
+    for (action, saved, default, active) in [
+        ("Command bar", bar, "Ctrl + Space", bar_active),
+        ("Voice", voice, "Ctrl + Shift + Space", voice_active),
+    ] {
+        let wanted = if saved.trim().is_empty() {
+            default
+        } else {
+            saved
+        };
+        match active {
+            Some(key) if parse(wanted) == parse(key) => {}
+            Some(key) => lines.push(format!("{action} shortcut unavailable. Use {key}.")),
+            None => lines.push(format!("{action} shortcut unavailable.")),
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.push("Change shortcuts in Settings → All settings → Shortcuts.".into());
+    Some(lines.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_each_conflict_with_the_registered_fallback_only() {
+        assert_eq!(
+            notice("", Some("Ctrl+Space"), "", Some("Ctrl+Shift+Space")),
+            None
+        );
+        let both = notice("Ctrl+Alt+Q", Some("Ctrl+Space"), "Ctrl+Shift+V", None).unwrap();
+        assert!(both.contains("Use Ctrl+Space."));
+        assert!(both.contains("Voice shortcut unavailable."));
+        assert!(!both.contains("Ctrl+Shift+V"));
+        let voice = notice("", Some("Ctrl+Space"), "", Some("Ctrl+Shift+G")).unwrap();
+        assert!(voice.contains("Ctrl+Shift+G"));
+        assert!(!voice.contains("Command bar"));
+    }
 
     #[test]
     fn accepts_saved_shortcuts_without_stealing_common_keys() {
