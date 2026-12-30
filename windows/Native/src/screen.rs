@@ -254,7 +254,14 @@ pub(crate) fn matches_label(requested: &str, name: &str) -> bool {
         })
 }
 
-fn resolve(view: &View, label: &str, click: bool) -> Read<(String, [i32; 4])> {
+#[derive(PartialEq, Eq)]
+pub(crate) struct Control {
+    pub name: String,
+    pub bounds: [i32; 4],
+    pub id: String,
+}
+
+fn resolve(view: &View, label: &str, click: bool, identity: bool) -> Read<Option<Control>> {
     let client = &view.client;
     // SAFETY: All conditions, cache properties and COM interfaces are local to
     // this MTA. Only read a candidate's Name, never its Value or text pattern.
@@ -292,6 +299,9 @@ fn resolve(view: &View, label: &str, click: bool) -> Read<(String, [i32; 4])> {
         ] {
             cache.AddProperty(property)?;
         }
+        if identity {
+            cache.AddProperty(UIA_RuntimeIdPropertyId)?;
+        }
         if click {
             cache.AddPattern(UIA_InvokePatternId)?;
         }
@@ -299,7 +309,7 @@ fn resolve(view: &View, label: &str, click: bool) -> Read<(String, [i32; 4])> {
             .root
             .FindAllBuildCache(TreeScope_Descendants, &filter, &cache)?;
         let count = controls.Length()?;
-        require((1..=128).contains(&count))?;
+        require((0..=128).contains(&count))?;
         let mut class = [0u16; 64];
         let n = GetClassNameW(view.hwnd, &mut class) as usize;
         let framed = class[..n]
@@ -329,10 +339,36 @@ fn resolve(view: &View, label: &str, click: bool) -> Read<(String, [i32; 4])> {
             if click {
                 let _: IUIAutomationInvokePattern = item.GetCachedPatternAs(UIA_InvokePatternId)?;
             }
-            found = Some((name, [r.left, r.top, r.right, r.bottom]));
+            found = Some(Control {
+                name,
+                bounds: [r.left, r.top, r.right, r.bottom],
+                id: if identity {
+                    crate::navigation::runtime_id(&item)?
+                } else {
+                    String::new()
+                },
+            });
         }
-        found.ok_or_else(|| E_FAIL.into())
+        Ok(found)
     }
+}
+
+/// Only a successful search with no matching visible control means absence.
+/// Ambiguity or an unreadable control must never count as a transition.
+pub(crate) fn observe_control(
+    window: isize,
+    pid: u32,
+    label: &str,
+    click: bool,
+    timeout: u64,
+) -> Result<Option<Control>, String> {
+    if !valid_label(label) {
+        return Err("Name one visible control.".into());
+    }
+    let label = label.to_owned();
+    observe(window, pid, timeout, move |view| {
+        resolve(view, &label, click, true)
+    })
 }
 
 /// Exact UIA name and [left, top, right, bottom] for the executor's preview.
@@ -341,7 +377,10 @@ pub fn find_control(window: isize, pid: u32, label: &str) -> Result<(String, [i3
         return Err("Name one visible control.".into());
     }
     let label = label.to_owned();
-    observe(window, pid, 1100, move |view| resolve(view, &label, true))
+    observe(window, pid, 1100, move |view| {
+        let control = resolve(view, &label, true, false)?.ok_or(E_FAIL)?;
+        Ok((control.name, control.bounds))
+    })
 }
 
 /// Visible [left, top, right, bottom] in virtual desktop coordinates, including negative origins.
@@ -351,7 +390,7 @@ pub fn find(window: isize, pid: u32, label: &str) -> Result<[i32; 4], String> {
     }
     let label = label.to_owned();
     observe(window, pid, 1100, move |view| {
-        resolve(view, &label, false).map(|(_, rect)| rect)
+        Ok(resolve(view, &label, false, false)?.ok_or(E_FAIL)?.bounds)
     })
 }
 

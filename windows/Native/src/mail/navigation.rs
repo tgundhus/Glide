@@ -399,6 +399,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn explicit_outlook_calendar_queries_keep_the_local_destination() {
+        for phrase in ["Sjekk kalenderen i Outlook", "Check my calendar in Outlook"] {
+            let plan = parse(phrase).unwrap();
+            assert_eq!(plan.provider, Some("Outlook"));
+            assert_eq!(plan.views, ["calendar"]);
+            assert!(plan.named.is_none());
+        }
+    }
+
+    #[test]
     fn browser_views_bind_the_same_account_and_date_before_launch() {
         let plan = parse("Open my email and check my calendar for today").unwrap();
         let date = (2026, 12, 31);

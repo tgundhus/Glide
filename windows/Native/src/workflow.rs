@@ -14,6 +14,8 @@ use std::{
 };
 
 mod browser;
+mod control;
+mod report;
 
 const CHANGED: &str = "The active window changed. I stopped here.";
 const CANCELLED: &str = "Stopped.";
@@ -83,6 +85,10 @@ pub fn resolve(steps: &[Step], apps: &Catalog, prefs: &crate::Prefs) -> Option<V
             && matches!(result.last(), Some(Action::Site(_)))
             && !matches!(action, Action::Site(_) | Action::App(..) | Action::View(..))
         {
+            return None;
+        }
+        // A scroll has no named destination we can check after Invoke.
+        if matches!(result.last(), Some(Action::Click(_))) && matches!(action, Action::Browser(_)) {
             return None;
         }
         result.push(action);
@@ -175,12 +181,26 @@ pub(crate) fn open(
 
 pub fn run(
     plan: Vec<Action>,
-    mut current: (isize, u32),
+    current: (isize, u32),
     apps: &Catalog,
     executor: &mut Executor,
     stop: &AtomicBool,
 ) -> Result<String, String> {
+    let mut report = report::Report::default();
+    let outcome = execute(plan, current, apps, executor, stop, &mut report);
+    report.finish(outcome, stop)
+}
+
+fn execute(
+    plan: Vec<Action>,
+    mut current: (isize, u32),
+    apps: &Catalog,
+    executor: &mut Executor,
+    stop: &AtomicBool,
+    report: &mut report::Report,
+) -> Result<String, String> {
     let mut result = String::new();
+    let mut expected: Option<screen::Control> = None;
     let mut plan = plan.into_iter().peekable();
     while let Some(action) = plan.next() {
         cancelled(stop)?;
@@ -194,7 +214,7 @@ pub fn run(
                 send(json!({"website":{"address":address}}))?;
                 let target = wait_for(|t| Ok(catalog::browser(t)), stop)?;
                 current = (target.window, target.pid);
-                result = "Opened the browser. Page load unverified.".into();
+                result = report.browser();
             }
             Action::App(app, focus) => {
                 let t = open(&app, focus.as_ref(), current, apps, executor, stop)?;
@@ -208,25 +228,18 @@ pub fn run(
                 executor.execute(json!({"outlook_navigate":navigate}), stop)?;
                 live(current)?;
                 executor.execute(json!({"outlook_check":navigate}), stop)?;
-                result = match view {
-                    "tomorrow" => screen::read_tomorrow(t.window, t.pid)
-                        .ok()
-                        .filter(|v| !v.is_empty())
-                        .map(|v| v.join("\n"))
-                        .unwrap_or_else(|| {
-                            "Tomorrow is selected. I couldn’t verify the appointment count.".into()
-                        }),
-                    "today" => screen::read_agenda(t.window, t.pid)
-                        .ok()
-                        .filter(|v| !v.is_empty())
-                        .map(|v| v.join("\n"))
-                        .unwrap_or_else(|| {
-                            "Today is open. I couldn’t verify the number of appointments.".into()
-                        }),
-                    "calendar" => "Calendar".into(),
-                    _ => "Inbox".into(),
+                let observed = match view {
+                    "tomorrow" => Some(screen::read_tomorrow(t.window, t.pid)),
+                    "today" => Some(screen::read_agenda(t.window, t.pid)),
+                    _ => None,
                 };
                 live(current)?;
+                cancelled(stop)?;
+                result = match observed {
+                    Some(rows) => report.agenda(view, rows),
+                    None if view == "calendar" => "Calendar".into(),
+                    None => "Inbox".into(),
+                };
             }
             Action::Note(text) => {
                 let t = live(current)?;
@@ -243,7 +256,12 @@ pub fn run(
             }
             Action::Point(label) => {
                 let t = live(current)?;
-                let [left, top, right, bottom] = screen::find(t.window, t.pid, &label)?;
+                let [left, top, right, bottom] = if let Some(proof) = expected.take() {
+                    control::recheck(&t, &label, false, &proof)?;
+                    proof.bounds
+                } else {
+                    screen::find(t.window, t.pid, &label)?
+                };
                 live(current)?;
                 cancelled(stop)?;
                 pointer::point(left.midpoint(right), top.midpoint(bottom));
@@ -252,7 +270,10 @@ pub fn run(
             }
             Action::Click(label) => {
                 let t = live(current)?;
-                let (name, bounds) = screen::find_control(t.window, t.pid, &label)?;
+                let (name, bounds) = match &expected {
+                    Some(proof) => (proof.name.clone(), proof.bounds),
+                    None => screen::find_control(t.window, t.pid, &label)?,
+                };
                 if plan::review(&name) {
                     return Err("Review this control before using it.".into());
                 }
@@ -261,7 +282,15 @@ pub fn run(
                 )?;
                 let preview = receipt["seq"].as_u64().ok_or("Missing preview.")?;
                 live(current)?;
-                send(json!({"click":{"window":t.window,"pid":t.pid,"preview":preview}}))?;
+                expected = control::run(&t, plan.peek(), stop, || {
+                    if let Some(proof) = &expected {
+                        control::recheck(&t, &label, true, proof)?;
+                    }
+                    live(current)?;
+                    cancelled(stop)?;
+                    send(json!({"click":{"window":t.window,"pid":t.pid,"preview":preview}}))
+                        .map(drop)
+                })?;
                 result = format!("Pressed {label}.");
             }
         }
