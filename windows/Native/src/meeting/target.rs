@@ -37,6 +37,21 @@ pub(super) struct Target {
     process: OwnedHandle,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Binding {
+    Verified,
+    Missing,
+    Changed,
+}
+
+fn binding(renderer: u32, leave: &[i32], observed: Option<(u32, Vec<i32>)>) -> Binding {
+    match observed {
+        Some((pid, id)) if pid == renderer && id == leave => Binding::Verified,
+        Some(_) => Binding::Changed,
+        None => Binding::Missing,
+    }
+}
+
 fn owner(window: HWND) -> Option<u32> {
     let mut pid = 0;
     // SAFETY: The OS validates the borrowed HWND, and writes a local process ID.
@@ -218,21 +233,28 @@ impl Target {
     }
 
     // While recording, look only at the pinned call. A minimized toolbar may be offscreen.
-    pub(super) fn valid(&self) -> bool {
+    pub(super) fn check(&self) -> Binding {
         let deadline = Instant::now() + LIMIT;
         let window = HWND(self.window as _);
         // SAFETY: IsIconic validates the borrowed HWND. Ownership is checked before and after UIA.
         let minimized = unsafe { IsIconic(window).as_bool() };
-        self.bound(minimized)
-            && automation()
-                .and_then(|client| inspect(&client, window, self.pid, self.app, minimized))
-                .is_ok_and(|pair| {
-                    pair.is_some_and(|(renderer, leave)| {
-                        renderer == self.renderer && leave == self.leave
-                    })
-                })
-            && Instant::now() < deadline
-            && self.bound(minimized)
+        if !self.bound(minimized) {
+            return Binding::Missing;
+        }
+        let observed = automation()
+            .and_then(|client| inspect(&client, window, self.pid, self.app, minimized))
+            .ok()
+            .flatten();
+        match binding(self.renderer, &self.leave, observed) {
+            Binding::Verified if Instant::now() >= deadline || !self.bound(minimized) => {
+                Binding::Missing
+            }
+            state => state,
+        }
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        self.check() == Binding::Verified
     }
 }
 
@@ -402,6 +424,15 @@ fn inspect(
 mod tests {
     use super::*;
     use windows::Win32::System::Variant::InitVariantFromInt32Array;
+
+    #[test]
+    fn a_different_call_is_not_a_temporary_toolbar_redraw() {
+        let check = |pair| binding(45, &[1, 2], pair);
+        assert_eq!(check(None), Binding::Missing);
+        assert_eq!(check(Some((45, vec![1, 2]))), Binding::Verified);
+        assert_eq!(check(Some((46, vec![1, 2]))), Binding::Changed);
+        assert_eq!(check(Some((45, vec![1, 3]))), Binding::Changed);
+    }
 
     #[test]
     fn process_exit_or_window_reassignment_ends_the_binding() {

@@ -18,7 +18,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use target::Target;
+use target::{Binding, Target};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
 struct Apartment;
@@ -57,6 +57,7 @@ struct Job {
     quit: AtomicBool,
     cancel_text: Arc<AtomicBool>,
     recording: AtomicBool,
+    text_pending: AtomicBool,
     busy: AtomicBool,
     status: Mutex<String>,
     no: bool,
@@ -70,6 +71,7 @@ impl Job {
             quit: AtomicBool::new(false),
             cancel_text: Arc::new(AtomicBool::new(false)),
             recording: AtomicBool::new(false),
+            text_pending: AtomicBool::new(false),
             busy: AtomicBool::new(true),
             status: Mutex::new(tr(no, "Checking the call…", "Sjekker samtalen…")),
             no,
@@ -89,6 +91,13 @@ impl Job {
         self.anonymous.store(true, Ordering::Release);
         self.cancel_text.store(true, Ordering::Release);
         self.quit.store(true, Ordering::Release);
+    }
+    fn cancel_transcription(&self) -> bool {
+        if !is_set(&self.text_pending) {
+            return false;
+        }
+        self.cancel_text.store(true, Ordering::Release);
+        true
     }
 }
 
@@ -153,12 +162,11 @@ impl Assistant {
             ),
             Action::Status => Ok(self.job.as_ref().map_or_else(none, |j| j.message())),
             Action::CancelText => Ok(
-                if let Some(job) = self
+                if self
                     .job
                     .as_ref()
-                    .filter(|j| is_set(&j.busy) && !is_set(&j.recording))
+                    .is_some_and(|job| job.cancel_transcription())
                 {
-                    job.cancel_text.store(true, Ordering::Release);
                     tr(no, "Cancelling transcription…", "Avbryter transkribering…")
                 } else {
                     tr(
@@ -305,30 +313,45 @@ impl Drop for Done {
     fn drop(&mut self) {
         self.0.stop.store(true, Ordering::Release);
         self.0.recording.store(false, Ordering::Release);
+        self.0.text_pending.store(false, Ordering::Release);
         self.0.busy.store(false, Ordering::Release);
     }
 }
 
+// Allow one missing toolbar sample during a redraw. Only the original verified
+// call renews the watchdog. A positive identity change ends capture immediately.
+fn heartbeat(missing: &mut bool, binding: Binding) -> Result<bool, ()> {
+    match binding {
+        Binding::Verified => *missing = false,
+        Binding::Missing if !*missing => *missing = true,
+        _ => return Err(()),
+    }
+    Ok(!*missing)
+}
+
 // A blocking accessibility provider must never stall stop or packet handling.
-// Two missing samples allow a toolbar redraw, but never bind a new call.
-fn monitor(source: Arc<Target>, stop: Arc<AtomicBool>) -> Result<mpsc::Receiver<Instant>, ()> {
+fn monitor(source: Arc<Target>, job: &Job) -> Result<mpsc::Receiver<Instant>, ()> {
     let (tx, rx) = mpsc::sync_channel(1);
+    let stop = job.stop.clone();
+    let anonymous = job.anonymous.clone();
     thread::Builder::new()
         .name("meeting-watch".into())
         .spawn(move || {
             let Ok(_mta) = Apartment::new() else { return };
-            let mut misses = 0;
+            let mut missing = false;
             while !is_set(&stop) {
                 thread::sleep(Duration::from_secs(1));
                 if is_set(&stop) {
                     return;
                 }
-                if source.valid() {
-                    misses = 0;
-                } else {
-                    misses += 1;
-                }
-                if misses >= 2 || tx.try_send(Instant::now()).is_err() {
+                let state = source.check();
+                let Ok(verified) = heartbeat(&mut missing, state) else {
+                    if state == Binding::Changed {
+                        anonymous.store(true, Ordering::Release);
+                    }
+                    return;
+                };
+                if verified && tx.try_send(Instant::now()).is_err() {
                     return;
                 }
             }
@@ -352,7 +375,7 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
         return Err(());
     }
     let tracks = tracks::Tracks::open(&folder.path)?;
-    let live = monitor(source.clone(), job.stop.clone())?;
+    let live = monitor(source.clone(), job)?;
     if !source.owns_window() || !panel.healthy() {
         return Err(());
     }
@@ -374,7 +397,11 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
             started,
             job.stop.clone(),
             job.anonymous.clone(),
-            move || checked.valid(),
+            move || match checked.check() {
+                Binding::Verified => Ok(true),
+                Binding::Missing => Ok(false),
+                Binding::Changed => Err(()),
+            },
         ))
     } else {
         None
@@ -411,6 +438,7 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
     job.stop.store(true, Ordering::Release);
     let end = streams.elapsed_frames(started);
     drop(streams);
+    job.text_pending.store(plan.text, Ordering::Release);
     job.recording.store(false, Ordering::Release);
     drop(panel);
     job.update(tr(no, "Saving audio…", "Lagrer lyd…"));
@@ -452,6 +480,7 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
                 ));
             },
         );
+        job.text_pending.store(false, Ordering::Release);
         drop(progress);
         match result {
             Ok(report) => {
@@ -481,6 +510,8 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
                 )
             }
         }
+    } else {
+        job.text_pending.store(false, Ordering::Release);
     }
     if !warning.is_empty() {
         status.push(' ');
@@ -504,6 +535,30 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_verified_call_renews_the_watchdog() {
+        let mut missed = false;
+        assert_eq!(heartbeat(&mut missed, Binding::Missing), Ok(false));
+        assert_eq!(heartbeat(&mut missed, Binding::Verified), Ok(true));
+        assert_eq!(heartbeat(&mut missed, Binding::Missing), Ok(false));
+        assert!(heartbeat(&mut missed, Binding::Missing).is_err());
+        assert!(heartbeat(&mut false, Binding::Changed).is_err());
+    }
+
+    #[test]
+    fn cancellation_is_idempotent_and_only_applies_to_pending_text() {
+        let job = Job::new(false, false);
+        assert!(!job.cancel_transcription());
+        assert!(!is_set(&job.cancel_text));
+        job.text_pending.store(true, Ordering::Release);
+        assert!(job.cancel_transcription());
+        assert!(is_set(&job.cancel_text));
+        assert!(job.cancel_transcription());
+        job.text_pending.store(false, Ordering::Release);
+        assert!(!job.cancel_transcription());
+        assert!(!is_set(&job.stop));
+    }
 
     #[test]
     fn anonymity_latches_for_current_call_without_stopping_audio() {

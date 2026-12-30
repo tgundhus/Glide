@@ -13,7 +13,7 @@ pub(super) enum Action {
 
 pub(super) fn parse(text: &str) -> Option<(Action, bool)> {
     static TERMS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:record\w*|transcri\w*|ta opp|tar (?:du|glide) opp|(?:møte)?opptak\w*|transkri\w*)\b").unwrap()
+        Regex::new(r"(?i)\b(?:record\w*|transcri\w*|ta\s+opp|tar\s+(?:du|glide)\s+(?:fortsatt\s+)?opp|(?:møte)?opptak\w*|transkri\w*)\b").unwrap()
     });
     if !TERMS.is_match(text) {
         return None;
@@ -24,21 +24,38 @@ pub(super) fn parse(text: &str) -> Option<(Action, bool)> {
     static SUFFIX: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?:,? please| for me| now| nå| for meg|,? takk)$").unwrap());
     static NO: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:ta opp|tar (?:du|glide) opp|(?:møte)?opptak\w*|transkri\w*)\b").unwrap()
+        Regex::new(
+            r"\b(?:ta opp|tar (?:du|glide) (?:fortsatt )?opp|(?:møte)?opptak\w*|transkri\w*)\b",
+        )
+        .unwrap()
     });
     static STOP: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:stop (?:the |my |this )?(?:(?:meeting|call|huddle) )?recording(?: (?:this |the |my )?(?:meeting|call|huddle))?|(?:stopp|avslutt)e? (?:opptak(?:et)?|møteopptaket)(?: av møtet)?)$").unwrap()
+        Regex::new(concat!(
+            r"^(?:stop (?:the |my |this )?(?:(?:meeting|call|huddle) )?recording(?: (?:this |the |my )?(?:meeting|call|huddle))?",
+            r"|(?:stopp|avslutt)e? (?:møte)?opptak(?:et)?(?: av (?:møtet|samtalen))?",
+            r"|(?:stoppe? å|slutte? å|slutte? med å) ta opp(?: møtet| samtalen)?)$",
+        )).unwrap()
     });
     static STATUS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:(?:are you|is glide) recording(?: (?:my |the |this )?(?:meeting|call))?|tar (?:du|glide) opp(?: møtet)?|opptaksstatus|recording status)$").unwrap()
+        Regex::new(r"^(?:(?:are you|is glide) (?:still )?recording(?: (?:my |the |this )?(?:meeting|call))?|tar (?:du|glide) (?:fortsatt )?opp(?: møtet| samtalen)?(?: fortsatt)?|opptaksstatus|recording status)$").unwrap()
+    });
+    static CANCEL_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(?:cancel|stop) (?:the )?(?:meeting )?transcription|stop transcribing",
+            r"|(?:avbryte?|stoppe?) (?:transkribering(?:en|a)?|transkripsjon(?:en)?)",
+            r"|(?:stoppe?|slutte?) å transkribere)$",
+        ))
+        .unwrap()
     });
     static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"^(?:do |don't |don’t |do not |ikke )?(?:starte? |stop |stoppe? |avslutte? )?",
             r"(?:record(?:ing)?|transcri\w*|ta opp|(?:møte)?opptak\w*|transkri\w*)\b",
-            r"|^(?:show|open|summari[sz]e|vis|åpne|oppsummer)\b.*\b",
-            r"(?:meeting|call|huddle|møte\w*|samtale\w*)\b.*\b(?:recording|transcript\w*|opptak\w*|transkri\w*)\b",
-        )).unwrap()
+            r"|^(?:(?:show|open|summari[sz]e|read|vis|åpne|oppsummer|les)\b.*\b",
+            r"|(?:send|share|del) (?:the |my |this )?(?:meeting |call |huddle )?)",
+            r"(?:recordings?|transcripts?|transcription|(?:møte)?opptak\w*|transkri\w*)\b",
+        ))
+        .unwrap()
     });
     static START: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
@@ -60,13 +77,7 @@ pub(super) fn parse(text: &str) -> Option<(Action, bool)> {
         Action::Stop
     } else if STATUS.is_match(&phrase) {
         Action::Status
-    } else if matches!(
-        &*phrase,
-        "cancel transcription"
-            | "stop transcription"
-            | "avbryt transkribering"
-            | "stopp transkribering"
-    ) {
+    } else if CANCEL_TEXT.is_match(&phrase) {
         Action::CancelText
     } else if let Some(m) = START.captures(&phrase) {
         let app = m.name("en").or_else(|| m.name("no"));
@@ -93,6 +104,43 @@ pub(super) fn parse(text: &str) -> Option<(Action, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn natural_stop_and_status_commands_keep_capture_and_transcription_distinct() {
+        for stop in [
+            "Stopp å ta opp møtet!",
+            "Kan du slutte å ta opp nå?",
+            "Avslutt opptaket av samtalen",
+            "Stopp møteopptak",
+        ] {
+            assert_eq!(parse(stop), Some((Action::Stop, true)), "{stop}");
+        }
+        assert_eq!(
+            parse("Tar du   fortsatt opp?"),
+            Some((Action::Status, true))
+        );
+        assert_eq!(
+            parse("Are you still recording?"),
+            Some((Action::Status, false))
+        );
+        for (cancel, no) in [
+            ("Kan du avbryte transkriberingen?", true),
+            ("Stopp transkripsjonen", true),
+            ("Slutt å transkribere", true),
+            ("Cancel the meeting transcription", false),
+            ("Stop transcribing", false),
+        ] {
+            assert_eq!(parse(cancel), Some((Action::CancelText, no)), "{cancel}");
+        }
+        for query in [
+            "Oppsummer transkripsjonen fra møtet",
+            "Del møteopptaket",
+            "Show my transcript",
+            "Send the recording to Sam",
+        ] {
+            assert!(matches!(parse(query), Some((Action::Help, _))), "{query}");
+        }
+    }
+
     #[test]
     fn only_explicit_single_call_requests_can_start() {
         assert_eq!(
@@ -156,6 +204,7 @@ mod tests {
             "Click Recording settings",
             "Open Teams",
             "Write to Sam: here is the meeting transcript",
+            "Send Sam a message: here is the meeting transcript",
         ] {
             assert_eq!(parse(text), None);
         }

@@ -113,6 +113,21 @@ impl Drop for Permit {
     }
 }
 
+// A missing toolbar or roster is an observation gap, never evidence of silence.
+// Check the call again after reading, before a roster cue can influence a name.
+fn verified_sample<T>(
+    mut verify: impl FnMut() -> Result<bool, ()>,
+    read: impl FnOnce() -> Option<T>,
+) -> Result<Option<T>, ()> {
+    if !verify()? {
+        return Ok(None);
+    }
+    let Some(sample) = read() else {
+        return Ok(None);
+    };
+    Ok(verify()?.then_some(sample))
+}
+
 // Never queue behind a stalled UIA provider. Losing a roster sample must
 // not delay call liveness checks, audio capture, or stopping a recording.
 pub fn watch(
@@ -122,7 +137,7 @@ pub fn watch(
     started: Instant,
     stop: Arc<AtomicBool>,
     anonymous: Arc<AtomicBool>,
-    valid: impl Fn() -> bool + Send + 'static,
+    valid: impl Fn() -> Result<bool, ()> + Send + 'static,
 ) -> Evidence {
     let evidence = Evidence {
         cues: Default::default(),
@@ -164,12 +179,16 @@ pub fn watch(
                 let current = || {
                     live() && started.elapsed().saturating_sub(before) <= Duration::from_millis(450)
                 };
-                if !valid() {
+                let Ok(sample) = verified_sample(
+                    || if current() { valid() } else { Ok(false) },
+                    || roster::read(hwnd, pid, renderer, current).ok(),
+                ) else {
+                    anonymous.store(true, Ordering::Release);
+                    stop.store(true, Ordering::Release);
                     break;
-                }
-                let sample = roster::read(hwnd, pid, renderer, current);
+                };
                 let after = started.elapsed();
-                if let Ok(person) = sample
+                if let Some(person) = sample
                     && live()
                     && after - before <= Duration::from_millis(500)
                 {
@@ -371,6 +390,27 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_call_skips_the_roster_and_only_fresh_samples_resume() {
+        let mut checks = [
+            Ok(false),
+            Ok(true),
+            Ok(false),
+            Ok(true),
+            Ok(true),
+            Ok(true),
+            Err(()),
+        ]
+        .into_iter();
+        let mut verify = || checks.next().unwrap();
+        let skipped = verified_sample::<u32>(&mut verify, || panic!("unverified read"));
+        assert_eq!(skipped, Ok(None));
+        assert_eq!(verified_sample(&mut verify, || Some(1)), Ok(None));
+        assert_eq!(verified_sample(&mut verify, || Some(2)), Ok(Some(2)));
+        assert_eq!(verified_sample(&mut verify, || Some(3)), Err(()));
+    }
+
     fn person() -> Person {
         Person {
             name: "Zoë".into(),
