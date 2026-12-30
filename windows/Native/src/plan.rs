@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
     Launch(String),
+    Purpose(String),
     Website(String),
     Browser(String),
     Note(String),
@@ -190,7 +191,219 @@ fn shortcut(phrase: &str) -> Option<&'static str> {
     })
 }
 
+// These common requests can be resolved before compiling any regular expressions.
+// Consume complete clauses only. No account, person, date or content may be dropped.
+fn polite_request(phrase: &str) -> &str {
+    let phrase = [
+        "could you ",
+        "can you ",
+        "would you ",
+        "kan du bare ",
+        "kan du være så snill å ",
+        "kan du ",
+        "kunne du ",
+        "vil du ",
+    ]
+    .iter()
+    .find_map(|p| phrase.strip_prefix(p))
+    .unwrap_or(phrase);
+    phrase
+        .strip_prefix("please ")
+        .or_else(|| phrase.strip_prefix("vennligst "))
+        .unwrap_or(phrase)
+}
+
+fn quick_view(phrase: &str, continuation: bool) -> Option<Step> {
+    let phrase = polite_request(phrase);
+    let question = [
+        "tell me ",
+        "show me ",
+        "check ",
+        "see ",
+        "fortell meg ",
+        "vis meg ",
+        "vise meg ",
+        "sjekk ",
+        "se ",
+    ]
+    .iter()
+    .find_map(|p| phrase.strip_prefix(p))
+    .unwrap_or(phrase);
+    fn today(text: &str) -> Option<&str> {
+        [" for today", " today", " for i dag", " i dag", " idag"]
+            .iter()
+            .find_map(|s| text.strip_suffix(s))
+    }
+    let dated = today(question);
+    let question = dated.unwrap_or(question);
+    if matches!(
+        question,
+        "what does my day look like"
+            | "what my day looks like"
+            | "how my day looks"
+            | "how does my day look"
+            | "how's my day looking"
+            | "how’s my day looking"
+            | "how is my day looking"
+            | "hvordan ser dagen min ut"
+            | "hvordan ser dagen ut"
+            | "hvordan dagen min ser ut"
+            | "hvordan dagen ser ut"
+            | "hvordan ser min dag ut"
+    ) || dated.is_some()
+        && matches!(
+            question,
+            "what have i got on"
+                | "what do i have on"
+                | "what's planned"
+                | "what's scheduled"
+                | "what do i have scheduled"
+                | "what's on my schedule"
+                | "what’s on my schedule"
+                | "what's on my calendar"
+                | "what’s on my calendar"
+                | "what's on my agenda"
+                | "what’s on my agenda"
+                | "what meetings do i have"
+                | "what appointments do i have"
+                | "what do i have"
+                | "what's my schedule"
+                | "what’s my schedule"
+                | "what's my agenda"
+                | "what’s my agenda"
+                | "hva har jeg på planen"
+                | "hva har jeg på agendaen"
+                | "hva står på programmet"
+                | "hva står på planen"
+                | "hva står på agendaen"
+                | "hva har jeg i kalenderen"
+                | "hvordan ser kalenderen min ut"
+                | "hvordan ser timeplanen min ut"
+                | "har jeg noe på agendaen"
+                | "har jeg noe på planen"
+                | "hvilke møter har jeg"
+        )
+    {
+        return Some(Step::Calendar { today: true });
+    }
+    let noun = [
+        "open up ",
+        "open ",
+        "check ",
+        "go to ",
+        "show me ",
+        "show ",
+        "pull up ",
+        "bring up ",
+        "take me to ",
+        "let me check ",
+        "take a look at ",
+        "switch to ",
+        "look at ",
+        "åpne opp ",
+        "åpne ",
+        "opne ",
+        "sjekk ",
+        "sjekke ",
+        "gå til ",
+        "gå inn på ",
+        "se på ",
+        "vis meg ",
+        "vise meg ",
+        "vis ",
+        "hent opp ",
+        "få opp ",
+        "bytt til ",
+    ]
+    .iter()
+    .find_map(|p| phrase.strip_prefix(p))
+    .or(continuation.then_some(phrase))?;
+    let noun = ["my ", "the ", "min ", "mine "]
+        .iter()
+        .find_map(|p| noun.strip_prefix(p))
+        .unwrap_or(noun);
+    if matches!(
+        noun,
+        "email"
+            | "e-mail"
+            | "e mail"
+            | "emails"
+            | "mail"
+            | "inbox"
+            | "mailbox"
+            | "email inbox"
+            | "e-post"
+            | "epost"
+            | "e post"
+            | "e posten"
+            | "e posten min"
+            | "e-posten"
+            | "eposten"
+            | "e-posten min"
+            | "eposten min"
+            | "mailen"
+            | "mailen min"
+            | "innboksen"
+            | "innboksen min"
+            | "innboksa"
+            | "innboksa mi"
+            | "postkassa mi"
+    ) {
+        return Some(Step::Mail);
+    }
+    let day = today(noun).or_else(|| {
+        ["today’s ", "today's ", "dagens "]
+            .iter()
+            .find_map(|p| noun.strip_prefix(p))
+    });
+    match day.unwrap_or(noun) {
+        "calendar" | "schedule" | "agenda" | "kalender" | "kalenderen" | "kalenderen min"
+        | "timeplanen" | "timeplanen min" => Some(Step::Calendar {
+            today: day.is_some(),
+        }),
+        "meetings" | "appointments" | "møter" | "avtaler" | "møtene mine" | "avtalene mine"
+            if day.is_some() =>
+        {
+            Some(Step::Calendar { today: true })
+        }
+        _ => None,
+    }
+}
+
+/// Same whole-phrase input as `quick`. Only account-neutral mail/calendar plans.
+pub(crate) fn quick_views(text: &str) -> Option<Vec<Step>> {
+    if text.len() > 256 {
+        return None;
+    }
+    if let Some(step) = quick_view(text, false) {
+        return Some(vec![step]);
+    }
+    for join in [
+        " and then ",
+        " og så ",
+        " and ",
+        " og ",
+        " then ",
+        " deretter ",
+        " så ",
+        ", ",
+        ". ",
+        "; ",
+    ] {
+        if let Some((first, last)) = text.split_once(join)
+            && quick_view(first.trim_end_matches([',', '.', ';']), false) == Some(Step::Mail)
+            && let Some(calendar @ Step::Calendar { .. }) = quick_view(last, true)
+        {
+            return Some(vec![Step::Mail, calendar]);
+        }
+    }
+    None
+}
+
 fn view(phrase: &str, continuation: bool) -> Option<Step> {
+    if let Some(step) = quick_view(phrase, continuation) {
+        return Some(step);
+    }
     let noun = without_prefix(
         phrase,
         re!(
@@ -363,6 +576,19 @@ fn control(text: &str) -> Option<Step> {
         || !re!(r"^[\p{L}\p{N}][\p{L}\p{N} _+-]*$").is_match(label) {
         return None;
     }
+    // "Show me my latest messages" asks for content. Keep explicit requests
+    // to point to a control, including a button named Messages.
+    if re!(r"^(?:show me|vis meg) ").is_match(text)
+        && !re!(r"(?:button|link|menu item|menu|option|icon|knapp(?:en)?|lenk[ea]n?|meny(?:en)?)$")
+            .is_match(text)
+        && re!(
+            r"\b(?:unread|latest|last|messages?|subjects?|emails?|e-post(?:er|ene)?|",
+            r"ulest[ea]?|nyeste|siste|melding(?:en|er|ene)?|emne(?:t)?)\b"
+        )
+        .is_match(label)
+    {
+        return None;
+    }
     if m.get(1).is_some() {
         (!review(label)).then(|| Step::Click(label.to_owned()))
     } else {
@@ -487,10 +713,13 @@ fn clause(
     if let Some(action) = shortcut(&phrase) {
         return Some(Step::Browser(action.to_owned()));
     }
-    if let Some(action) = view(&phrase, list_item) {
+    if let Some(action) = view(&phrase, list_item || matches!(previous, Some(Step::Mail))) {
         // "Open Teams then go to calendar" can mean an in-app tab. Leave the
         // entire plan with the app-aware route rather than guessing an account.
-        if matches!(previous, Some(Step::Launch(_) | Step::Focus(_))) {
+        if matches!(
+            previous,
+            Some(Step::Launch(_) | Step::Purpose(_) | Step::Focus(_))
+        ) {
             return None;
         }
         return Some(action);
@@ -528,6 +757,9 @@ fn clause(
         return Some(Step::Website(url));
     }
     if let Some(name) = open {
+        if crate::catalog::Catalog::describes_app(&phrase) {
+            return Some(Step::Purpose(phrase));
+        }
         return app(name).map(Step::Launch);
     }
     if let Some(target) = focus(text) {
@@ -536,14 +768,64 @@ fn clause(
     if let Some(button) = control(text) {
         return Some(button);
     }
-    if list_item {
-        match previous? {
-            Step::Launch(_) => return app(text).map(Step::Launch),
-            Step::Website(_) => return website(text).map(Step::Website),
-            _ => {}
-        }
+    // Sequential shorthand is safe for a complete built-in or an explicit
+    // site after another site. Never guess an unqualified control or app.
+    match previous? {
+        Step::Launch(_) if list_item => app(text).map(Step::Launch),
+        Step::Launch(_) => builtin(&phrase).map(|name| Step::Launch(name.into())),
+        Step::Website(_) => website(text).map(Step::Website),
+        _ => None,
     }
-    None
+}
+
+/// Whole command after lowercasing and removing final sentence punctuation.
+pub(crate) fn quick(phrase: &str) -> Option<Step> {
+    if let Some(key) = shortcut(phrase) {
+        return Some(Step::Browser(key.to_owned()));
+    }
+    let ("open" | "åpne" | "opne" | "start" | "launch", name) = phrase.split_once(' ')? else {
+        return None;
+    };
+    builtin(name).map(|app| Step::Launch(app.to_owned()))
+}
+
+/// Resolve complete commands only. A bare domain still needs the installed-app
+/// check, and URL paths must retain their original case in the full parser.
+pub(crate) fn direct_plan(phrase: &str) -> Option<Vec<Step>> {
+    if let Some(step) = quick(phrase) {
+        return Some(vec![step]);
+    }
+    if phrase.len() > 320 {
+        return None;
+    }
+    let command = polite_request(phrase);
+    if command.len() != phrase.len()
+        && let Some(step) = quick(command)
+    {
+        return Some(vec![step]);
+    }
+    if let Some((first, last)) = command
+        .split_once(" then ")
+        .or_else(|| command.split_once(" deretter "))
+        && let (Some(first), Some(last)) = (quick(first), quick(last))
+    {
+        return Some(vec![first, last]);
+    }
+    if let Some(("open" | "åpne" | "opne", address)) = command.split_once(' ')
+        && let Some((
+            host,
+            "in my browser" | "in the browser" | "in browser" | "i nettleseren"
+            | "i nettleseren min",
+        )) = address.split_once(' ')
+        && host.contains('.')
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+        && let Some(url) = website(host)
+    {
+        return Some(vec![Step::Website(url)]);
+    }
+    quick_views(phrase)
 }
 
 pub fn parse(text: &str) -> Option<Vec<Step>> {
@@ -567,13 +849,8 @@ pub(crate) fn parse_with_catalog(
         .trim_matches(' ')
         .trim_end_matches(['.', '!', '?'])
         .to_lowercase();
-    if let Some(key) = shortcut(&exact) {
-        return Some(vec![Step::Browser(key.to_owned())]);
-    }
-    if let Some(("open" | "åpne" | "opne" | "start" | "launch", name)) = exact.split_once(' ')
-        && let Some(app) = builtin(name)
-    {
-        return Some(vec![Step::Launch(app.to_owned())]);
+    if let Some(steps) = direct_plan(&exact) {
+        return Some(steps);
     }
     if re!(r"[\p{Cf}\p{Zl}\p{Zp}]").is_match(text) {
         return None;
@@ -649,6 +926,9 @@ pub(crate) fn parse_with_catalog(
         let step = clause(target, steps.last(), list_item, &mut |label| {
             target == piece && installed(label)
         })?;
+        if matches!(step, Step::Purpose(_)) && text.ends_with('?') {
+            return None;
+        }
         if target != piece && !matches!(step, Step::Website(_)) {
             return None;
         }

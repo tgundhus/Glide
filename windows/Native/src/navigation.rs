@@ -169,15 +169,17 @@ fn review(
     Ok(Reply::ReviewNavigation(message, until))
 }
 
-pub fn matches(text: &str) -> bool {
-    intent::parse(text).is_some()
+pub(crate) struct Request(Intent);
+
+pub(crate) fn parse(text: &str) -> Option<Request> {
+    intent::parse(text).map(Request)
 }
 
-pub fn run(
-    text: &str,
+pub(crate) fn run<'a>(
+    request: Request,
     origin: (isize, u32),
     helper: &mut Executor,
-    model: Option<&mut veya::Client>,
+    model: impl FnOnce() -> Option<&'a mut veya::Client>,
     prefs: &Prefs,
     language: Option<crate::synth::Language>,
     stop: &AtomicBool,
@@ -193,7 +195,7 @@ pub fn run(
     current(&target, stop)?;
     if re!(r"^(?:logonui|credentialuibroker|consent|lockapp|keepass.*|1password|bitwarden|dashlane|lastpass|windowssecurity|sechealthui|cmd|powershell.*|pwsh|windowsterminal|conhost|regedit|mmc|glide|glide-native)$").is_match(&target.process)
        || !screen::valid_label(&target.process) {return Err("Glide can't navigate this window.".into());}
-    match intent::parse(text).ok_or(MISSING)? {
+    match request.0 {
         Intent::Write {
             label,
             text,
@@ -258,6 +260,7 @@ pub fn run(
             helper,
             model,
             stop,
+            None,
         ),
     }
 }
@@ -341,12 +344,40 @@ fn proved(node: &Node, now: &[Node]) -> bool {
     })
 }
 
+// Only read operations belong in this loop. The returned snapshot contains
+// both the observed effect and controls revealed by that exact change.
+fn verify(
+    node: &Node,
+    until: Instant,
+    mut check: impl FnMut() -> Result<(), String>,
+    mut read: impl FnMut(Duration) -> Result<Vec<Node>, String>,
+) -> Result<Vec<Node>, String> {
+    let mut delay = Duration::from_millis(24);
+    loop {
+        check()?;
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("I couldn't verify the change. I stopped without repeating it.".into());
+        }
+        if let Ok(nodes) = read(remaining)
+            && proved(node, &nodes)
+            && Instant::now() < until
+        {
+            check()?;
+            return Ok(nodes);
+        }
+        std::thread::sleep(delay.min(until.saturating_duration_since(Instant::now())));
+        delay = (delay * 2).min(Duration::from_millis(96));
+    }
+}
+
 fn perform(
     route: &mut Route,
     node: Node,
+    mut observed: Vec<Node>,
     helper: &mut Executor,
     stop: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<Vec<Node>, String> {
     current(&route.target, stop)?;
     if Instant::now() >= route.deadline || !route.used.insert(node.id.clone()) {
         return Err(EXPIRED.into());
@@ -366,36 +397,40 @@ fn perform(
             "label":node.label,"runtime_id":node.id,"bounds":node.bounds}}),
             stop,
         )?;
-        let until = Instant::now() + Duration::from_millis(2400);
-        loop {
-            current(t, stop)?;
-            if snapshot::read(t, route.shared).is_ok_and(|now| proved(&node, &now)) {
-                break;
-            }
-            if Instant::now() >= until {
-                return Err("I couldn't verify the change. I stopped without repeating it.".into());
-            }
-            std::thread::sleep(Duration::from_millis(65));
-        }
+        let until = route
+            .deadline
+            .min(Instant::now() + Duration::from_millis(2400));
+        observed = verify(
+            &node,
+            until,
+            || current(t, stop),
+            |remaining| snapshot::read_with_limit(t, route.shared, remaining),
+        )?;
     }
     route
         .proofs
         .push(format!("{} {}", node.effect.past(), node.label));
-    Ok(())
+    Ok(observed)
 }
 
-fn drive(
+fn drive<'a>(
     mut route: Route,
     helper: &mut Executor,
-    mut model: Option<&mut veya::Client>,
+    model: impl FnOnce() -> Option<&'a mut veya::Client>,
     stop: &AtomicBool,
+    mut observed: Option<Vec<Node>>,
 ) -> Result<Reply, String> {
     while let Some(goal) = route.goals.front() {
         current(&route.target, stop)?;
         if Instant::now() >= route.deadline || route.shared && !route.same_surface() {
             return Err(EXPIRED.into());
         }
-        let nodes = snapshot::read(&route.target, route.shared)?;
+        // The read proving the preceding effect is already the next step's
+        // starting state. Never carry a snapshot through a review or model call.
+        let nodes = match observed.take() {
+            Some(nodes) => nodes,
+            None => snapshot::read(&route.target, route.shared)?,
+        };
         if let Some(node) = choice::exact(goal, &nodes)? {
             if node.effect == Effect::Press {
                 if route.goals.len() != 1 {
@@ -409,13 +444,12 @@ fn drive(
                     stop,
                 );
             }
-            perform(&mut route, node, helper, stop)?;
+            observed = Some(perform(&mut route, node, nodes, helper, stop)?);
             route.goals.pop_front();
             continue;
         }
-        let proposed = if let Some(n) = model
-            .as_deref_mut()
-            .and_then(|m| choice::local(goal, &nodes, m, route.language, stop))
+        let proposed = if let Some(n) =
+            choice::local(goal, &nodes, &route.used, model, route.language, stop)
         {
             n
         } else if !route.shared {
@@ -464,10 +498,10 @@ fn drive(
     Ok(Reply::Done(route.proofs.join(" · ")))
 }
 
-pub fn approve(
+pub fn approve<'a>(
     origin: (isize, u32),
     helper: &mut Executor,
-    model: Option<&mut veya::Client>,
+    model: impl FnOnce() -> Option<&'a mut veya::Client>,
     stop: &AtomicBool,
 ) -> Result<Reply, String> {
     let pending = PENDING.take().ok_or(EXPIRED)?;
@@ -485,7 +519,7 @@ pub fn approve(
                 return Err(CHANGED.into());
             }
             route.shared = true;
-            drive(route, helper, None, stop)
+            drive(route, helper, || None, stop, None)
         }
         Review::Suggest(mut route, node) => {
             if route.shared && !route.same_surface() {
@@ -499,11 +533,11 @@ pub fn approve(
                 .goals
                 .front()
                 .is_some_and(|goal| choice::reaches(goal, &node));
-            perform(&mut route, node, helper, stop)?;
+            let observed = perform(&mut route, node, now, helper, stop)?;
             if reached {
                 route.goals.pop_front();
             }
-            drive(route, helper, model, stop)
+            drive(route, helper, model, stop, Some(observed))
         }
     }
 }
@@ -511,6 +545,50 @@ pub fn approve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn verification_returns_newly_revealed_controls_only_after_a_fresh_target_check() {
+        let menu = Node {
+            label: "Filter".into(),
+            role: "tree",
+            id: "42.7".into(),
+            effect: Effect::Expand,
+            done: false,
+            bounds: [5, 10, 20, 25],
+        };
+        let opened = Node {
+            effect: Effect::Collapse,
+            ..menu.clone()
+        };
+        let field = Node {
+            label: "Search".into(),
+            role: "field",
+            id: "42.8".into(),
+            effect: Effect::Focus,
+            done: false,
+            bounds: [5, 30, 20, 45],
+        };
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut reads = [vec![menu.clone()], vec![opened.clone(), field.clone()]].into_iter();
+        let now = verify(&menu, until, || Ok(()), |_| Ok(reads.next().unwrap())).unwrap();
+        assert_eq!(reads.len(), 0);
+        assert!(unchanged(&field, &now));
+        let mut checks = 0;
+        let stopped = verify(
+            &menu,
+            until,
+            || {
+                checks += 1;
+                if checks == 1 {
+                    Ok(())
+                } else {
+                    Err(CHANGED.into())
+                }
+            },
+            |_| Ok(vec![opened.clone()]),
+        );
+        assert_eq!(stopped.unwrap_err(), CHANGED);
+        assert!(verify(&menu, Instant::now(), || Ok(()), |_| panic!("expired read")).is_err());
+    }
     #[test]
     fn live_identity_and_effect_are_required_for_proof() {
         let node = Node {
@@ -540,9 +618,14 @@ mod tests {
             "verylongopaqueaddressoridentifier",
             "Reply\u{202e}",
             "https://example.com",
+            "Search... now",
+            "Passord…",
+            "Secret key...",
         ] {
             assert!(!snapshot::safe_label(text));
         }
         assert!(snapshot::safe_label("Search (Ctrl-L)"));
+        assert!(snapshot::safe_label("Search…"));
+        assert!(snapshot::safe_label("Search..."));
     }
 }

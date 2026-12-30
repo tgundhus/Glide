@@ -1,8 +1,8 @@
 //! Bounded, read-only observations. The executor independently resolves every action.
 use regex::Regex;
 use std::sync::{
-    LazyLock,
-    atomic::{AtomicUsize, Ordering},
+    LazyLock, Mutex,
+    atomic::{AtomicBool, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
@@ -34,24 +34,98 @@ pub(crate) fn require(ok: bool) -> Read<()> {
 
 // A provider can hang even with a transaction timeout. A timed-out thread retains
 // its permit until it actually returns, so repeated requests cannot pile up.
-struct Permit<'a>(&'a AtomicUsize);
+type ReadJob = Box<dyn FnOnce(&mut Option<Automation>) + Send>;
+#[derive(Default)]
+struct Reader {
+    busy: AtomicBool,
+    sender: Mutex<Option<mpsc::Sender<ReadJob>>>,
+}
+
+struct Permit<'a>(&'a Reader);
 
 impl<'a> Permit<'a> {
-    fn acquire(active: &'a AtomicUsize) -> Option<Self> {
-        let mut n = active.load(Ordering::Acquire);
-        while n < 2 {
-            match active.compare_exchange(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Self(active)),
-                Err(count) => n = count,
-            }
-        }
-        None
+    fn acquire(slots: &'a [Reader]) -> Option<Self> {
+        slots
+            .iter()
+            .find(|slot| {
+                slot.busy
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            })
+            .map(Self)
     }
 }
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        self.0.busy.store(false, Ordering::Release);
+    }
+}
+
+impl Reader {
+    fn dispatch(&self, job: ReadJob) -> std::io::Result<()> {
+        let mut sender = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+        let job = if let Some(current) = sender.as_ref() {
+            match current.send(job) {
+                Ok(()) => return Ok(()),
+                // No worker received this job. Replace the disconnected channel.
+                Err(mpsc::SendError(job)) => job,
+            }
+        } else {
+            job
+        };
+        let (tx, rx) = mpsc::channel::<ReadJob>();
+        std::thread::Builder::new()
+            .name("Glide controls".into())
+            .spawn(move || {
+                let mut automation = None;
+                job(&mut automation);
+                loop {
+                    let next = if automation.is_some() {
+                        match rx.recv_timeout(Duration::from_secs(30)) {
+                            Ok(job) => job,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                automation = None;
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else if let Ok(job) = rx.recv() {
+                        job
+                    } else {
+                        break;
+                    };
+                    next(&mut automation);
+                }
+            })?;
+        *sender = Some(tx);
+        Ok(())
+    }
+}
+
+// Retain the apartment and read-only client during a burst, never a root,
+// control, window handle or observation. Drop the client before CoUninitialize.
+struct Automation {
+    client: IUIAutomation2,
+    _apartment: Apartment,
+}
+
+impl Automation {
+    fn new() -> Read<Self> {
+        // SAFETY: Only a reader thread constructs and uses these interfaces.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            let apartment = Apartment;
+            let client: IUIAutomation2 =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            client.SetConnectionTimeout(500)?;
+            client.SetTransactionTimeout(500)?;
+            client.SetAutoSetFocus(false)?;
+            Ok(Self {
+                client,
+                _apartment: apartment,
+            })
+        }
     }
 }
 
@@ -95,27 +169,25 @@ pub(crate) fn observe<T: Send + 'static>(
     timeout: u64,
     read: impl FnOnce(&View) -> Read<T> + Send + 'static,
 ) -> Result<T, String> {
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static ACTIVE: LazyLock<[Reader; 2]> = LazyLock::new(Default::default);
     let permit =
-        Permit::acquire(&ACTIVE).ok_or("Windows is still reading the previous controls.")?;
+        Permit::acquire(&*ACTIVE).ok_or("Windows is still reading the previous controls.")?;
     let deadline = Instant::now() + Duration::from_millis(timeout);
     let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .spawn(move || {
-            let _permit = permit;
+    let reader = permit.0;
+    reader
+        .dispatch(Box::new(move |cached| {
             let result = (|| {
                 let hwnd = HWND(window as *mut _);
                 check(hwnd, pid, deadline)?;
-                // SAFETY: This fresh MTA owns all UIA interfaces until the read completes.
-                unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-                let _com = Apartment;
-                // SAFETY: The handle is foreground-bound. No COM interface crosses threads.
+                if cached.is_none() {
+                    *cached = Some(Automation::new()?);
+                }
+                let client = cached.as_ref().ok_or(E_FAIL)?.client.clone();
+                check(hwnd, pid, deadline)?;
+                // SAFETY: Resolve the foreground handle anew on this MTA, then
+                // verify both the root and foreground identity before reading it.
                 let view = unsafe {
-                    let client: IUIAutomation2 =
-                        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-                    client.SetConnectionTimeout(500)?;
-                    client.SetTransactionTimeout(500)?;
-                    client.SetAutoSetFocus(false)?;
                     let root = client.ElementFromHandle(hwnd)?;
                     require(
                         root.CurrentProcessId()? as u32 == pid
@@ -134,8 +206,9 @@ pub(crate) fn observe<T: Send + 'static>(
                 check(hwnd, pid, deadline)?;
                 Ok::<_, windows::core::Error>(value)
             })();
+            drop(permit);
             let _ = tx.send(result.ok());
-        })
+        }))
         .map_err(|_| "Could not start the Windows control reader.")?;
     let value = rx
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -707,8 +780,28 @@ mod tests {
     }
 
     #[test]
+    fn reads_reuse_an_apartment_without_retaining_a_window() {
+        let reader = Reader::default();
+        let mut first = None;
+        for i in 0..2 {
+            let (tx, rx) = mpsc::sync_channel(1);
+            reader
+                .dispatch(Box::new(move |state| {
+                    assert_eq!(state.is_some(), i > 0);
+                    if state.is_none() {
+                        *state = Some(Automation::new().unwrap());
+                    }
+                    tx.send(std::thread::current().id()).unwrap();
+                }))
+                .unwrap();
+            let id = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(first.get_or_insert(id), &id);
+        }
+    }
+
+    #[test]
     fn no_third_reader_until_an_existing_reader_returns() {
-        let slots = AtomicUsize::new(0);
+        let slots: [Reader; 2] = Default::default();
         let a = Permit::acquire(&slots).unwrap();
         let _b = Permit::acquire(&slots).unwrap();
         assert!(Permit::acquire(&slots).is_none());

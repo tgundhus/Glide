@@ -41,6 +41,10 @@ pub fn resolve(steps: &[Step], apps: &Catalog, prefs: &crate::Prefs) -> Option<V
     for (index, step) in steps.iter().enumerate() {
         let action = match step {
             Step::Launch(name) => Action::App(apps.resolve(name)?, None),
+            Step::Purpose(request) => {
+                let role = apps.described_role(request)?;
+                Action::App(apps.resolve(role)?, None)
+            }
             Step::Focus(name) => {
                 let app = apps.resolve(name)?;
                 let target = apps.running(&app)?;

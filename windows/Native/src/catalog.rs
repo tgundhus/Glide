@@ -78,8 +78,10 @@ pub struct Catalog {
     apps: HashMap<String, Entry>,
     duplicates: HashSet<String>,
     favorites: HashMap<String, App>,
+    duplicate_favorites: HashSet<String>,
     roles: HashMap<&'static str, App>,
     role_options: Vec<(String, String)>,
+    shortlists: HashMap<&'static str, Vec<(String, String)>>,
 }
 
 struct Apartment;
@@ -216,15 +218,27 @@ impl Catalog {
             apps,
             duplicates,
             favorites: HashMap::new(),
+            duplicate_favorites: HashSet::new(),
             roles: HashMap::new(),
             role_options: Vec::with_capacity(roles::ALL.len()),
+            shortlists: HashMap::new(),
         };
         for role in roles::ALL {
-            if let Some(app) = role.bind(&result, &handler) {
+            if let Some(app) = role.bind(&result, &handler)
+                && !result.conflicts(role.id, &app)
+            {
                 result.roles.insert(role.id, app);
                 result
                     .role_options
                     .push((role.id.to_owned(), role.description.to_owned()));
+                // Append in catalog order, independent of role-group order.
+                if let Some(&key) = roles::related(role.id).first() {
+                    result
+                        .shortlists
+                        .entry(key)
+                        .or_default()
+                        .push((role.id.to_owned(), role.description.to_owned()));
+                }
             }
         }
         result
@@ -242,20 +256,87 @@ impl Catalog {
         self.packaged(OUTLOOK).map(App::installed)
     }
 
+    fn conflicts(&self, key: &str, resolved: &App) -> bool {
+        self.duplicates.contains(key)
+            || self.duplicate_favorites.contains(key)
+            || self.favorites.contains_key(key)
+            || self
+                .apps
+                .get(key)
+                .is_some_and(|entry| match &resolved.source {
+                    Source::Installed(selected) => selected != entry,
+                    Source::Builtin(_) => !resolved.name.eq_ignore_ascii_case(&entry.name),
+                    Source::Favorite(_) => true,
+                })
+    }
+
+    /// A generic app description can become one local launch only if its
+    /// entire task and the bound role agree with the current Start snapshot.
+    pub(crate) fn describes_app(phrase: &str) -> bool {
+        phrase.len() <= 160 && roles::description(phrase).is_some()
+    }
+
+    pub(crate) fn described_role(&self, text: &str) -> Option<&'static str> {
+        if text.len() > 160 || text.chars().any(char::is_control) {
+            return None;
+        }
+        let normalized = text.trim().to_lowercase();
+        let phrase = normalized.strip_suffix(['.', '!']).unwrap_or(&normalized);
+        let description = roles::description(phrase)?;
+        self.bind_description(phrase, description)
+    }
+
+    fn bind_description(
+        &self,
+        phrase: &str,
+        (id, task, object): (&'static str, &str, &str),
+    ) -> Option<&'static str> {
+        let app = self.roles.get(id)?;
+        let (_, request) = phrase.split_once(' ')?;
+        for name in [
+            request,
+            roles::subject(request),
+            task,
+            object,
+            roles::subject(object),
+            id,
+        ] {
+            if self.conflicts(name, app) {
+                return None;
+            }
+        }
+        Some(id)
+    }
+
     fn can_suggest_role(&self, text: &str) -> bool {
         // Host already checked this is a single app-purpose request. If a
         // literal role failed to bind, that role is absent from the options.
         // Asking Veya to pick from the remaining apps would change the task.
-        let Some((_, noun)) = text.split_once(' ') else {
+        let lower = text.trim().to_lowercase();
+        if let Some(description) = roles::description(&lower) {
+            return self.bind_description(&lower, description).is_some();
+        }
+        let Some((_, noun)) = lower.split_once(' ') else {
             return false;
         };
-        let noun = noun.trim().to_lowercase();
-        let name = roles::subject(&noun);
+        let name = roles::subject(noun);
         !self.role_options.is_empty()
             && !name.is_empty()
-            && roles::named(&noun).is_none()
+            && roles::named(noun).is_none()
+            // The requested tool can be explicit even after "for" or "in".
+            // A missing named app must never become a different suggestion.
+            && !name.match_indices(' ').any(|(i, _)| {
+                let suffix = &name[i+1..];
+                roles::named(suffix).is_none()
+                    && (roles::known_app(alias(suffix))
+                        || self.duplicates.contains(suffix)
+                        || self.duplicate_favorites.contains(suffix)
+                        || self.apps.contains_key(suffix)
+                        || self.favorites.contains_key(suffix))
+            })
             && ![name, alias(name)].iter().any(|&key| {
                 self.duplicates.contains(key)
+                    || self.duplicate_favorites.contains(key)
                     || self.apps.contains_key(key)
                     || self.favorites.contains_key(key)
                     || roles::known_app(key)
@@ -278,19 +359,10 @@ impl Catalog {
         if hint.is_some_and(|id| !self.roles.contains_key(id)) {
             return Ok(None);
         }
-        let related = hint.map(roles::related).unwrap_or_default();
-        let shortlist;
-        let options = if related.is_empty() {
-            &self.role_options
-        } else {
-            shortlist = self
-                .role_options
-                .iter()
-                .filter(|(id, _)| related.contains(&id.as_str()))
-                .cloned()
-                .collect();
-            &shortlist
-        };
+        let options = hint
+            .and_then(|id| roles::related(id).first())
+            .and_then(|&key| self.shortlists.get(key))
+            .unwrap_or(&self.role_options);
         let answer = client.choose_in(
             text,
             "Which kind of app is this request about?",
@@ -305,6 +377,7 @@ impl Catalog {
 
     pub fn import(&mut self, profile: &Value) {
         self.favorites.clear();
+        self.duplicate_favorites.clear();
         let mut seen = HashSet::new();
         for entry in profile["Favorites"].as_array().into_iter().flatten() {
             let (Some(name), Some(path), Some(hash)) = (
@@ -325,6 +398,7 @@ impl Catalog {
             let key = name.to_lowercase();
             if !seen.insert(key.clone()) {
                 self.favorites.remove(&key);
+                self.duplicate_favorites.insert(key);
                 continue;
             }
             self.favorites.insert(
@@ -341,6 +415,7 @@ impl Catalog {
     pub(crate) fn has_direct_name(&self, name: &str) -> bool {
         let key = name.to_lowercase();
         self.duplicates.contains(&key)
+            || self.duplicate_favorites.contains(&key)
             || self.apps.contains_key(&key)
             || self.favorites.contains_key(&key)
     }
@@ -348,16 +423,28 @@ impl Catalog {
     pub fn resolve(&self, name: &str) -> Option<App> {
         let query = name.trim().to_lowercase();
         if let Some(role) = roles::named(&query) {
-            return self.roles.get(role.id).cloned();
+            let resolved = self.roles.get(role.id)?;
+            return (!self.conflicts(&query, resolved)
+                && !self.conflicts(roles::subject(&query), resolved))
+            .then(|| resolved.clone());
         }
         let alias = alias(&query);
         // A duplicate Start name is ambiguous, not missing. Do not silently
         // substitute a similarly named shortcut, package or user favorite.
-        if self.duplicates.contains(&query) || self.duplicates.contains(alias) {
+        if self.duplicates.contains(&query)
+            || self.duplicates.contains(alias)
+            || self.duplicate_favorites.contains(&query)
+            || self.duplicate_favorites.contains(alias)
+        {
             return None;
         }
         let direct = self.apps.get(&query);
         let fallback = self.apps.get(alias);
+        if (direct.is_some() || fallback.is_some())
+            && (self.favorites.contains_key(&query) || self.favorites.contains_key(alias))
+        {
+            return None;
+        }
         if direct.is_none()
             && fallback.is_none()
             && let Some(app) = self.favorites.get(&query)

@@ -1,4 +1,8 @@
 use super::{App, Catalog, Entry, OUTLOOK, TEAMS, unique};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW,
 };
@@ -27,6 +31,8 @@ pub(super) const ALL: &[Role] = &[
             "browser",
             "web browser",
             "internet browser",
+            "webbrowser",
+            "nettleserapp",
             "internet",
             "internett",
             "nettleser",
@@ -104,6 +110,9 @@ pub(super) const ALL: &[Role] = &[
             "musikk",
             "musikken",
             "music player",
+            "audio player",
+            "musikkavspiller",
+            "musikkavspilleren",
             "musikkspiller",
             "musikkspilleren",
             "musikkspelar",
@@ -126,8 +135,13 @@ pub(super) const ALL: &[Role] = &[
             "video",
             "videos",
             "videoer",
+            "videoar",
             "video player",
+            "movie player",
             "videospiller",
+            "videospilleren",
+            "videoavspiller",
+            "videoavspilleren",
             "videospelar",
             "film",
             "filmer",
@@ -146,14 +160,18 @@ pub(super) const ALL: &[Role] = &[
             "photos",
             "photo",
             "pictures",
+            "images",
             "photo viewer",
             "image viewer",
+            "picture viewer",
             "bilder",
             "bildene",
             "bilete",
             "bileta",
             "bildeviser",
             "bildeviseren",
+            "biletvisar",
+            "biletvisaren",
         ],
         apps: &[
             "Photos",
@@ -169,6 +187,7 @@ pub(super) const ALL: &[Role] = &[
             "files",
             "file explorer",
             "file manager",
+            "file browser",
             "explorer",
             "filer",
             "filene",
@@ -187,7 +206,16 @@ pub(super) const ALL: &[Role] = &[
     Role {
         id: "notes",
         description: "notes, note taking, jotting things down",
-        aliases: &["notes", "note", "notater", "notatene", "notatbok"],
+        aliases: &[
+            "notes",
+            "note",
+            "note taking",
+            "note-taking",
+            "notater",
+            "notatene",
+            "notatbok",
+            "notatboka",
+        ],
         apps: &[
             "OneNote",
             "Sticky Notes",
@@ -202,6 +230,7 @@ pub(super) const ALL: &[Role] = &[
         description: "plain text editor, notepad",
         aliases: &[
             "text editor",
+            "plain text editor",
             "notepad",
             "teksteditor",
             "teksteditoren",
@@ -239,6 +268,9 @@ pub(super) const ALL: &[Role] = &[
             "dokumenter",
             "dokumentet",
             "word processor",
+            "word processing",
+            "ordbehandler",
+            "ordbehandleren",
             "tekstbehandler",
             "tekstbehandleren",
             "tekstbehandlar",
@@ -253,6 +285,7 @@ pub(super) const ALL: &[Role] = &[
         aliases: &[
             "spreadsheets",
             "spreadsheet",
+            "spreadsheet editor",
             "regneark",
             "regnearket",
             "rekneark",
@@ -274,6 +307,8 @@ pub(super) const ALL: &[Role] = &[
             "presentasjonar",
             "slides",
             "slideshow",
+            "slide editor",
+            "slide presentations",
             "lysbilder",
         ],
         apps: &["PowerPoint"],
@@ -320,7 +355,16 @@ pub(super) const ALL: &[Role] = &[
     Role {
         id: "code_editor",
         description: "code editor, programming, writing code, IDE",
-        aliases: &["code editor", "code", "ide", "kodeeditor", "koderedigerer"],
+        aliases: &[
+            "code editor",
+            "source code editor",
+            "code",
+            "ide",
+            "kodeeditor",
+            "kodeeditoren",
+            "koderedigerer",
+            "koderedigereren",
+        ],
         apps: &["Visual Studio Code", "Cursor", "Visual Studio 2022"],
         default: DefaultApp::None,
     },
@@ -329,10 +373,16 @@ pub(super) const ALL: &[Role] = &[
         description: "PDF reader, PDF viewer",
         aliases: &[
             "pdf reader",
+            "pdfs",
+            "pdf files",
             "pdf",
             "pdf viewer",
             "pdf-leser",
             "pdf-leseren",
+            "pdf leser",
+            "pdf leseren",
+            "pdf-filer",
+            "pdf filer",
         ],
         apps: &["Adobe Acrobat", "Microsoft Edge"],
         default: DefaultApp::Association(".pdf"),
@@ -432,9 +482,106 @@ pub(super) fn subject(query: &str) -> &str {
 }
 
 pub(super) fn named(query: &str) -> Option<&'static Role> {
-    let key = subject(query);
-    ALL.iter()
-        .find(|r| query == r.id || r.aliases.contains(&key))
+    // Shared by exact lookup and each token in a Veya purpose request.
+    // Duplicate vocabulary across roles must never depend on insertion order.
+    static NAMES: LazyLock<HashMap<&str, Option<&Role>>> = LazyLock::new(|| {
+        let mut names = HashMap::new();
+        for role in ALL {
+            for key in std::iter::once(role.id).chain(role.aliases.iter().copied()) {
+                let found = names.entry(key).or_insert(Some(role));
+                if found.is_some_and(|previous| previous.id != role.id) {
+                    *found = None;
+                }
+            }
+        }
+        names
+    });
+    NAMES.get(subject(query)).copied().flatten()
+}
+
+// Only a complete, generic launch request qualifies. Consume every word.
+// The verb describes a capability of the app, never a second operation.
+pub(super) fn description(text: &str) -> Option<(&'static str, &str, &str)> {
+    let (launch, request) = text.split_once(' ')?;
+    if !matches!(launch, "open" | "launch" | "start" | "åpne" | "opne") {
+        return None;
+    }
+    let (head, rest) = request.split_once(' ')?;
+    let (kind, rest) = if matches!(head, "a" | "an" | "et" | "en" | "ei" | "eit") {
+        rest.split_once(' ')?
+    } else {
+        (head, rest)
+    };
+    if !matches!(
+        kind,
+        "something"
+            | "somewhere"
+            | "tool"
+            | "app"
+            | "application"
+            | "program"
+            | "noe"
+            | "noko"
+            | "verktøy"
+            | "verktøyet"
+    ) {
+        return None;
+    }
+    let task = ["for å ", "til å ", "for ", "to ", "å "]
+        .iter()
+        .find_map(|prefix| rest.strip_prefix(prefix))?;
+    let (verb, object) = task.split_once(' ')?;
+    let object = match verb {
+        "listen" | "listening" => object.strip_prefix("to ")?,
+        "lytte" => object.strip_prefix("til ")?,
+        "se" | "sjå" => object.strip_prefix("på ").unwrap_or(object),
+        _ => object,
+    };
+    let role = match object {
+        "web" | "the web" | "nettet" => "browser",
+        "songs" | "sanger" => "music",
+        "movies" | "films" => "video",
+        "text" | "plain text" | "tekst" | "ren tekst" => "text_editor",
+        "source code" | "kode" | "kildekode" => "code_editor",
+        "folders" | "mapper" => "files",
+        "calculations" | "math" | "regnestykker" | "utregninger" => "calculator",
+        _ => named(object)?.id,
+    };
+    let create = matches!(
+        verb,
+        "create" | "creating" | "make" | "making" | "lage" | "laga" | "opprette"
+    );
+    let edit = matches!(verb, "edit" | "editing" | "redigere" | "redigera");
+    let write = matches!(verb, "write" | "writing" | "skrive" | "skriva");
+    let view = matches!(verb, "view" | "viewing" | "se" | "sjå" | "vise");
+    let matched = match role {
+        "documents" => create || edit || write,
+        "spreadsheets" | "presentations" => create || edit,
+        "text_editor" | "code_editor" => write || edit,
+        "notes" => write || matches!(verb, "take" | "taking" | "ta"),
+        "music" => matches!(
+            verb,
+            "play" | "playing" | "listen" | "listening" | "spille" | "spele" | "lytte"
+        ),
+        "video" => {
+            view || matches!(
+                verb,
+                "watch" | "watching" | "play" | "playing" | "spille" | "spele"
+            )
+        }
+        "photos" => view || matches!(verb, "browse" | "browsing"),
+        "pdf_reader" => view || matches!(verb, "read" | "reading" | "lese" | "lesa"),
+        "browser" => matches!(verb, "browse" | "browsing" | "surf" | "surfing" | "surfe"),
+        "files" => {
+            view || matches!(
+                verb,
+                "browse" | "browsing" | "manage" | "managing" | "organisere"
+            )
+        }
+        "calculator" => matches!(verb, "do" | "doing" | "perform" | "performing" | "løse"),
+        _ => false,
+    };
+    matched.then_some((role, task, object))
 }
 
 // Preserve catalog order and expose only related alternatives to Veya. The
@@ -476,11 +623,15 @@ pub(super) fn related(id: &str) -> &'static [&'static str] {
 }
 
 pub(super) fn known_app(name: &str) -> bool {
-    ALL.iter().any(|role| {
-        role.apps
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(name))
-    })
+    // Query text has already been folded once by the caller.
+    static KNOWN: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        ALL.iter()
+            .flat_map(|role| role.apps)
+            .filter(|candidate| !candidate.contains('!'))
+            .map(|candidate| candidate.to_lowercase())
+            .collect()
+    });
+    KNOWN.contains(name)
 }
 
 fn read(root: HKEY, path: &str, name: &str) -> Option<String> {

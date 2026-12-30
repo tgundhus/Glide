@@ -79,6 +79,111 @@ fn mail_and_calendar_are_scoped_to_complete_requests() {
 }
 
 #[test]
+fn common_mail_workflows_take_the_whole_local_path() {
+    let today = Calendar { today: true };
+    for phrase in [
+        "Open my email and check my calendar for today",
+        "Can you open my inbox, then tell me what my day looks like?",
+        "Bring up my inbox and today's appointments",
+        "Go to my e mail and tell me what’s on my agenda today",
+        "Open my mail. What have I got on today?",
+        "Open my email then my schedule for today",
+        "Show me my inbox and check what's on my calendar today",
+        "Åpne mailen min og sjekk kalenderen for i dag",
+        "Kan du åpne e-posten min og så vise meg dagens avtaler?",
+        "Vil du åpne e posten min og vise meg kalenderen min i dag?",
+        "Gå inn på innboksen min og se hvordan dagen min ser ut",
+        "Hent opp eposten min, deretter kalenderen min i dag",
+    ] {
+        let expected = Some(vec![Mail, today.clone()]);
+        let exact = phrase.trim_end_matches(['?', '.']).to_lowercase();
+        assert_eq!(super::quick_views(&exact), expected, "{phrase}");
+        assert_eq!(
+            super::parse_with_catalog(phrase, |_| panic!("unexpected app lookup")),
+            expected,
+            "{phrase}"
+        );
+    }
+    for phrase in [
+        "What does my day look like?",
+        "How’s my day looking?",
+        "What's my agenda for today?",
+        "What have I got on today?",
+        "Hvordan ser dagen min ut?",
+        "Hva står på programmet i dag?",
+        "Har jeg noe på agendaen i dag?",
+        "Vis meg hvordan dagen min ser ut",
+    ] {
+        assert_eq!(parse(phrase), Some(vec![today.clone()]), "{phrase}");
+    }
+    for phrase in [
+        "Read my email",
+        "Open my inbox and read my latest message",
+        "Open my inbox and show me unread messages",
+        "Open my inbox then tell me what Alex wrote",
+        "Åpne eposten min og vis meg siste melding",
+        "Åpne eposten for Ola og sjekk kalenderen min",
+        "Show me what my day looks like tomorrow",
+        "What does my colleague's day look like?",
+        "If my day looks clear open my inbox",
+        "Can you not open my inbox and calendar?",
+        "Åpne innboksen og slett alle e-poster",
+        "Open my email and check my calendar today and forward it",
+    ] {
+        assert_eq!(parse(phrase), None, "{phrase}");
+    }
+}
+
+#[test]
+fn quick_routes_preserve_the_exact_browser_destination() {
+    for phrase in ["Open VG.no in my browser", "Åpne VG.no i nettleseren"] {
+        assert_eq!(parse(phrase), Some(vec![Website("https://vg.no/".into())]));
+    }
+    assert_eq!(
+        parse("Open example.org/SomePath in my browser"),
+        Some(vec![Website("https://example.org/SomePath".into())])
+    );
+    assert_eq!(
+        parse("Next tab then zoom in"),
+        Some(vec![Browser("next_tab".into()), Browser("zoom_in".into())])
+    );
+}
+
+#[test]
+fn quick_commands_never_consume_a_partial_workflow() {
+    assert_eq!(super::quick("neste fane"), Some(Browser("next_tab".into())));
+    assert_eq!(
+        super::quick("open calculator"),
+        Some(Launch("calculator".into()))
+    );
+    for phrase in [
+        "open calculator then",
+        "next tab then click send",
+        "don't open calculator",
+        "open my inbox",
+    ] {
+        assert_eq!(super::quick(phrase), None);
+    }
+    for phrase in [
+        "Open Calculator then Notepad",
+        "Åpne kalkulator og så notisblokk",
+    ] {
+        assert_eq!(
+            parse(phrase),
+            Some(vec![Launch("calculator".into()), Launch("notepad".into())])
+        );
+    }
+    assert_eq!(
+        parse("Open vg.no then nrk.no"),
+        Some(vec![
+            Website("https://vg.no/".into()),
+            Website("https://nrk.no/".into())
+        ])
+    );
+    assert!(parse("Open Calculator then something else").is_none());
+}
+
+#[test]
 fn bilingual_common_actions_and_windows() {
     for (text, step) in [
         ("Open the calculator", Launch("calculator".into())),
@@ -111,6 +216,8 @@ fn bilingual_common_actions_and_windows() {
         ("Klikk Sport-lenken", Click("Sport".into())),
         ("Hvor er Innstillinger?", Point("Innstillinger".into())),
         ("Show me the Share button.", Point("Share".into())),
+        ("Point to Messages", Point("Messages".into())),
+        ("Show me the Messages button", Point("Messages".into())),
     ] {
         assert_eq!(parse(text), Some(vec![step]), "{text}");
     }

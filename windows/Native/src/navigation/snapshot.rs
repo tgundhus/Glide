@@ -4,7 +4,11 @@ use crate::{
     catalog::{self, Target},
     screen::{self, View, check, require},
 };
-use std::collections::{HashSet, VecDeque};
+use std::{
+    collections::{HashSet, VecDeque},
+    fmt::Write,
+    time::Duration,
+};
 use windows::Win32::{
     Foundation::E_FAIL,
     System::{
@@ -19,8 +23,14 @@ use windows::Win32::{
 use windows::core::Result as Read;
 
 pub(super) fn safe_label(s: &str) -> bool {
-    screen::valid_label(s) && s.encode_utf16().count()<=64 && s.chars().any(char::is_alphabetic)
-    && s.chars().all(|c|c.is_alphanumeric() || " -’'&+()".contains(c))
+    // Accept only the trailing dialog hint recognized by matches_label.
+    // Keep the full label for review and executor identity checks.
+    let name = s
+        .strip_suffix('…')
+        .or_else(|| s.strip_suffix("..."))
+        .unwrap_or(s);
+    screen::valid_label(s) && s.encode_utf16().count()<=64 && name.chars().any(char::is_alphabetic)
+    && name.chars().all(|c|c.is_alphanumeric() || " -’'&+()".contains(c))
     && !re!(r"\b(?:accounts?|address|password|passcode|token|secret|credentials?|api key|credit card|e-?mail|konto|passord|e-?post|adresse|clipboard|private key|sk-[a-z])\b|\d{5}|[a-z0-9]{24}").is_match(s)
 }
 
@@ -41,13 +51,16 @@ pub(crate) fn runtime_id(item: &IUIAutomationElement) -> Read<String> {
         )?;
         let last = SafeArrayGetUBound(array, 1)?;
         require((0..64).contains(&last))?;
-        let mut id = Vec::new();
+        let mut id = String::with_capacity(32);
         for i in 0..=last {
             let mut value = 0i32;
             SafeArrayGetElement(array, &i, (&raw mut value).cast())?;
-            id.push(value.to_string());
+            if i != 0 {
+                id.push('.');
+            }
+            write!(id, "{value}").map_err(|_| E_FAIL)?;
         }
-        Ok(id.join("."))
+        Ok(id)
     }
 }
 
@@ -215,11 +228,25 @@ fn inspect(view: &View, private_tabs: bool, private_lists: bool, content: bool) 
             }
         }
     }
-    nodes.retain(|node| !repeated.contains(&node.label.to_lowercase()));
+    if !repeated.is_empty() {
+        nodes.retain(|node| !repeated.contains(&node.label.to_lowercase()));
+    }
     Ok(nodes)
 }
 
 pub(super) fn read(target: &Target, content: bool) -> Result<Vec<Node>, String> {
+    read_with_limit(target, content, Duration::from_millis(1700))
+}
+
+pub(super) fn read_with_limit(
+    target: &Target,
+    content: bool,
+    remaining: Duration,
+) -> Result<Vec<Node>, String> {
+    let timeout = remaining.as_millis().min(1700) as u64;
+    if timeout == 0 {
+        return Err(super::EXPIRED.into());
+    }
     let tabs = catalog::browser(target)
         || matches!(
             target.process.as_str(),
@@ -236,7 +263,7 @@ pub(super) fn read(target: &Target, content: bool) -> Result<Vec<Node>, String> 
         target.process.as_str(),
         "explorer" | "outlook" | "olk" | "hxoutlook" | "thunderbird"
     );
-    screen::observe(target.window, target.pid, 1700, move |view| {
+    screen::observe(target.window, target.pid, timeout, move |view| {
         inspect(view, tabs, lists, content)
     })
 }

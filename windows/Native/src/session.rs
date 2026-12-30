@@ -1,9 +1,11 @@
+mod facts;
 mod status;
 use crate::{
     Prefs, Reply, Request, advanced, calculator, catalog, chat, client, executor, mail, meeting,
     memory::Memory, messages, natural, navigation, plan, planning, pointer, profile::Profile,
     provider, reply, settings_ui, ui, veya, voice, workflow,
 };
+use plan::direct_plan;
 use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
@@ -194,15 +196,16 @@ fn app_purpose(text: &str) -> bool {
     use std::sync::LazyLock;
     static SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(?i)^(?:open|start|launch|åpne|opne) (?:an? |en |et )?(?:(?:something|somewhere|app|program|tool|noe|verktøy) (?:for|to|for å|å) [\p{L} -]+|[\p{L} -]+ (?:app|viewer|player|editor|reader|leser|spiller|verktøy))$"
+        r"(?i)^(?:open|start|launch|åpne|opne) (?:an? |en |et |eit |ei )?(?:(?:something|somewhere|app|application|program|tool|noe|noko|verktøy(?:et)?) (?:for å|til å|for|to|å) [\p{L} -]+|[\p{L} -]+ (?:app|viewer|player|editor|reader|leser|spiller|verktøy))$"
     ).unwrap()
     });
     static AMBIGUOUS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(?i)\b(?:and|or|og|eller|ikke|not|tell|ask|call|ring|send\w*|message\w*|chat\w*|melding\w*|e-?mail\w*|e-?post\w*)\b"
+        r"(?i)\b(?:and|or|og|eller|ikke|ikkje|aldri|not|never|without|uten|if|hvis|then|deretter|tell|ask|call|ring|send\w*|message\w*|chat\w*|melding\w*|e-?mail\w*|e-?post\w*)\b"
     ).unwrap()
     });
-    text.len() <= 160 && SUBJECT.is_match(text) && !AMBIGUOUS.is_match(text)
+    let phrase = text.trim_end_matches(['.', '!', '?']);
+    text.len() <= 160 && SUBJECT.is_match(phrase) && !AMBIGUOUS.is_match(phrase)
 }
 
 impl Host {
@@ -242,16 +245,26 @@ impl Host {
             settings_ui::Outcome::More(p) => {
                 profile.save(&p)?;
                 if p.anonymous {
+                    self.chat.clear();
                     self.meeting.anonymous();
+                    if !self.prefs.anonymous {
+                        self.model = LocalModel::Released;
+                    }
                 }
             }
         }
-        // Release verified file leases before the user updates a model.
-        self.speaker = reply::Speaker::default();
-        self.model = LocalModel::Released;
         let mut profile = Profile::read()?;
         let original = profile.value.clone();
-        if advanced::show(&mut profile.value, &self.dir)? && original != profile.value {
+        // Release the affected leases immediately before a pack mutation.
+        // Browsing settings must not re-hash and reload both local models.
+        if advanced::show(&mut profile.value, &self.dir, |pack| match pack {
+            crate::downloads::Pack::English | crate::downloads::Pack::Multilingual => {
+                self.model = LocalModel::Released;
+            }
+            crate::downloads::Pack::ReplyVoices => self.speaker = reply::Speaker::default(),
+            _ => {}
+        })? && original != profile.value
+        {
             profile.commit()?;
         }
         Ok(())
@@ -352,8 +365,12 @@ impl Host {
                     navigation::clear();
                     return Err(CHANGED.into());
                 };
-                let model = self.model.get(&self.dir, self.prefs.anonymous);
-                let result = navigation::approve(origin, helper, model, stop)?;
+                let result = navigation::approve(
+                    origin,
+                    helper,
+                    || self.model.get(&self.dir, self.prefs.anonymous),
+                    stop,
+                )?;
                 Ok(self.navigation_reply(result, origin))
             }
         }
@@ -468,6 +485,105 @@ impl Host {
         }
     }
 
+    // A pending index can finish while we parse the request. Wait only for
+    // commands whose meaning depends on that index, and remain cancellable.
+    fn await_catalog(&mut self, stop: &AtomicBool) -> Result<bool, String> {
+        let Some(pending) = &self.pending else {
+            return Ok(true);
+        };
+        let deadline = Instant::now() + Duration::from_millis(600);
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Err(STOPPED.into());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(false);
+            }
+            match pending.recv_timeout(left.min(Duration::from_millis(12))) {
+                Ok(snapshot) => {
+                    self.catalog = snapshot;
+                    self.pending = None;
+                    return Ok(true);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.pending = None;
+                    return Ok(true);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    fn parse_plan(&mut self, text: &str, stop: &AtomicBool) -> Result<Vec<plan::Step>, String> {
+        let mut ready = Ok(true);
+        let steps = plan::parse_with_catalog(text, |label| {
+            if matches!(ready, Ok(true)) && self.pending.is_some() {
+                ready = self.await_catalog(stop);
+            }
+            self.catalog.has_direct_name(label)
+        })
+        .unwrap_or_default();
+        if !ready? {
+            return Err("Still checking installed apps. Try again or specify a browser.".into());
+        }
+        Ok(steps)
+    }
+
+    fn run_steps(
+        &mut self,
+        steps: &[plan::Step],
+        text: &str,
+        binding: (isize, u32),
+        input: Input,
+        stop: &AtomicBool,
+    ) -> Result<Option<Reply>, String> {
+        if steps.is_empty() {
+            return Ok(None);
+        }
+        let mut actions = workflow::resolve(steps, &self.catalog, &self.prefs);
+        if actions.is_none()
+            && self.pending.is_some()
+            && steps.iter().any(|step| {
+                matches!(
+                    step,
+                    plan::Step::Launch(_) | plan::Step::Purpose(_) | plan::Step::Focus(_)
+                ) || ((self.prefs.desktop_mail || self.prefs.anonymous)
+                    && step.mail_view().is_some())
+            })
+            && self.await_catalog(stop)?
+        {
+            actions = workflow::resolve(steps, &self.catalog, &self.prefs);
+        }
+        if let Some(actions) = actions {
+            self.chat.clear();
+            if let [workflow::Action::Answer(answer)] = &actions[..] {
+                self.read_answer(input, text, answer, stop);
+                return Ok(Some(Reply::Done(answer.clone())));
+            }
+            return self.execute(actions, binding, stop).map(Some);
+        }
+        if steps.iter().any(|s| matches!(s, plan::Step::Purpose(_))) {
+            return Err(
+                "I couldn’t match every step to one installed app. Try naming the app.".into(),
+            );
+        }
+        if let Some(views) = mail::Views::from_steps(steps) {
+            self.chat.clear();
+            return views
+                .run(
+                    text,
+                    binding,
+                    &self.catalog,
+                    executor::Executor::for_request(&mut self.helper, &self.dir, EXECUTOR)?,
+                    &self.prefs,
+                    stop,
+                )
+                .map(|answer| Some(Reply::Done(answer)));
+        }
+        Ok(None)
+    }
+
     fn submit(
         &mut self,
         text: String,
@@ -530,25 +646,40 @@ impl Host {
             .map(Reply::Done);
         }
         mail::clear();
-        if meeting::matches(text)
-            && let Some(gate) = &self.speaker.gate
-        {
-            gate.stop();
-        }
-        if let Some(result) = self
-            .meeting
-            .handle(text, (origin, pid), &self.dir, &self.prefs, stop)
-        {
-            self.chat.clear();
-            return result.map(Reply::Done);
+        // Only exact, complete commands may bypass free-form classification.
+        // Mail continuations and session controls always take priority.
+        let exact = command.trim_end_matches(['.', '!', '?']);
+        let quick = direct_plan(exact);
+        if quick.is_none() && meeting::matches(text) {
+            if let Some(gate) = &self.speaker.gate {
+                gate.stop();
+            }
+            if let Some(result) =
+                self.meeting
+                    .handle(text, (origin, pid), &self.dir, &self.prefs, stop)
+            {
+                self.chat.clear();
+                return result.map(Reply::Done);
+            }
         }
         self.refresh_catalog();
         let binding = (origin, pid);
         if self.prefs.context
             && !self.prefs.anonymous
+            && self.memory.observing_enabled()
             && let Some(target) = catalog::foreground().filter(|t| (t.window, t.pid) == binding)
         {
             self.memory.observe(&target);
+        }
+        if let Some(steps) = quick {
+            return self.run_steps(&steps, text, binding, input, stop)?.ok_or_else(|| {
+                "I couldn’t verify the destination. Check the app and Glide's active window settings.".into()
+            });
+        }
+        if let Some(answer) = facts::answer(exact, binding, &self.catalog, &self.prefs) {
+            self.chat.clear();
+            self.read_answer(input, text, &answer, stop);
+            return Ok(Reply::Done(answer));
         }
         if let Some(status) = self.memory.query(text) {
             return Ok(Reply::Done(status));
@@ -581,6 +712,7 @@ impl Host {
             )
             .map(Reply::Done);
         }
+        let original = text;
         let normalized = natural::normalize(text);
         let text = normalized.as_str();
         if crate::questions::guide_request(text) {
@@ -599,84 +731,21 @@ impl Host {
             )
             .map(Reply::Done);
         }
-        // Only an ambiguous bare hostname can be both a site and an app.
-        // Consult the startup scan once before deciding to open a browser.
-        let mut ready = true;
-        let steps = plan::parse_with_catalog(text, |label| {
-            if ready && let Some(pending) = &self.pending {
-                match pending.recv_timeout(Duration::from_millis(600)) {
-                    Ok(snapshot) => {
-                        self.catalog = snapshot;
-                        self.pending = None;
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => self.pending = None,
-                    Err(mpsc::RecvTimeoutError::Timeout) => ready = false,
-                }
-            }
-            self.catalog.has_direct_name(label)
-        })
-        .unwrap_or_default();
-        if !ready {
-            return Err("Still checking installed apps. Try again or specify a browser.".into());
-        }
-        let mut actions = workflow::resolve(&steps, &self.catalog, &self.prefs);
-        // Only these commands could become valid when the Start menu scan finishes.
-        // Questions and incomplete plans never have to wait for an app index.
-        if actions.is_none()
-            && steps.iter().any(|step| {
-                matches!(step, plan::Step::Launch(_) | plan::Step::Focus(_))
-                    || ((self.prefs.desktop_mail || self.prefs.anonymous)
-                        && step.mail_view().is_some())
-            })
-            && let Some(pending) = &self.pending
-        {
-            match pending.recv_timeout(Duration::from_millis(600)) {
-                Ok(snapshot) => {
-                    self.catalog = snapshot;
-                    self.pending = None;
-                    actions = workflow::resolve(&steps, &self.catalog, &self.prefs);
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => self.pending = None,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-        }
-        if let Some(actions) = actions {
-            self.chat.clear();
-            if let [workflow::Action::Answer(answer)] = &actions[..] {
-                self.read_answer(input, text, answer, stop);
-                return Ok(Reply::Done(answer.clone()));
-            }
-            return self.execute(actions, (origin, pid), stop);
-        }
-        if let Some(views) = mail::Views::from_steps(&steps) {
-            self.chat.clear();
-            return views
-                .run(
-                    text,
-                    binding,
-                    &self.catalog,
-                    executor::Executor::for_request(&mut self.helper, &self.dir, EXECUTOR)?,
-                    &self.prefs,
-                    stop,
-                )
-                .map(Reply::Done);
+        let steps = self.parse_plan(text, stop)?;
+        if let Some(reply) = self.run_steps(&steps, text, binding, input, stop)? {
+            return Ok(reply);
         }
         if let Some(proposal) = self.suggest(text, input, stop) {
             self.chat.clear();
             return Ok(Reply::Suggest(proposal));
         }
-        if messages::matches(text) || mail::matches(text) {
+        let message = text != original && messages::matches(text);
+        if message || mail::matches(text) {
             self.chat.clear();
-            if messages::matches(text)
-                && let Some(edit) = messages::suggest(text, binding, &self.prefs, stop)
-            {
+            if message && let Some(edit) = messages::suggest(text, binding, &self.prefs, stop) {
                 return Ok(Reply::Suggest(edit));
             }
-            let route = if messages::matches(text) {
-                messages::run
-            } else {
-                mail::run
-            };
+            let route = if message { messages::run } else { mail::run };
             return route(
                 text,
                 binding,
@@ -687,13 +756,13 @@ impl Host {
             )
             .map(Reply::Done);
         }
-        if navigation::matches(text) {
+        if let Some(request) = navigation::parse(text) {
             self.chat.clear();
             let result = navigation::run(
-                text,
+                request,
                 binding,
                 executor::Executor::for_request(&mut self.helper, &self.dir, EXECUTOR)?,
-                self.model.get(&self.dir, self.prefs.anonymous),
+                || self.model.get(&self.dir, self.prefs.anonymous),
                 &self.prefs,
                 input.locale(),
                 stop,
@@ -1152,6 +1221,43 @@ mod tests {
             "send to Johan",
         ] {
             assert!(!app_purpose(s));
+        }
+    }
+
+    #[test]
+    fn quick_dispatch_never_runs_a_command_prefix() {
+        for phrase in [
+            "open calculator",
+            "åpne notisblokk",
+            "scroll down",
+            "neste fane",
+            "open my email and check my calendar for today",
+            "åpne epost og sjekk kalenderen i dag",
+            "kan du åpne kalkulatoren",
+            "next tab then zoom in",
+            "åpne vg.no i nettleseren",
+            "open example.org in my browser",
+        ] {
+            assert!(direct_plan(phrase).is_some(), "{phrase}");
+            assert_eq!(direct_plan(phrase), plan::parse(phrase));
+        }
+        for phrase in [
+            "open calculator and send it",
+            "next tab then click send",
+            "don't open calculator",
+            "åpne epost og send til johan",
+            "ask claude what's next",
+            "how do i open my email",
+            "sjekk ikke kalenderen",
+            "open my email for work@example.org",
+            "record my meeting",
+            "open vg.no",
+            "open example.org/AbCd in my browser",
+            "open example.org in my browser then send",
+            "kan du ikke åpne kalkulatoren",
+            "next tab then zoom in then delete",
+        ] {
+            assert!(direct_plan(phrase).is_none(), "{phrase}");
         }
     }
 

@@ -252,6 +252,10 @@ impl Memory {
         }
     }
 
+    pub(crate) fn observing_enabled(&self) -> bool {
+        self.rules.apps || self.rules.recent
+    }
+
     // Only explicit user interactions reach the UIA reader. The event listener
     // has no route to browser or chat metadata.
     pub fn observe(&mut self, target: &Target) {

@@ -11,9 +11,24 @@ pub(super) struct Job {
     receiver: mpsc::Receiver<Result<Event, String>>,
     cancel: Arc<AtomicBool>,
     pack: Option<downloads::Pack>,
+    begin: Option<mpsc::Sender<()>>,
 }
 
 impl Panel<'_> {
+    pub(super) fn prepare_install(&self, release: impl FnOnce(downloads::Pack)) {
+        let pending = self
+            .job
+            .borrow_mut()
+            .as_mut()
+            .and_then(|job| Some((job.pack?, job.begin.take()?, job.cancel.clone())));
+        if let Some((pack, begin, cancel)) = pending
+            && !cancel.load(Ordering::Acquire)
+        {
+            release(pack);
+            let _ = begin.send(());
+        }
+    }
+
     pub(super) fn running_install(&self) -> bool {
         self.job
             .borrow()
@@ -49,9 +64,18 @@ impl Panel<'_> {
         let (tx, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
+        // Only an accepted install waits for the owning thread to release
+        // leases. Dropping the panel or cancelling must never start a download.
+        let (begin, ready) = pack.map(|_| mpsc::channel()).unzip();
         if std::thread::Builder::new()
             .name("glide-settings".into())
             .spawn(move || {
+                if let Some(ready) = ready
+                    && (ready.recv().is_err() || stop.load(Ordering::Acquire))
+                {
+                    let _ = tx.send(Err("Installation cancelled.".to_owned()));
+                    return;
+                }
                 if stop.load(Ordering::Acquire) && pack.is_none() {
                     return;
                 }
@@ -67,6 +91,7 @@ impl Panel<'_> {
             receiver,
             cancel,
             pack,
+            begin,
         }));
         self.note(status);
     }
@@ -188,4 +213,41 @@ impl Panel<'_> {
         );
         self.refresh();
     }
+}
+
+#[test]
+fn only_an_accepted_install_releases_its_leases_before_work_starts() {
+    use downloads::Pack;
+    use std::time::Duration;
+
+    with_panel(&mut json!({}), Path::new(""), |ui| {
+        ui.command(DOWNLOADS);
+        ui.prepare_install(|_| panic!("opening Downloads must keep both engines warm"));
+        let (started, signal) = mpsc::channel();
+        ui.start_job(Some(Pack::Multilingual), "", move |_, _| {
+            let _ = started.send(());
+            Ok(Event::Text("Done".into()))
+        });
+        ui.prepare_install(|pack| {
+            assert_eq!(pack, Pack::Multilingual);
+            assert!(matches!(signal.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        });
+        signal.recv_timeout(Duration::from_secs(2)).unwrap();
+        ui.prepare_install(|_| panic!("leases already released"));
+        ui.stop_background();
+
+        let (started, signal) = mpsc::channel();
+        ui.start_job(Some(Pack::ReplyVoices), "", move |_, _| {
+            let _ = started.send(());
+            Ok(Event::Text("Unexpected".into()))
+        });
+        ui.stop_install();
+        ui.prepare_install(|_| panic!("cancelled before dispatch"));
+        assert_eq!(
+            signal.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        Ok(false)
+    })
+    .unwrap();
 }

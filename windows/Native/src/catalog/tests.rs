@@ -282,6 +282,143 @@ fn exact_protocol_and_role_order() {
 }
 
 #[test]
+fn complete_purpose_requests_resolve_locally_to_one_installed_app() {
+    let catalog = Catalog::index(
+        vec![
+            desktop("Excel", r"C:\Fixture\excel.exe"),
+            desktop("PowerPoint", r"C:\Fixture\powerpnt.exe"),
+            desktop("Word", r"C:\Fixture\winword.exe"),
+            desktop("Spotify", r"C:\Fixture\spotify.exe"),
+            desktop("Photos", r"C:\Fixture\photos.exe"),
+            desktop("OneNote", r"C:\Fixture\onenote.exe"),
+            desktop("Microsoft Edge", r"C:\Fixture\msedge.exe"),
+            desktop("VLC media player", r"C:\Fixture\vlc.exe"),
+        ],
+        |_| None,
+    );
+    for (request, name) in [
+        ("Open a tool for editing spreadsheets", "Excel"),
+        ("Åpne et program til å lage regneark.", "Excel"),
+        (
+            "Launch an application for making slide presentations",
+            "PowerPoint",
+        ),
+        ("Opne eit verktøy for å laga presentasjonar", "PowerPoint"),
+        ("Open something to write a document", "Word"),
+        ("Åpne noe for å spille musikk", "Spotify"),
+        ("Open an app for listening to music", "Spotify"),
+        ("Åpne en app for å se på bilder", "Photos"),
+        ("Open something for taking notes", "OneNote"),
+        ("Open a program for reading PDF files", "Microsoft Edge"),
+        ("Åpne en app for å lese PDF-filer", "Microsoft Edge"),
+        ("Open a program to browse the web", "Microsoft Edge"),
+        ("Opne noko for å sjå videoar", "VLC media player"),
+        ("Åpne et program for å redigere ren tekst", "Notepad"),
+        ("Open something to manage my files", "File Explorer"),
+        ("Open a tool for doing calculations", "Calculator"),
+    ] {
+        let id = catalog
+            .described_role(request)
+            .unwrap_or_else(|| panic!("{request}"));
+        assert_eq!(catalog.resolve(id).unwrap().name, name, "{request}");
+        let prefs = crate::Prefs::from_settings(Some(&json!({})));
+        assert!(
+            matches!(
+                crate::workflow::compile(request, &catalog, &prefs).as_deref(),
+                Some([crate::workflow::Action::App(app, None)]) if app.name == name
+            ),
+            "{request}"
+        );
+    }
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    assert!(matches!(
+        crate::workflow::compile("Open a tool for editing spreadsheets then open a program to play music", &catalog, &prefs).as_deref(),
+        Some([crate::workflow::Action::App(a,None), crate::workflow::Action::App(b,None)]) if a.name == "Excel" && b.name == "Spotify"
+    ));
+    assert!(
+        crate::workflow::compile(
+            "Open a tool for editing spreadsheets then open missing-program",
+            &catalog,
+            &prefs
+        )
+        .is_none()
+    );
+    for (name, expected) in [
+        ("my audio player", "Spotify"),
+        ("videospilleren min", "VLC media player"),
+        ("ordbehandleren", "Word"),
+        ("picture viewer", "Photos"),
+    ] {
+        assert_eq!(catalog.resolve(name).unwrap().name, expected);
+    }
+}
+
+#[test]
+fn descriptions_never_grant_a_second_action_or_override_an_identity() {
+    let catalog = Catalog::index(
+        vec![
+            desktop("Word", r"C:\Office\winword.exe"),
+            desktop("Word processor", r"C:\Other\processor.exe"),
+            desktop("Editor", r"C:\Other\editor.exe"),
+            desktop("Spotify", r"C:\Apps\spotify.exe"),
+            desktop("iTunes", r"C:\Apps\itunes.exe"),
+            desktop("Excel", r"C:\Apps\excel.exe"),
+            desktop("Excel", r"C:\Other\excel.exe"),
+        ],
+        |_| None,
+    );
+    for request in [
+        "Open a tool for editing spreadsheets",
+        "Open a tool for editing documents and sending them",
+        "Open a program for editing documents in Word",
+        "Open an app to play music",
+        "Open an app to edit photos",
+        "Open something to read mail",
+        "Open an app to check my calendar",
+        "Open an app for sending messages",
+        "Open a tool to write text\nOpen Notes",
+        "Open an app to edit text and click Send",
+        "Åpne et program for å skrive til Lars",
+        "Åpne noe for å redigere dokumenter i Editor",
+        "Åpne et program for å slette filer",
+        "Don't open something to write a document",
+        "Open something to write documents?",
+    ] {
+        assert_eq!(catalog.described_role(request), None, "{request}");
+    }
+    assert!(catalog.resolve("word processor").is_none());
+    assert!(!catalog.can_suggest_role("Open an app to play music"));
+    assert!(!catalog.can_suggest_role("Open a tool for editing documents in Word"));
+    assert!(!catalog.can_suggest_role("Open an app for editing slides in PowerPoint"));
+    assert_eq!(catalog.resolve("Word").unwrap().name, "Word");
+}
+
+#[test]
+fn cached_shortlists_remain_in_catalog_order() {
+    let catalog = Catalog::index(
+        vec![
+            desktop("Excel", r"C:\Apps\excel.exe"),
+            desktop("Word", r"C:\Office\winword.exe"),
+            desktop("Spotify", r"C:\Apps\spotify.exe"),
+            desktop("OneNote", r"C:\Apps\onenote.exe"),
+        ],
+        |_| None,
+    );
+    for (role, _) in &catalog.role_options {
+        let related = roles::related(role);
+        if let Some(&key) = related.first() {
+            let expected: Vec<_> = catalog
+                .role_options
+                .iter()
+                .filter(|(id, _)| related.contains(&id.as_str()))
+                .cloned()
+                .collect();
+            assert_eq!(catalog.shortlists[key], expected);
+        }
+    }
+}
+
+#[test]
 fn purpose_hints_narrow_choices_without_silently_substituting_roles() {
     for (text, id) in [
         ("Open a tool for editing spreadsheets", "spreadsheets"),

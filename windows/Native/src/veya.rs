@@ -274,7 +274,7 @@ pub fn open(dir: &Path, hash: &str, anonymous: bool) -> Result<Client, String> {
     });
     let _english_files = english_files.ok_or("Install Veya from Downloads.")?;
     let threads = thread::available_parallelism()
-        .map_or(1, |n| n.get().min(6))
+        .map_or(1, |n| inference_threads(n.get()))
         .to_string();
     let mut args: Vec<&OsStr> = vec![
         "--model".as_ref(),
@@ -325,6 +325,16 @@ pub fn open(dir: &Path, hash: &str, anonymous: bool) -> Result<Client, String> {
             version: 1,
         } => Ok(client),
         _ => Err(INVALID.into()),
+    }
+}
+
+// On the 32-thread desktop, eight intra-op threads reduced uncached p95
+// without changing decisions. Preserve the previous cap on smaller hosts.
+fn inference_threads(available: usize) -> usize {
+    if available >= 16 {
+        8
+    } else {
+        available.clamp(1, 6)
     }
 }
 
@@ -532,8 +542,22 @@ fn request(
         canonical_order: bool,
         cache: bool,
     }
-    let mut bytes = vec![0; LIMIT + 1];
-    let mut body = &mut bytes[..LIMIT];
+    // Most commands fit in a single KiB. Bound the write as we serialize,
+    // including JSON escaping, without zeroing a maximum-size frame per turn.
+    struct Body(Vec<u8>);
+    impl Write for Body {
+        fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
+            if part.len() > LIMIT - self.0.len() {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            self.0.extend_from_slice(part);
+            Ok(part.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut body = Body(Vec::with_capacity(1024));
     serde_json::to_writer(
         &mut body,
         &Selection {
@@ -554,16 +578,21 @@ fn request(
         },
     )
     .map_err(|_| INVALID_REQUEST)?;
-    let used = LIMIT - body.len();
-    bytes[used] = b'\n';
-    bytes.truncate(used + 1);
-    Ok(bytes)
+    body.0.push(b'\n');
+    Ok(body.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn leave_cpu_capacity_for_the_desktop() {
+        for (threads, chosen) in [(1, 1), (4, 4), (6, 6), (8, 6), (12, 6), (16, 8), (32, 8)] {
+            assert_eq!(inference_threads(threads), chosen);
+        }
+    }
 
     fn catalog() -> Vec<(String, String)> {
         [

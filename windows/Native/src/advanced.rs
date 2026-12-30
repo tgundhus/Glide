@@ -593,7 +593,7 @@ impl Panel<'_> {
         }
     }
 
-    fn run(&self) -> Result<bool, String> {
+    fn run(&self, mut before_install: impl FnMut(downloads::Pack)) -> Result<bool, String> {
         // SAFETY: this explicit settings window owns the message queue on this
         // thread. The timer polls worker results, never the user's desktop.
         unsafe {
@@ -606,6 +606,8 @@ impl Panel<'_> {
             self.check_provider(false);
             let mut msg = MSG::default();
             while self.exit.get().is_none() && !self.failure.get() {
+                // Keep the controller borrow on this stack, outside Win32 callbacks.
+                self.prepare_install(&mut before_install);
                 match GetMessageW(&mut msg, null_mut(), 0, 0) {
                     -1 => return Err("Couldn’t read settings events.".into()),
                     0 => return Ok(false),
@@ -818,8 +820,12 @@ impl Drop for Panel<'_> {
     }
 }
 
-pub fn show(profile: &mut Value, dir: &Path) -> Result<bool, String> {
-    with_panel(profile, dir, |panel| panel.run())
+pub fn show(
+    profile: &mut Value,
+    dir: &Path,
+    before_install: impl FnMut(downloads::Pack),
+) -> Result<bool, String> {
+    with_panel(profile, dir, |panel| panel.run(before_install))
 }
 
 #[test]
