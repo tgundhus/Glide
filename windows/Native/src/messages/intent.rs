@@ -16,16 +16,34 @@ macro_rules! pattern {
     }};
 }
 
+macro_rules! chat_app {
+    () => { r"(?:battle[ .]?net|bnet|(?:(?:microsoft|ms) +)?teams|matter *most|slack|discord|whatsapp|signal|telegram)" };
+}
 macro_rules! app {
-    () => { r"(?:battle[ .]?net|bnet|(?:(?:microsoft|ms) +)?teams|matter *most|slack|discord|whatsapp|signal|telegram|gmail|outlook|e-?(?:mail|post))" };
+    () => {
+        concat!(r"(?:", chat_app!(), r"|gmail|outlook|e-?(?:mail|post))")
+    };
 }
 macro_rules! location {
     () => {
-        r"(?:in|on|via|using|i|på) +"
+        r"(?:in|on|via|using|through|over|i|på|inne i|inne på|gjennom) +"
     };
 }
 macro_rules! message {
-    () => { r"(?:(?:a|the|en|ei) +)?(?:(?:direct|private|direkte|privat) +)?(?:message|dm|melding|direktemelding|beskjed)" };
+    () => {
+        concat!(
+            r"(?:(?:a|the|en|ei) +)?(?:(?:direct|private|direkte|privat) +)?",
+            r"(?:(?P<service>",
+            chat_app!(),
+            r")(?: +|-))?",
+            r"(?:message|dm|melding|direktemelding|beskjed)"
+        )
+    };
+}
+macro_rules! conversation {
+    () => {
+        r"(?:(?:the|my) +)?(?:chat(?:ten)?|conversation|samtalen?) +(?:with|med)"
+    };
 }
 
 fn channel(name: &str) -> Channel {
@@ -39,7 +57,11 @@ fn channel(name: &str) -> Channel {
 
 fn courtesy(text: &str) -> &str {
     let lead = pattern!(
-        r"^(?:(?:hey|hei|hello) +glide[,!]? +)?(?:(?:please|vennligst),? +)?(?:(?:can|could|would|will) +you +|(?:kan|kunne|vil) +du +)?(?:(?:please|vennligst|vær så snill(?: å)?),? +)?"
+        r"^(?:(?:okay|ok|greit|um+|uh+|eh+|øh+)[, ]+)?",
+        r"(?:(?:(?:hey|hei|hello) +)?glide[,.! ]+)?(?:(?:please|vennligst),? +)?",
+        r"(?:(?:can|could|would|will) +you +|(?:kan|kunne|vil) +du +|",
+        r"i(?:'d|’d| would) like you to |i (?:want|need) you to |jeg vil at du skal |har du mulighet til å )?",
+        r"(?:(?:please|vennligst|vær(?:e)? så snill(?: å)?),? +)?(?:(?:just|bare) +)?"
     );
     text[lead.find(text).unwrap().end()..].trim_start()
 }
@@ -47,9 +69,21 @@ fn courtesy(text: &str) -> &str {
 fn prefix(text: &str) -> (Option<Channel>, &str) {
     let text = courtesy(text);
     if let Some(c) = pattern!(
+        r"^(?:i have|jeg har) +(",
+        chat_app!(),
+        r") +(?:open|åpen|åpent)[,.!]+ +"
+    )
+    .captures(text)
+    {
+        return (
+            Some(channel(&c[1])),
+            courtesy(&text[c.get(0).unwrap().end()..]),
+        );
+    }
+    if let Some(c) = pattern!(
         r"^(?:(?:open|launch|switch to|go to|in|on|start|åpne|gå til|bytt til|i|på) +)?(",
         app!(),
-        r")\b[ ,.:]*(?:(?:and then|and|then|og så|og deretter|og|så|deretter),? +)?"
+        r")\b(?: +for (?:meg|me)\b)?[ ,.:]*(?:(?:and then|and|then|og så|og deretter|og|så|deretter),? +)?"
     )
     .captures(text)
     {
@@ -74,9 +108,17 @@ pub(super) fn matches(text: &str) -> bool {
         return false;
     }
     pattern!(r"^(?:(?:ikke|aldri|do not|don['’]?t|never) +)?(?:sende?|(?:direct +)?message|dm|text|tell|ask|spør(?:re)?|reply|",
-        r"(?:write|skrive?|draft|compose) +(?:(?:to|til)\b|", message!(),r"\b)|(?:open|show|find|åpne|vis|finn) +(?:the +)?(?:chat(?:ten)?|samtalen) +(?:with|med))\b").is_match(command)
-        || pattern!(r"\b(?:message|dm|melding|direktemelding|beskjed) +(?:til|to)\b").is_match(text)
-        || app.is_some() && pattern!(r"\b(?:find|finn|sende?|message|melding|dm|skrive?|write|compose|draft)\b").is_match(command)
+        r"(?:write|skrive?|draft|compose) +(?:(?:to|til)\b|", message!(),r"\b)|(?:open|show|find|go to|åpne|vis|finn|gå til) +",conversation!(),r")\b").is_match(command)
+        // Recognize incomplete and unsupported addressing locally as well.
+        // The stricter parser below is the only path to a write.
+        || pattern!(
+            r"\b(?:message|dm|melding|direktemelding|beskjed|tekstmelding) +(?:til|to)\b|",
+            r"\b(?:write|draft|compose|skrive?|sende?) +[^\r\n:]{1,100}?\b(?:message|dm|melding|direktemelding|beskjed)\b|",
+            r"^(?:svar(?:e)? +(?:til|på (?:melding(?:en)?|chatten))|respond to|si til)\b|",
+            r"^(?:svar(?:e)?|reply|respond) +[^:\r\n]+(?::| (?:på|i|on|in) ",chat_app!(),r"\b)|",
+            r"\b(?:sende? +(?:to|til)|skriv(?:e)? til|write to)\b[^:\r\n]*[:«“]"
+        ).is_match(command)
+        || app.is_some() && pattern!(r"\b(?:find|finn|sende?|message|melding|dm|skrive?|write|compose|draft|",conversation!(),r")\b").is_match(command)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -95,7 +137,7 @@ fn valid_name(name: &str) -> bool {
 fn parts(text: &str) -> (&str, &str, bool) {
     let split = pattern!(
         r" +[-–—] +|[–—]|: *|[ ,]+(?:(?:and|og) +)?(?:say(?:ing)?|that says|with the text|si(?: at)?|med teksten|som sier|",
-        r"(?P<ask>ask(?:ing)?|spør(?:re)?|høre?)(?: +(?:ham|han|henne|him|her|them))?)\b[ ,:]*|",
+        r"(?P<ask>ask(?:ing)?|(?:der du )?spør(?:re)?|høre?)(?: +(?:ham|han|henne|him|her|them))?)\b[ ,:]*|",
         r#"[ ,]+(?P<quote>["“«‘'])|(?:[,.] *| +)(?P<word>if|whether|om|hei|hallo|kommer du|kan du|er du|blir du|hva|hvordan|takk|hi|hello|hey|can you|are you|will you|what|how|thanks)\b"#
     );
     let Some(found) = split.captures(text) else {
@@ -141,7 +183,8 @@ fn literal(body: &str, send: bool) -> Result<&str, &'static str> {
             send && pattern!(
                 r"\b(?:cancel|never mind|hold on|wait|stop|not|no|don['’]?t|never|instead|unless|only if|if he|if she|if they|",
                 r"ikke|nei|aldri|vent|avbryt|stopp|glem det|i stedet|isteden|bare hvis|hvis han|hvis hun|hvis de|",
-                r"sende?|message|dm|forward|submit|videresend)\b|\b(?:and|then|og|så|deretter),? +(?:open|click|delete|press|share|write|tell|ask|skriv|åpne|klikk|slett|trykk|del|spør(?:re)?)\b|",
+                r"scratch that|make that a draft|(?:just|only) draft|bare (?:et )?utkast|kun (?:et )?utkast|",
+                r"sende?|message|dm|forward|submit|videresend)\b|\b(?:and|then|og|så|deretter),? +(?:open|click|delete|press|share|write|tell|ask|text|reply|call|skriv|åpne|klikk|slett|trykk|del|spør(?:re)?|svar|ring)\b|",
                 r"[ ,]+", location!(),app!(),r"[.!?]*$"
             ).is_match(body) {return Err(UNCLEAR)}
         body
@@ -175,6 +218,7 @@ fn head(text: &str) -> Result<Head<'_>, &'static str> {
         return Err(HELP);
     }
     let (mut app, text) = prefix(text.trim());
+    let named_app = app.is_some();
     let mut bind = |name: &str| {
         let value = channel(name);
         if app.is_some_and(|old| old != value || old == Channel::Other) {
@@ -188,7 +232,9 @@ fn head(text: &str) -> Result<Head<'_>, &'static str> {
     let mut ask = false;
     let mut person_first = false;
     let open_chat = pattern!(
-        r"^(?:open|show|find|åpne|vis|finn) +(?:the +)?(?:chat(?:ten)?|samtalen) +(?:with|med) +"
+        r"^(?:open|show|find|go to|åpne|vis|finn|gå til) +",
+        conversation!(),
+        r" +"
     );
     let addressed = pattern!(
         r"^(?:(?P<verb>sende?|draft|compose|write|skrive?) +(?:",
@@ -201,13 +247,24 @@ fn head(text: &str) -> Result<Head<'_>, &'static str> {
         r"(?P<first>sende?|write|skrive?)) +"
     );
     let mut find = false;
-    let rest = if let Some(c) = open_chat.find(text) {
+    let chat = open_chat.find(text).or_else(|| {
+        // "Open Teams chat with ..." has already consumed "Open Teams".
+        if named_app {
+            pattern!(r"^", conversation!(), r" +").find(text)
+        } else {
+            None
+        }
+    });
+    let rest = if let Some(c) = chat {
         open = true;
         &text[c.end()..]
     } else if let Some(c) = pattern!(r"^(?:ask|spør(?:re)?) +").find(text) {
         ask = true;
         &text[c.end()..]
     } else if let Some(c) = addressed.captures(text) {
+        if let Some(x) = c.name("service") {
+            bind(x.as_str())?;
+        }
         if let Some(x) = c.name("app") {
             bind(x.as_str())?;
         }
@@ -243,6 +300,9 @@ fn head(text: &str) -> Result<Head<'_>, &'static str> {
         )
         .captures(target)
         .ok_or(HELP)?;
+        if let Some(x) = compose.name("service") {
+            bind(x.as_str())?;
+        }
         send = compose["verb"].to_lowercase().starts_with("send");
         target = target[..compose.get(0).unwrap().start()].trim_end();
     }
@@ -253,16 +313,29 @@ fn head(text: &str) -> Result<Head<'_>, &'static str> {
         app!(),
         r")$"
     );
+    // The service can come either before or after the message noun in
+    // "send Alex on Teams a message". Never discard conflicting destinations.
+    let mut destination_seen = false;
     if let Some(c) = destination.captures(target) {
         bind(&c[1])?;
         target = target[..c.get(0).unwrap().start()].trim_end();
+        destination_seen = true;
+    }
+    if person_first {
+        let suffix = pattern!(r" +", message!(), r"$")
+            .captures(target)
+            .ok_or(HELP)?;
+        if let Some(x) = suffix.name("service") {
+            bind(x.as_str())?;
+        }
+        target = target[..suffix.get(0).unwrap().start()].trim_end();
+        if !destination_seen && let Some(c) = destination.captures(target) {
+            bind(&c[1])?;
+            target = target[..c.get(0).unwrap().start()].trim_end();
+        }
     }
     if find && app.is_none() {
         return Err(HELP);
-    }
-    if person_first {
-        let suffix = pattern!(r" +", message!(), r"$").find(target).ok_or(HELP)?;
-        target = target[..suffix.start()].trim_end();
     }
     let recipient = target.split_whitespace().collect::<Vec<_>>().join(" ");
     if !valid_name(&recipient) {

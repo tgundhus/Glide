@@ -129,8 +129,101 @@ fn bilingual_literal_request_keeps_the_original_words() {
 }
 
 #[test]
+fn spoken_addressing_preserves_destination_and_the_literal_body() {
+    for (text, who, body, send, app) in [
+        (
+            "Glide, kan du være så snill å sende en Teams-melding til Johan Moen: «Kommer du inn?»",
+            "Johan Moen",
+            "Kommer du inn?",
+            true,
+            Channel::Teams,
+        ),
+        (
+            "Okay, Glide, could you please write Lars Christian a message on Mattermost saying “What are you up to?”",
+            "Lars Christian",
+            "What are you up to?",
+            false,
+            Channel::Mattermost,
+        ),
+        (
+            "I have Mattermost open. Write a message to Lars Christian and say, “What are you up to?”",
+            "Lars Christian",
+            "What are you up to?",
+            false,
+            Channel::Mattermost,
+        ),
+        (
+            "Jeg har Mattermost åpent, skriv Lars Christian en melding: «Hei,  har du tid?»",
+            "Lars Christian",
+            "Hei,  har du tid?",
+            false,
+            Channel::Mattermost,
+        ),
+        (
+            "Har du mulighet til å sende Johan Moen på Teams en melding: «Klokka 14:30?»",
+            "Johan Moen",
+            "Klokka 14:30?",
+            true,
+            Channel::Teams,
+        ),
+        (
+            "I'd like you to send Sondre a Battle.net message: Have you got plans for Christmas?",
+            "Sondre",
+            "Have you got plans for Christmas?",
+            true,
+            Channel::Battle,
+        ),
+        (
+            "Åpne Teams for meg, og så skriv Johan en melding: «Åpne Notisblokk og skriv Hei»",
+            "Johan",
+            "Åpne Notisblokk og skriv Hei",
+            false,
+            Channel::Teams,
+        ),
+    ] {
+        assert!(matches(text), "{text}");
+        let req = intent::parse(text).unwrap_or_else(|e| panic!("{text} {e}"));
+        assert_eq!(req.recipient, who, "{text}");
+        assert_eq!(req.body.as_deref(), Some(body), "{text}");
+        assert_eq!(req.send, send, "{text}");
+        assert_eq!(req.app, Some(app), "{text}");
+    }
+}
+
+#[test]
+fn chat_navigation_never_infers_a_message() {
+    for text in [
+        "Open Teams chat with Johan",
+        "Go to my conversation with Johan in Teams",
+        "Gå til samtalen med Johan inne på Teams",
+        "Hei Glide, kan du åpne chatten med Johan i Teams?",
+    ] {
+        assert!(matches(text), "{text}");
+        let req = intent::parse(text).unwrap();
+        assert_eq!(req.app, Some(Channel::Teams));
+        assert_eq!(req.recipient, "Johan");
+        assert!(!req.send && req.body.is_none());
+    }
+}
+
+#[test]
 fn unsafe_or_unclear_requests_stay_local() {
     for text in [
+        "In Teams, send a Mattermost message to Johan: Hi",
+        "Skriv Lars Christian på Mattermost en Teams-melding: Hei!",
+        "I have Slack open. Send a Teams message to Alex: Hi",
+        "Send a Teams message to Alex and Bob: Hi",
+        "Skriv Johan og Lars en melding: Hei",
+        "Glide, ikke send Johan en melding: Hei!",
+        "Could you send to Johan: Hi, scratch that",
+        "Send til Johan: Hei, bare et utkast",
+        "Send to Johan: Hi and text someone else",
+        "Svar på meldingen fra Lars Christian: Hei!",
+        "Kan du svare Johan på Teams: Kommer snart!",
+        "Respond to Alex on Slack: See you later",
+        "Could you write Johan a message: My password is secret",
+        "Can you send a Teams message to Johan: /quit",
+        "Do not write Lars Christian a message in Mattermost: Hi",
         "Skriv til Johan på Teams",
         "Send to Johan: /quit",
         "Send to @all: Hi!",
@@ -163,6 +256,10 @@ fn unsafe_or_unclear_requests_stay_local() {
         "Click Send",
         "Skriv i Notisblokk: Hei",
         "Tell me about Saturn",
+        "Open my inbox and tell me what meetings I have today",
+        "Hvordan skriver jeg til en fil?",
+        "How do I write to a CSV file?",
+        "Svar på dette spørsmålet",
         "What game am I playing?",
         "Spør ChatGPT om WoW",
         "Send an email to john@example.org: Hi",
@@ -195,6 +292,13 @@ fn indirect_speech_needs_an_editable_literal_and_a_fresh_submission() {
     assert!(reviewed.send);
     assert!(intent::suggest(text, None, |_| Some("Sondresen Example".into())).is_none());
     assert!(intent::suggest(text, None, |_| None).is_none());
+    let variant = "Glide, kan du sende en melding til Sondre på Battle.net der du spør om han har noen planer for jul?";
+    assert!(matches(variant));
+    assert!(intent::parse(variant).is_err());
+    assert_eq!(
+        intent::suggest(variant, None, |_| panic!()).unwrap(),
+        "Battle.net, send til Sondre: «Har du noen planer for jul?»",
+    );
 }
 
 #[test]

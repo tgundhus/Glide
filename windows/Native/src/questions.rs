@@ -40,7 +40,17 @@ fn phrase(text: &str) -> &str {
         r"^(?:(?:(?:hi|hei|hello|hey)(?: glide)?|glide|please|vennligst|can you|could you|would you|kan du|kunne du)[,.! ]+)+"
     );
     let start = lead.find(text).map_or(0, |m| m.end());
-    text[start..].trim_end_matches(['?', '.', '!', ' '])
+    let words = text[start..].trim_end_matches(['?', '.', '!', ' ']);
+    // Only unwrap an indirect question. Keep "tell me more" dependent on
+    // a thread and let the caller check the entire original request first.
+    let indirect = re!(
+        r"^(?:tell me|do you know|i wonder|i'm wondering|fortell(?:e)? meg|vet du|jeg lurer på) ",
+        r"((?:who|what|which|when|where|why|how|hvem|hva|hvilke[nrt]?|hvor|hvorfor|når|hvordan)\b.+)$"
+    );
+    indirect
+        .captures(words)
+        .and_then(|m| m.get(1))
+        .map_or(words, |m| m.as_str())
 }
 
 // Keep this independent of the command parser. A partial match, an unsupported
@@ -125,7 +135,7 @@ fn visual(text: &str, target: &Target) -> bool {
         r"^(?:explain this|explain what i see|summari[sz]e this|what(?: is|'s) (?:this|that|it) about|oppsummer (?:dette|denne)|",
         r"hva handler (?:dette|denne|det|den) om|hva er det for noe|describe (?:this|the screen)|what(?: is|'s) this|what does this mean|",
         r"what (?:can i see|do i do|should i do) here|how (?:do|can|should) i (?:fix|solve|use|complete|beat) this|help me with this|",
-        r"forklar dette|beskriv (?:dette|skjermen)|hva er dette|hva betyr dette|hva gjør jeg her|hva (?:skal|bør) jeg gjøre (?:her|nå|videre)|",
+        r"forklar(?:e)? dette|beskriv(?:e)? (?:dette|skjermen)|hva er dette|hva betyr dette|hva gjør jeg her|hva (?:skal|bør) jeg gjøre (?:her|nå|videre)|",
         r"hvordan (?:fikser|løser|bruker|klarer) jeg dette|hjelp meg med dette)\b"
     ).is_match(text)
 }
@@ -145,20 +155,31 @@ struct Thread {
 
 impl Thread {
     fn continues(&self, text: &str, image: bool) -> bool {
-        let Some((question, answer)) = self.turns.last() else {
+        let Some((_, answer)) = self.turns.last() else {
             return false;
         };
         if re!(r"^(?:new (?:topic|question)|unrelated|change of topic|nytt (?:tema|spørsmål)|bytt tema)\b").is_match(text) {
             return false;
         }
-        if image && self.visual_topic && version(text) && version(&normalize(question)) {
+        if image
+            && self.visual_topic
+            && version(text)
+            && self.turns.iter().rev().any(|(q, _)| version(&normalize(q)))
+        {
             return true;
         }
+        // A conjunction alone is weak evidence. In particular, a person's
+        // name after "and" or "og" must not turn into a provider request.
         if re!(
-            r"^(?:why$|how so|how (?:can|do|did) you (?:tell|know)|and|but|also|continue|go on|what about|which one|",
-            r"what else|elaborate|more details|hvorfor$|hvordan da|hvordan (?:vet|ser) du|fortsett|og|men|hva med|hvilken av|mer om|utdyp|forklar nærmere|",
-            r"this one|the other|you said|your answer|follow[ -]?up|the (?:first|second|third|last) one|du sa|svaret ditt|den (?:første|andre|siste))\b|",
-            r"^(?:who|what|which|when|where|why|how|is|are|does|do|can|explain|describe|tell me about|hvem|hva|hvor|hvorfor|når|hvordan|er|kan|forklar|beskriv)",
+            r"^(?:and|but|also|og|men) (?:what|which|why|how|when|hva|hvilke[nrt]?|hvorfor|hvordan|når)\b|",
+            r"^(?:why|how so|and now|og nå|continue|go on|elaborate|more details|tell me (?:a little )?more|in simpler terms|",
+            r"what(?:'s| is) next|what should i do next|what(?:'s| is) the next step|",
+            r"hvorfor|hvordan da|fortsett|utdyp(?:e)?|fortell(?:e)? (?:meg )?(?:litt )?mer|forklar(?:e)? (?:litt )?(?:mer|nærmere|enklere)|",
+            r"hva nå|hva (?:skal|bør) jeg gjøre (?:nå|videre)|hva er neste (?:steg|trinn)|",
+            r"this one|the other|the (?:first|second|third|last) one|den (?:første|andre|siste))$|",
+            r"^(?:how (?:can|do|did) you (?:tell|know)|what about|which one|what else|hvordan (?:vet|ser) du|hva med|hvilken av|mer om|",
+            r"you said|your answer|follow[ -]?up|du sa|svaret ditt)\b|",
+            r"^(?:who|what|which|when|where|why|how|is|are|does|do|can|explain|describe|tell me about|hvem|hva|hvor|hvorfor|når|hvordan|er|kan|forklar(?:e)?|beskriv(?:e)?)",
             r"\b.*\b(?:it|that|those|them|this one|you said|your answer|den|det|disse|samme|du sa|svaret ditt)\b"
         ).is_match(text) {
             return true;
@@ -175,6 +196,8 @@ impl Thread {
                     | "yes please"
                     | "ja"
                     | "ja takk"
+                    | "ja gjerne"
+                    | "gjerne"
                     | "both"
                     | "begge"
                     | "first"
@@ -191,7 +214,10 @@ impl Thread {
 // A request for instructions takes priority over "show me <control>".
 // A literal Guide button is still a navigation target.
 pub(crate) fn guide_request(text: &str) -> bool {
-    re!(r"(?i)^(?:find|show me|finn|vis meg) (?:a |an |en )?(?:(?:guide|walkthrough|gjennomgang|veiledning) (?:for|to|til|om|av|through) |(?:how|hvordan) )").is_match(text)
+    re!(
+        r"(?i)^(?:(?:find|show me|finn|vis meg) (?:a |an |en )?(?:(?:guide|walkthrough|gjennomgang|veiledning) (?:for|to|til|om|av|through) |(?:how|hvordan) )|",
+        r"(?:where (?:is|can i find) (?:this|my current|the current) quest|hvor (?:er|finner jeg) (?:questen|dette oppdraget|denne questen))[?.! ]*$)"
+    ).is_match(text)
 }
 
 impl History {
@@ -233,11 +259,17 @@ impl History {
             return (Route::Review, false);
         }
         let normalized = normalize(text);
-        let words = phrase(&normalized);
-        if words.is_empty() || private(&normalized) || command(&normalized) {
+        if private(&normalized) || command(&normalized) {
             return (Route::Review, false);
         }
-        let guide = guide_request(words)
+        let topic = re!(r"^(?:new (?:topic|question)|nytt (?:tema|spørsmål))[,:.! ]+");
+        let start = topic.find(&normalized);
+        let words = phrase(start.map_or(normalized.as_str(), |m| &normalized[m.end()..]));
+        if words.is_empty() {
+            return (Route::Review, false);
+        }
+        let instructions = guide_request(words);
+        let guide = instructions
             || re!(
                 r"^(?:find|show me|finn|vis meg) (?:a |an |en )?(?:guide|walkthrough|how|hvordan)\b"
             )
@@ -247,8 +279,9 @@ impl History {
         {
             return (Route::Review, false);
         }
+        let previous = saved.as_ref().filter(|_| start.is_none());
         let image = visual(words, target)
-            || saved.as_ref().is_some_and(|thread| {
+            || previous.is_some_and(|thread| {
                 thread.visual_topic
                     && matches!(
                         words,
@@ -263,17 +296,15 @@ impl History {
                             | "hva med denne"
                     )
             });
-        let follow = saved
-            .as_ref()
-            .is_some_and(|thread| thread.continues(words, image));
+        let follow = previous.is_some_and(|thread| thread.continues(words, image));
         let question = re!(
             r"^(?:who|what|which|when|where|why|how|is|are|does|do|can|explain|describe|summari[sz]e|tell me about|help me with|",
-            r"hvem|hva|hvilke[nrt]?|hvor|hvorfor|når|hvordan|er|kan|forklar|beskriv|oppsummer|hjelp(?:e)? meg med)\b|",
+            r"hvem|hva|hvilke[nrt]?|hvor|hvorfor|når|hvordan|er|kan|forklar(?:e)?|beskriv(?:e)?|oppsummer(?:e)?|hjelp(?:e)? meg med)\b|",
             r"^(?:i'm playing|i am playing|jeg spiller)\b.+\b(?:what|which|how|hva|hvilken|hvordan)\b"
         ).is_match(words);
         let route = if image && (question || guide || follow) {
             Route::Visual
-        } else if !image && (question || follow) {
+        } else if !image && (question || follow || instructions) {
             Route::Text
         } else {
             Route::Review
@@ -407,6 +438,8 @@ mod tests {
             "Show me a guide for this quest",
             "Show me a guide for my current quest",
             "Vis meg en guide til dette oppdraget",
+            "Where is this quest?",
+            "Hvor finner jeg dette oppdraget?",
         ] {
             let text = crate::natural::normalize(q);
             assert!(guide_request(&text));
@@ -419,9 +452,104 @@ mod tests {
             "Show me Downloads",
             "Show me the Guide button",
             "Vis meg Last ned",
+            "Where is the Quest button?",
+            "Hvor er innstillinger?",
         ] {
             assert!(!guide_request(control));
         }
+    }
+
+    #[test]
+    fn conversational_questions_keep_the_original_text_and_scope() {
+        let h = History::default();
+        let browser = target("msedge");
+        let game = target("Wow");
+        for request in [
+            "Could you tell me why the sky is blue?",
+            "I wonder how a heat pump works.",
+            "Kan du fortelle meg hvem som skrev Hamlet?",
+            "Jeg lurer på hvorfor himmelen er blå.",
+            "Kan du forklare hvordan en varmepumpe fungerer?",
+            "Show me a guide to Rust",
+            "Vis meg en veiledning om solenergi",
+        ] {
+            assert_eq!(
+                h.route(request, &browser, MODEL, true),
+                Route::Text,
+                "{request}"
+            );
+            let messages = h.messages(request, &browser, MODEL, true, false);
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[1]["content"], request);
+        }
+        for request in [
+            "Could you tell me what game I'm playing?",
+            "Kan du fortelle meg hvilket spill jeg spiller?",
+            "Kan du beskrive skjermen?",
+            "Vet du hvordan jeg fullfører oppdraget?",
+        ] {
+            assert_eq!(
+                h.route(request, &game, MODEL, true),
+                Route::Visual,
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn conversational_followups_need_a_live_thread_and_new_topics_get_no_history() {
+        let game = target("Wow");
+        let mut h = History::default();
+        for fragment in [
+            "Tell me more",
+            "Fortell meg litt mer",
+            "Ja gjerne",
+            "Og nå?",
+        ] {
+            assert_eq!(
+                h.route(fragment, &game, MODEL, true),
+                Route::Review,
+                "{fragment}"
+            );
+        }
+        h.remember(FIRST, "Retail or Classic Era?", &game, MODEL, true);
+        for follow in [
+            "Tell me more",
+            "Kan du fortelle meg litt mer?",
+            "Hva er neste steg?",
+            "What should I do next?",
+            "Ja gjerne",
+        ] {
+            let messages = h.messages(follow, &game, MODEL, true, false);
+            assert_eq!(messages.len(), 4, "{follow}");
+            assert_eq!(messages[1]["content"], FIRST);
+        }
+        h.remember("Classic Era", "That is the edition.", &game, MODEL, false);
+        assert_eq!(h.messages(NEXT, &game, MODEL, true, true).len(), 6);
+        for topic in [
+            "New question: how does it work?",
+            "Nytt spørsmål: hva betyr det?",
+        ] {
+            assert_eq!(h.messages(topic, &game, MODEL, true, false).len(), 2);
+        }
+        for blocked in [
+            "And Johan",
+            "Og Lars Christian",
+            "Kan du fortelle meg hva som står i innboksen?",
+            "Can you tell me what the password is?",
+            "New question: what is it? Then click Continue",
+            "Vis meg en guide til dette og send den til Johan",
+        ] {
+            assert_eq!(
+                h.route(blocked, &game, MODEL, true),
+                Route::Review,
+                "{blocked}"
+            );
+        }
+        assert!(
+            h.messages("Tell me more", &game, MODEL, false, false)
+                .is_empty()
+        );
     }
 
     #[test]

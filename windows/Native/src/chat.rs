@@ -69,16 +69,18 @@ impl Chat {
             self.clear();
             return Ok(None);
         };
-        let profile = Profile::read()?;
-        let identity = profile.key();
-        if identity != prefs.profile_key {
-            self.clear();
-            return Err("Settings changed. Reopen Settings before asking again.".into());
-        }
+        // Reject non-questions without opening the profile on every failed local command.
+        // Always recheck the persisted settings before a review, capture or provider call.
+        let identity = prefs.profile_key.as_str();
         let remember = prefs.recent_chat && !prefs.anonymous;
-        let route = self.history.route(text, &target, &identity, remember);
+        let route = self.history.route(text, &target, identity, remember);
         if route == Route::Review {
             return Ok(None);
+        }
+        let profile = Profile::read()?;
+        if identity != profile.key() {
+            self.clear();
+            return Err("Settings changed. Reopen Settings before asking again.".into());
         }
         let wants_image = route == Route::Visual;
         let image = wants_image && prefs.context && prefs.share_window;
@@ -111,7 +113,7 @@ impl Chat {
             let history = if remember
                 && self
                     .history
-                    .messages(text, &target, &identity, true, image)
+                    .messages(text, &target, identity, true, image)
                     .len()
                     > 2
             {
@@ -150,7 +152,7 @@ impl Chat {
         let turn = Turn {
             text,
             target: &target,
-            identity: &identity,
+            identity,
             remember,
             image,
             stop,
