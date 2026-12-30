@@ -72,6 +72,7 @@ pub struct Catalog {
     duplicates: HashSet<String>,
     favorites: HashMap<String, App>,
     roles: HashMap<&'static str, App>,
+    role_options: Vec<(String, String)>,
 }
 
 struct Apartment;
@@ -181,6 +182,10 @@ impl Catalog {
         Self::index(Vec::new(), |_| None)
     }
 
+    pub fn indexed_count(&self) -> usize {
+        self.apps.len()
+    }
+
     fn index(entries: Vec<Entry>, handler: impl Fn(&str) -> Option<String>) -> Self {
         Self::index_snapshot(entries, HashSet::new(), handler)
     }
@@ -205,10 +210,14 @@ impl Catalog {
             duplicates,
             favorites: HashMap::new(),
             roles: HashMap::new(),
+            role_options: Vec::with_capacity(roles::ALL.len()),
         };
         for role in roles::ALL {
             if let Some(app) = role.bind(&result, &handler) {
                 result.roles.insert(role.id, app);
+                result
+                    .role_options
+                    .push((role.id.to_owned(), role.description.to_owned()));
             }
         }
         result
@@ -226,12 +235,63 @@ impl Catalog {
         self.packaged(OUTLOOK).map(App::installed)
     }
 
-    pub fn roles(&self) -> Vec<(String, String)> {
-        roles::ALL
-            .iter()
-            .filter(|r| self.roles.contains_key(r.id))
-            .map(|r| (r.id.to_owned(), r.description.to_owned()))
-            .collect()
+    fn can_suggest_role(&self, text: &str) -> bool {
+        // Host already checked this is a single app-purpose request. If a
+        // literal role failed to bind, that role is absent from the options.
+        // Asking Veya to pick from the remaining apps would change the task.
+        let Some((_, noun)) = text.split_once(' ') else {
+            return false;
+        };
+        let noun = noun.trim().to_lowercase();
+        let name = roles::subject(&noun);
+        !self.role_options.is_empty()
+            && !name.is_empty()
+            && roles::named(&noun).is_none()
+            && ![name, alias(name)].iter().any(|&key| {
+                self.duplicates.contains(key)
+                    || self.apps.contains_key(key)
+                    || self.favorites.contains_key(key)
+                    || roles::known_app(key)
+            })
+    }
+
+    pub fn suggest_role(
+        &self,
+        client: &mut crate::veya::Client,
+        text: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<String>, String> {
+        if !self.can_suggest_role(text) {
+            return Ok(None);
+        }
+        let Ok(hint) = roles::purpose(text) else {
+            return Ok(None);
+        };
+        if hint.is_some_and(|id| !self.roles.contains_key(id)) {
+            return Ok(None);
+        }
+        let related = hint.map(roles::related).unwrap_or_default();
+        let shortlist;
+        let options = if related.is_empty() {
+            &self.role_options
+        } else {
+            shortlist = self
+                .role_options
+                .iter()
+                .filter(|(id, _)| related.contains(&id.as_str()))
+                .cloned()
+                .collect();
+            &shortlist
+        };
+        let answer = client.choose(
+            text,
+            "Which kind of app is this request about?",
+            options,
+            0.75,
+            cancel,
+        )?;
+        // A classifier must never substitute another role for an explicit one.
+        Ok(answer.filter(|answer| hint.is_none_or(|id| answer == id)))
     }
 
     pub fn import(&mut self, profile: &Value) {
@@ -274,14 +334,7 @@ impl Catalog {
         if let Some(role) = roles::named(&query) {
             return self.roles.get(role.id).cloned();
         }
-        let alias = match query.as_str() {
-            "edge" => "microsoft edge",
-            "chrome" => "google chrome",
-            "firefox" => "mozilla firefox",
-            "teams" => "microsoft teams",
-            "grok bot" => "grokbot",
-            _ => &query,
-        };
+        let alias = alias(&query);
         // A duplicate Start name is ambiguous, not missing. Do not silently
         // substitute a similarly named shortcut, package or user favorite.
         if self.duplicates.contains(&query) || self.duplicates.contains(alias) {
@@ -304,6 +357,17 @@ impl Catalog {
             _ => None,
         })?;
         Some(App::installed(entry))
+    }
+}
+
+fn alias(query: &str) -> &str {
+    match query {
+        "edge" => "microsoft edge",
+        "chrome" => "google chrome",
+        "firefox" => "mozilla firefox",
+        "teams" => "microsoft teams",
+        "grok bot" => "grokbot",
+        _ => query,
     }
 }
 

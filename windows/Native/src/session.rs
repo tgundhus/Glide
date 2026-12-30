@@ -1,3 +1,4 @@
+mod status;
 use crate::{
     Prefs, Reply, Request, advanced, calculator, catalog, chat, client, executor, mail, meeting,
     memory::Memory, messages, natural, navigation, plan, planning, pointer, profile::Profile,
@@ -297,13 +298,6 @@ impl Host {
         result.map(|_| Reply::Hide)
     }
 
-    fn ensure_helper(&mut self) -> Result<(), String> {
-        if self.helper.is_none() {
-            self.helper = Some(open_helper(&self.dir)?);
-        }
-        Ok(())
-    }
-
     fn clear_pending(&mut self) {
         self.pending_review = None;
         navigation::clear();
@@ -345,8 +339,11 @@ impl Host {
             }
             Review::Execute(steps) => self.execute(steps, origin, stop),
             Review::Navigation => {
-                self.ensure_helper()?;
-                let result = navigation::approve(origin, self.helper.as_mut().unwrap(), stop)?;
+                let Some(helper) = executor::Executor::continuation(&mut self.helper) else {
+                    navigation::clear();
+                    return Err(CHANGED.into());
+                };
+                let result = navigation::approve(origin, helper, stop)?;
                 Ok(self.navigation_reply(result, origin))
             }
         }
@@ -396,19 +393,7 @@ impl Host {
             return None;
         }
         let client = self.model.get(&self.dir, self.prefs.anonymous)?;
-        let options = self.catalog.roles();
-        if options.is_empty() {
-            return None;
-        }
-        let id = client
-            .choose(
-                text,
-                "Which kind of app is this request about?",
-                &options,
-                0.75,
-                cancel,
-            )
-            .ok()??;
+        let id = self.catalog.suggest_role(client, text, cancel).ok()??;
         let app = self.catalog.resolve(&id)?;
         // Never parse a model label or observed Start menu name as a command. Only propose
         // a known role, and make sure that exact command resolves to the same app.
@@ -424,12 +409,11 @@ impl Host {
         origin: (isize, u32),
         stop: &AtomicBool,
     ) -> Result<Reply, String> {
-        self.ensure_helper()?;
         let result = workflow::run(
             steps,
             origin,
             &self.catalog,
-            self.helper.as_mut().unwrap(),
+            executor::Executor::for_request(&mut self.helper, &self.dir, EXECUTOR)?,
             stop,
         );
         if self.prefs.anonymous {
@@ -490,8 +474,12 @@ impl Host {
         if stop.load(Ordering::Acquire) {
             return Ok(Reply::Hide);
         }
+        let command = text.to_lowercase();
+        if status::matches(&command) {
+            return Ok(self.status());
+        }
         if matches!(
-            text.to_lowercase().as_str(),
+            command.as_str(),
             "settings"
                 | "glide settings"
                 | "innstillinger"
@@ -504,10 +492,7 @@ impl Host {
             }
             return self.settings(stop);
         }
-        if matches!(
-            text.to_lowercase().as_str(),
-            "clear session" | "tøm økten" | "tøm økt"
-        ) {
+        if matches!(command.as_str(), "clear session" | "tøm økten" | "tøm økt") {
             self.chat.clear();
             mail::clear();
             self.memory.clear();
@@ -522,12 +507,11 @@ impl Host {
             return Ok(Reply::Done("Session cleared.".into()));
         }
         if mail::continuing(text) {
-            self.ensure_helper()?;
             return mail::run(
                 text,
                 (origin, pid),
                 &self.catalog,
-                self.helper.as_mut().unwrap(),
+                executor::Executor::for_request(&mut self.helper, &self.dir, EXECUTOR)?,
                 &self.prefs,
                 stop,
             )
@@ -570,12 +554,11 @@ impl Host {
             if let Some(edit) = messages::suggest(text, binding, &self.prefs, stop) {
                 return Ok(Reply::Suggest(edit));
             }
-            self.ensure_helper()?;
             return messages::run(
                 text,
                 binding,
                 &self.catalog,
-                self.helper.as_mut().unwrap(),
+                executor::Executor::for_request(&mut self.helper, &self.dir, EXECUTOR)?,
                 &self.prefs,
                 stop,
             )
@@ -585,12 +568,11 @@ impl Host {
         let text = normalized.as_str();
         if calculator::matches(text) {
             self.chat.clear();
-            self.ensure_helper()?;
             return calculator::run(
                 text,
                 binding,
                 &self.catalog,
-                self.helper.as_mut().unwrap(),
+                executor::Executor::for_request(&mut self.helper, &self.dir, EXECUTOR)?,
                 stop,
             )
             .map(Reply::Done);
@@ -601,13 +583,9 @@ impl Host {
         // Questions and incomplete plans never have to wait for an app index.
         if actions.is_none()
             && steps.iter().any(|step| {
-                matches!(
-                    step,
-                    plan::Step::Launch(_)
-                        | plan::Step::Focus(_)
-                        | plan::Step::Mail
-                        | plan::Step::Calendar { .. }
-                )
+                matches!(step, plan::Step::Launch(_) | plan::Step::Focus(_))
+                    || ((self.prefs.desktop_mail || self.prefs.anonymous)
+                        && step.mail_view().is_some())
             })
             && let Some(pending) = &self.pending
         {
@@ -629,6 +607,19 @@ impl Host {
             }
             return self.execute(actions, (origin, pid), stop);
         }
+        if let Some(views) = mail::Views::from_steps(&steps) {
+            self.chat.clear();
+            return views
+                .run(
+                    text,
+                    binding,
+                    &self.catalog,
+                    executor::Executor::for_request(&mut self.helper, &self.dir, EXECUTOR)?,
+                    &self.prefs,
+                    stop,
+                )
+                .map(Reply::Done);
+        }
         if let Some(proposal) = self.suggest(text, stop) {
             self.chat.clear();
             return Ok(Reply::Suggest(proposal));
@@ -640,7 +631,6 @@ impl Host {
             {
                 return Ok(Reply::Suggest(edit));
             }
-            self.ensure_helper()?;
             let route = if messages::matches(text) {
                 messages::run
             } else {
@@ -650,7 +640,7 @@ impl Host {
                 text,
                 binding,
                 &self.catalog,
-                self.helper.as_mut().unwrap(),
+                executor::Executor::for_request(&mut self.helper, &self.dir, EXECUTOR)?,
                 &self.prefs,
                 stop,
             )
@@ -658,11 +648,10 @@ impl Host {
         }
         if navigation::matches(text) {
             self.chat.clear();
-            self.ensure_helper()?;
             let result = navigation::run(
                 text,
                 binding,
-                self.helper.as_mut().unwrap(),
+                executor::Executor::for_request(&mut self.helper, &self.dir, EXECUTOR)?,
                 self.model.get(&self.dir, self.prefs.anonymous),
                 &self.prefs,
                 stop,
@@ -705,28 +694,22 @@ impl Host {
         *signals.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
         self.speaker.gate = Some(gate.clone());
         let mut last = Reply::Hide;
-        let mut fragment: Option<(Instant, (isize, u32), voice::Transcript)> = None;
         let result = (|| {
-            while let Some(voice::Transcript { text, mut language }) =
-                stream.next(&signals.stop, &signals.cancel)?
-            {
+            while let Some(command) = stream.next(&signals.stop, &signals.cancel)? {
                 if signals.stop.load(Ordering::Acquire) || signals.cancel.load(Ordering::Acquire) {
                     break;
                 }
-                if natural::thinking(&text) {
-                    continue;
-                }
-                if matches!(
-                    text.trim()
-                        .trim_end_matches(['.', '!'])
-                        .to_lowercase()
-                        .as_str(),
-                    "stop" | "stopp" | "cancel" | "avbryt" | "never mind" | "glem det"
-                ) {
+                if Profile::read()?.key() != self.prefs.profile_key {
                     mail::clear();
-                    return Ok(Reply::Hide);
+                    return Err("Settings changed. Restart listening.".into());
                 }
-                if self.prefs.review_voice {
+                let voice::Transcript { text, language } = command.line;
+                if self.prefs.review_voice
+                    || command.scope.is_none()
+                    || command.joined
+                        && (messages::matches(&text)
+                            || mail::matches(&text) && plan::parse(&text).is_none())
+                {
                     return Ok(Reply::Suggest(text));
                 }
                 let Some(target) = catalog::foreground() else {
@@ -735,38 +718,10 @@ impl Host {
                         .map_err(|_| STOPPED)?;
                     continue;
                 };
-                self.speaker.stop();
-                let binding = (target.window, target.pid);
-                let text = match fragment.take() {
-                    Some((when, app, prior))
-                        if when.elapsed() < Duration::from_secs(6) && app == binding =>
-                    {
-                        language = prior.language.or(language);
-                        let joined = format!(
-                            "{} {text}",
-                            prior.text.trim_end_matches([' ', '.', ',', '…'])
-                        );
-                        // Never turn two independent fragments into an external send.
-                        if messages::matches(&joined)
-                            || mail::matches(&joined) && plan::parse(&joined).is_none()
-                        {
-                            return Ok(Reply::Suggest(joined));
-                        }
-                        joined
-                    }
-                    _ => text,
-                };
-                if natural::incomplete(&text) {
-                    self.replies
-                        .send(Reply::Status(format!("{text}…")))
-                        .map_err(|_| STOPPED)?;
-                    fragment = Some((
-                        Instant::now(),
-                        binding,
-                        voice::Transcript { text, language },
-                    ));
-                    continue;
+                if command.scope != Some((target.window, target.pid)) {
+                    return Ok(Reply::Suggest(text));
                 }
+                self.speaker.stop();
                 let reply = self
                     .submit(
                         text,
@@ -804,6 +759,7 @@ impl Host {
             self.clear_pending();
         }
         match request {
+            Request::Status => Ok(self.status()),
             Request::Settings => {
                 mail::clear();
                 self.settings(cancel)
@@ -947,18 +903,23 @@ fn desktop(dir: PathBuf) -> Result<(), String> {
     result
 }
 
-fn check(dir: &Path, model: bool) -> Result<(), String> {
+fn check(dir: &Path, model: bool, bilingual: bool) -> Result<(), String> {
     ui::smoke()?;
     settings_ui::smoke()?;
     let mut helper = open_helper(dir)?;
     let stop = AtomicBool::new(false);
     helper.execute(json!({"ping":{}}), &stop)?;
     let _worker = executor::verified_file(&dir.join("veya-worker.exe"), WORKER, None)?;
-    if !matches!(
-        plan::parse("Open my email and check my calendar for today").as_deref(),
-        Some([plan::Step::Mail, plan::Step::Calendar { today: true }])
-    ) {
-        return Err("Plan failed.".into());
+    for command in [
+        "Open my email and check my calendar for today",
+        "Åpne e-posten min og sjekk kalenderen min i dag",
+    ] {
+        if !matches!(
+            plan::parse(command).as_deref(),
+            Some([plan::Step::Mail, plan::Step::Calendar { today: true }])
+        ) {
+            return Err("Mail and calendar plan failed.".into());
+        }
     }
     if model {
         let mut client = veya::open(dir, WORKER, true)?;
@@ -983,6 +944,21 @@ fn check(dir: &Path, model: bool) -> Result<(), String> {
         {
             return Err("Decision failed.".into());
         }
+        if bilingual
+            && (!client.multilingual()
+                || client
+                    .choose(
+                        "Jeg har glemt passordet til kontoen min.",
+                        "Which support team should take this request?",
+                        &choices,
+                        0.75,
+                        &stop,
+                    )?
+                    .as_deref()
+                    != Some("access"))
+        {
+            return Err("Multilingual decision failed.".into());
+        }
     }
     Ok(())
 }
@@ -999,15 +975,19 @@ pub fn start() -> ExitCode {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [arg] = args.as_slice() {
+    let install = matches!(args.as_slice(), [arg] if arg == OsStr::new("--install-veya-bilingual"));
+    if let [arg] = args.as_slice()
+        && !install
+    {
         if arg == OsStr::new("--reply-engine") {
             return match crate::synth::run(&dir) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(()) => ExitCode::FAILURE,
             };
         }
-        if arg == OsStr::new("--check-install") || arg == OsStr::new("--check-model") {
-            return match check(&dir, arg == OsStr::new("--check-model")) {
+        let bilingual = arg == OsStr::new("--check-bilingual");
+        if arg == OsStr::new("--check-install") || arg == OsStr::new("--check-model") || bilingual {
+            return match check(&dir, arg != OsStr::new("--check-install"), bilingual) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("{e}");
@@ -1017,7 +997,7 @@ pub fn start() -> ExitCode {
         }
         return ExitCode::from(2);
     }
-    if !args.is_empty() {
+    if !args.is_empty() && !install {
         return ExitCode::from(2);
     }
     // SAFETY: Name and class are static NUL-terminated strings. Only a notification
@@ -1028,6 +1008,10 @@ pub fn start() -> ExitCode {
             return ExitCode::FAILURE;
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if install {
+                CloseHandle(handle);
+                return ExitCode::from(3);
+            }
             let existing = FindWindowW(w!("Glide.Native.CommandBar"), std::ptr::null());
             if !existing.is_null() {
                 PostMessageW(existing, WM_APP + 2, 0, 0);
@@ -1037,6 +1021,20 @@ pub fn start() -> ExitCode {
         }
         handle
     };
+    if install {
+        let result = check(&dir, false, false)
+            .and_then(|_| crate::downloads::add_bilingual(&dir))
+            .and_then(|_| check(&dir, true, true));
+        // SAFETY: This invocation acquired the singleton handle before installing.
+        unsafe { CloseHandle(mutex) };
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let result = desktop(dir);
     // SAFETY: The application owns this mutex until shutdown. Error strings are constant.
     unsafe {
@@ -1140,7 +1138,10 @@ mod tests {
     fn multi_step_commands_survive_the_speech_router() {
         for text in [
             "Open my email and check my calendar for today",
+            "I want to see my email, then check my calendar for today",
+            "Open my inbox and tell me what meetings I have today",
             "Åpne epost og sjekk kalenderen i dag",
+            "Kan du åpne e-posten min og vise meg hvilke møter jeg har i dag?",
         ] {
             assert!(
                 !messages::matches(text) && !meeting::matches(text) && !calculator::matches(text)

@@ -5,8 +5,17 @@ fn mail_and_calendar_are_scoped_to_complete_requests() {
     for text in [
         "Open my email and check my calendar for today.",
         "Could you open my e-mail, then check my schedule today?",
+        "I want to see my email, then check my calendar for today",
+        "Open my email inbox, then tell me what meetings I have today.",
+        "Open my mail and show me what’s on today’s agenda",
+        "Open my mailbox and see if I have any appointments today",
+        "Open my inbox and after that tell me if I have meetings on my calendar today",
         "Åpne e-posten min og sjekk kalenderen min i dag",
         "Kan du åpne innboksen min og så vise meg dagens kalender?",
+        "Gå inn på e-postinnboksen min og sjekk hva som står på kalenderen min i dag",
+        "Kan du åpne opp mailen min og vise meg hvilke møter jeg har i dag?",
+        "Jeg vil se e-posten min og sjekke om jeg har noen avtaler i dag",
+        "Gå til innboksen og etterpå se om jeg har møter i kalenderen min i dag",
     ] {
         assert_eq!(
             parse(text),
@@ -19,6 +28,8 @@ fn mail_and_calendar_are_scoped_to_complete_requests() {
         "Pull up my inbox, please.",
         "I need to check my mail",
         "Vis meg eposten min",
+        "Åpne innboksa mi",
+        "Vis postkassa mi",
     ] {
         assert_eq!(parse(text), Some(vec![Mail]), "{text}");
     }
@@ -34,6 +45,10 @@ fn mail_and_calendar_are_scoped_to_complete_requests() {
         "Do I have any meetings today?",
         "Hva har jeg i kalenderen i dag?",
         "Check my calendar for today",
+        "What do I have planned for today?",
+        "Tell me what's on my calendar today.",
+        "Hvilke avtaler har jeg i dag?",
+        "Vis meg hva jeg har på planen i dag",
     ] {
         assert_eq!(parse(text), Some(vec![Calendar { today: true }]), "{text}");
     }
@@ -47,6 +62,17 @@ fn mail_and_calendar_are_scoped_to_complete_requests() {
         "Open my work e-mail",
         "Open my mail and check Peter's calendar",
         "Open my inbox for user@example.org",
+        "If I have any meetings today, open my email",
+        "Open my email and tell Alex what meetings I have today",
+        "Open my email and tell me what's on my calendar today and click Send",
+        "Open my email and show me what’s on my colleague’s agenda today",
+        "Open my email and check my work calendar for today",
+        "Open my mail and open my work schedule",
+        "Åpne e-posten min og sjekk om jeg har noen møter i morgen",
+        "Ikke åpne mailen min og sjekk kalenderen min i dag",
+        "Åpne innboksen og sjekk hva som står på kalenderen til Ola i dag",
+        "Open my email then click Archive",
+        "Åpne innboksen og klikk Videresend",
     ] {
         assert_eq!(parse(text), None, "{text}");
     }

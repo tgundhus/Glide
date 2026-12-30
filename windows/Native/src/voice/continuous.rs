@@ -16,7 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::WAIT_FAILED, Media::Audio::waveInStart, System::Threading::WaitForSingleObject,
+    Foundation::WAIT_FAILED,
+    Media::Audio::waveInStart,
+    System::Threading::WaitForSingleObject,
+    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
 };
 
 pub(super) const CAPACITY: usize = 12;
@@ -24,6 +27,29 @@ const QUIET_LIMIT: Duration = Duration::from_secs(120);
 const QUEUE_FULL: &str = "Too many commands waiting. Listening stopped.";
 const DECODE_LIMIT: Duration = Duration::from_secs(40);
 const TICK: Duration = Duration::from_millis(12);
+
+type Scope = Option<(isize, u32)>;
+
+// No titles, process inspection or UI Automation on the capture thread.
+// The session verifies the live target again before dispatch.
+fn foreground() -> Scope {
+    let mut pid = 0;
+    // SAFETY: the borrowed window is only queried and pid is writable.
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_null() || GetWindowThreadProcessId(window, &mut pid) == 0 || pid == 0 {
+            return None;
+        }
+        Some((window as isize, pid))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Command {
+    pub(crate) line: Transcript,
+    pub(crate) scope: Scope,
+    pub(crate) joined: bool,
+}
 
 #[derive(Default)]
 struct State {
@@ -36,7 +62,7 @@ struct State {
     muted: bool,
     stopped: bool,
     error: Option<&'static str>,
-    commands: VecDeque<Transcript>,
+    commands: VecDeque<Command>,
 }
 
 impl State {
@@ -122,11 +148,7 @@ impl Continuous {
     pub fn gate(&self) -> Gate {
         self.gate.clone()
     }
-    pub fn next(
-        &self,
-        stop: &AtomicBool,
-        cancel: &AtomicBool,
-    ) -> Result<Option<Transcript>, String> {
+    pub fn next(&self, stop: &AtomicBool, cancel: &AtomicBool) -> Result<Option<Command>, String> {
         let mut s = self.gate.state();
         loop {
             if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
@@ -169,12 +191,14 @@ impl Drop for Continuous {
 
 struct Pending {
     at: Instant,
+    scope: Scope,
     result: mpsc::Receiver<Result<Transcript, &'static str>>,
 }
 
 #[derive(Default)]
 struct Listening {
     endpoint: Endpoint,
+    scope: Scope,
     pending: VecDeque<Pending>,
     speech: Utterances,
 }
@@ -213,6 +237,10 @@ impl Listening {
             .map_err(|_| BUSY)?;
         self.pending.push_back(Pending {
             at: Instant::now(),
+            scope: self
+                .scope
+                .take()
+                .filter(|scope| Some(*scope) == foreground()),
             result,
         });
         Ok(())
@@ -226,6 +254,7 @@ impl Listening {
     ) -> Result<(), &'static str> {
         while let Some(next) = self.pending.front() {
             let at = next.at;
+            let scope = next.scope;
             let result = next.result.try_recv();
             if abort.load(Ordering::Acquire) {
                 return Ok(());
@@ -248,7 +277,7 @@ impl Listening {
             if s.stopped || s.pauses > 0 || abort.load(Ordering::Acquire) {
                 return Ok(());
             }
-            if self.speech.accept(&mut s, text, at) {
+            if self.speech.accept(&mut s, text, at, scope) {
                 *last = at;
             }
             gate.0.1.notify_all();
@@ -309,8 +338,11 @@ fn run(pack: Pack, gate: &Gate, hints: &Hints) -> Result<(), &'static str> {
         mic.collect(&mut samples, false)?;
         let n = samples.len() / FRAME * FRAME;
         for frame in samples[..n].as_chunks::<FRAME>().0 {
+            let active = listening.endpoint.active;
             if let Some(pcm) = listening.endpoint.frame(frame) {
                 listening.submit(&pack, gate, &abort, pcm, hints)?;
+            } else if !active && listening.endpoint.active {
+                listening.scope = foreground();
             }
         }
         samples.drain(..n);
@@ -388,27 +420,31 @@ impl Endpoint {
 
 #[derive(Default)]
 struct Utterances {
-    previous: Option<(String, Instant)>,
-    fragment: Option<(Transcript, Instant)>,
+    previous: Option<(String, Instant, Scope)>,
+    fragment: Option<(Transcript, Instant, Scope)>,
 }
 impl Utterances {
-    fn accept(&mut self, s: &mut State, line: Transcript, at: Instant) -> bool {
+    fn accept(&mut self, s: &mut State, line: Transcript, at: Instant, mut scope: Scope) -> bool {
         let Transcript { text, mut language } = line;
         static STOP: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
             r"^(?:(?:um+|uh+|oh|no|wait|okay|ok|actually|nei|vent)[, ]+)*(?:cancel|stop|never ?mind|forget it|forget that|avbryt|stopp|glem det)(?: that| it| this| det)?$").unwrap()
         });
-        static ASIDE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-            r"^(?:(?:h+m+|um+|uh+|er+m?|ah+|oh|eh+|øh+|well|so|okay|ok|alright|right|let me think|let's see|let me see|i'm thinking|thanks|thank you|that's all|that is all|that's it|takk|det var alt|hold on|hang on|one moment|one sec(?:ond)?|just a (?:moment|sec|second)|give me a (?:moment|sec|second)|where was i|what was it|la meg tenke|la meg se|vent litt|et øyeblikk|skal vi se)[,. ]*)+$").unwrap()
-        });
-        static PART: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-            r"(?:^|\s)(?:to|for|and|the|a|an|my|with|open|go to|search for|look up|switch to|navigate to|take me to|og|til|åpne|gå til|søk etter|bytt til|then|of|from|by|times|plus|minus|divided by|multiplied by|ganger|pluss|delt på|calculate|what is|how much is|hva er|regn ut|write|type|skriv|a note|take a note|note to self|et notat|list with|liste med)$").unwrap()
-        });
         static CORRECTION: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
             r"(?i)^(?:no|nei|sorry|actually|wait|i mean|i meant|scratch that|make that|eller nei|unnskyld|jeg mente|jeg mener)(?:,| -|:)? (.{3,})$").unwrap()
+        });
+        static NAVIGATION: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?i)^(?:open|go to|switch to|navigate to|take me to|åpne|gå til|bytt til)$",
+            )
+            .unwrap()
+        });
+        static DICTATION: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?i)(?:^| )(?:skriv|write|type|paste|lim inn|a note|note to self|et notat|notat til meg selv|list with|liste med):?$",
+            )
+            .unwrap()
         });
         let plain = text.trim().trim_end_matches(['.', '!', '?', ',', '…', ' ']);
         let normalized = plain.to_lowercase();
@@ -416,51 +452,100 @@ impl Utterances {
             s.stop(None);
             return false;
         }
-        if normalized.is_empty() || ASIDE.is_match(&normalized) {
-            return false;
-        }
-        if self.previous.as_ref().is_some_and(|(key, time)| {
-            *key == normalized && at.saturating_duration_since(*time) < Duration::from_secs(3)
-        }) {
-            return false;
-        }
-        self.previous = Some((normalized, at));
-        let mut joined = text;
-        if let Some((fragment, since)) = self.fragment.take()
-            && at.saturating_duration_since(since) <= Duration::from_secs(6)
+        let fragment = self
+            .fragment
+            .take()
+            .filter(|(_, since, _)| at.saturating_duration_since(*since) <= Duration::from_secs(6));
+        // A deliberate stop always wins. Otherwise a short reply like "Takk"
+        // is the requested text after "Skriv", not a pause before the next action.
+        if normalized.is_empty()
+            || (normalized == "er" || crate::natural::thinking(&text))
+                && !fragment
+                    .as_ref()
+                    .is_some_and(|(prior, _, _)| DICTATION.is_match(&prior.text))
         {
-            language = fragment.language.or(language);
-            joined = format!("{} {joined}", fragment.text);
+            self.fragment = fragment.filter(|(_, _, prior)| *prior == scope);
+            return false;
         }
+        let mut joined = text;
+        let mut split = false;
+        if let Some((fragment, since, prior)) = fragment {
+            if scope.is_none() || prior != scope {
+                // Don't reinterpret a continuation in a different window.
+                scope = None;
+            } else if fragment.text.to_lowercase() == normalized {
+                self.fragment = Some((fragment, since, prior));
+                return false;
+            } else if NAVIGATION.is_match(&fragment.text)
+                && let Some(rest) = CORRECTION.captures(&joined)
+            {
+                // Restart an unfinished navigation request without changing a
+                // previously queued command. Preserve literal dictated corrections.
+                joined = rest[1].trim().to_owned();
+                split = true;
+            } else {
+                language = fragment.language.or(language);
+                joined = format!("{} {joined}", fragment.text);
+                split = true;
+            }
+        }
+        let replace = !split
+            && scope.is_some()
+            && s.commands.back().is_some_and(|last| last.scope == scope)
+            && self.previous.as_ref().is_some_and(|(_, time, _)| {
+                at.saturating_duration_since(*time) <= Duration::from_secs(6)
+            });
+        let corrected = if replace && let Some(rest) = CORRECTION.captures(&joined) {
+            joined = rest[1].trim().to_owned();
+            true
+        } else {
+            false
+        };
         let plain = joined
             .trim()
             .trim_end_matches(['.', '!', '?', ',', '…', ' ']);
-        if plain.chars().count() <= 80 && PART.is_match(&plain.to_lowercase()) {
+        let key = plain.to_lowercase();
+        if scope.is_some() && crate::natural::incomplete(&joined) {
+            if corrected {
+                s.commands.pop_back();
+                self.previous = None;
+            }
             self.fragment = Some((
                 Transcript {
                     text: plain.to_owned(),
                     language,
                 },
                 at,
+                scope,
             ));
             return true;
         }
-        if !super::valid_text(&joined) {
+        // Compare complete commands. Comparing only the final fragment let
+        // repeated split requests run twice and could suppress a new command.
+        if !super::valid_text(&joined)
+            || !corrected
+                && self.previous.as_ref().is_some_and(|(last, time, prior)| {
+                    *prior == scope
+                        && *last == key
+                        && at.saturating_duration_since(*time) < Duration::from_secs(3)
+                })
+        {
             return false;
         }
-        if let Some(rest) = CORRECTION.captures(&joined)
-            && let Some(last) = s.commands.back_mut()
-        {
-            *last = Transcript {
-                text: rest[1].trim().to_owned(),
-                language,
-            };
-        } else {
-            s.commands.push_back(Transcript {
+        self.previous = Some((key, at, scope));
+        if corrected {
+            s.commands.pop_back();
+        }
+        s.commands.push_back(Command {
+            line: Transcript {
                 text: joined,
                 language,
-            });
-        }
+            },
+            scope,
+            // Removing "Wait," or "Nei," can turn a correction into an
+            // apparent send command. Apply the same review as a split request.
+            joined: split || corrected,
+        });
         true
     }
 }
@@ -468,6 +553,14 @@ impl Utterances {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const APP: Scope = Some((1, 2));
+    fn command(text: &str, joined: bool) -> Command {
+        Command {
+            line: line(text),
+            scope: APP,
+            joined,
+        }
+    }
     fn line(text: &str) -> Transcript {
         Transcript {
             text: text.to_owned(),
@@ -499,7 +592,11 @@ mod tests {
         let (first, a) = mpsc::channel();
         let (second, b) = mpsc::channel();
         for result in [a, b] {
-            listening.pending.push_back(Pending { at: last, result });
+            listening.pending.push_back(Pending {
+                at: last,
+                scope: APP,
+                result,
+            });
         }
         second.send(Ok(line("Open Notepad"))).unwrap();
         listening.drain(&gate, &cancel, &mut last).unwrap();
@@ -508,7 +605,10 @@ mod tests {
         listening.drain(&gate, &cancel, &mut last).unwrap();
         assert_eq!(
             gate.state().commands,
-            [line("Show calendar"), line("Open Notepad")]
+            [
+                command("Show calendar", false),
+                command("Open Notepad", false)
+            ]
         );
     }
     #[test]
@@ -564,16 +664,124 @@ mod tests {
             "Åpne kalenderen.",
             "Åpne kalenderen!",
             "Nei, åpne e-post.",
+            "Åpne e-post!",
         ] {
-            u.accept(&mut state, line(text), t);
+            u.accept(&mut state, line(text), t, APP);
         }
         assert_eq!(
             state.commands,
-            [line("Search for cute cats"), line("åpne e-post.")]
+            [
+                command("Search for cute cats", true),
+                command("åpne e-post.", true)
+            ]
         );
-        u.accept(&mut state, line("Stopp"), t);
+        u.accept(&mut state, line("Stopp"), t, APP);
         assert!(state.stopped && state.commands.is_empty());
     }
+    #[test]
+    fn corrected_sends_always_take_the_split_message_review_path() {
+        let t = Instant::now();
+        for (prior, correction, expected) in [
+            ("Open Teams", "Wait, send it", "send it"),
+            ("Åpne Teams", "Nei, send den", "send den"),
+            ("Send it", "Wait, send it", "send it"),
+        ] {
+            let mut u = Utterances::default();
+            let mut s = State::default();
+            u.accept(&mut s, line(prior), t, APP);
+            u.accept(&mut s, line(correction), t, APP);
+            assert_eq!(s.commands, [command(expected, true)]);
+            assert!(crate::messages::matches(&s.commands[0].line.text));
+        }
+    }
+
+    #[test]
+    fn short_dictation_consumes_its_fragment_and_stop_still_cancels() {
+        let t = Instant::now();
+        for (prefix, literal) in [("Skriv", "Takk"), ("Type", "Thanks"), ("Write", "Okay")] {
+            let mut u = Utterances::default();
+            let mut s = State::default();
+            for text in [prefix, literal, "Åpne Teams"] {
+                u.accept(&mut s, line(text), t, APP);
+            }
+            assert_eq!(
+                s.commands,
+                [
+                    command(&format!("{prefix} {literal}"), true),
+                    command("Åpne Teams", false)
+                ]
+            );
+            u.accept(&mut s, line(prefix), t, APP);
+            u.accept(&mut s, line("Stopp"), t, APP);
+            assert!(s.stopped && s.commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn split_commands_are_deduplicated_only_after_assembly() {
+        let mut u = Utterances::default();
+        let mut s = State::default();
+        let t = Instant::now();
+        for text in [
+            "Åpne",
+            "Åpne",
+            "Teams.",
+            "Åpne",
+            "Teams!",
+            "Åpne Teams",
+            "Skriv",
+            "Teams",
+        ] {
+            u.accept(&mut s, line(text), t, APP);
+        }
+        assert_eq!(
+            s.commands,
+            [command("Åpne Teams.", true), command("Skriv Teams", true)]
+        );
+        u.accept(&mut s, line("Skriv Teams"), t + Duration::from_secs(4), APP);
+        assert_eq!(s.commands.len(), 3);
+    }
+
+    #[test]
+    fn correcting_partial_navigation_preserves_queued_work_and_dictation() {
+        let mut u = Utterances::default();
+        let mut s = State::default();
+        let t = Instant::now();
+        for text in [
+            "Vis kalenderen",
+            "Åpne",
+            "Nei, åpne Teams.",
+            "Skriv",
+            "Nei, jeg kan ikke.",
+        ] {
+            u.accept(&mut s, line(text), t, APP);
+        }
+        assert_eq!(
+            s.commands,
+            [
+                command("Vis kalenderen", false),
+                command("åpne Teams.", true),
+                command("Skriv Nei, jeg kan ikke.", true)
+            ]
+        );
+    }
+
+    #[test]
+    fn window_changes_and_literal_messages_break_fragment_assembly() {
+        let mut u = Utterances::default();
+        let mut s = State::default();
+        let t = Instant::now();
+        u.accept(&mut s, line("Skriv"), t, APP);
+        u.accept(&mut s, line("åpne Teams"), t, Some((1, 3)));
+        assert_eq!(s.commands.len(), 1);
+        assert_eq!(s.commands[0].line.text, "åpne Teams");
+        assert_eq!(s.commands[0].scope, None);
+        u.accept(&mut s, line("Write a message to"), t, APP);
+        u.accept(&mut s, line("Open Notepad"), t, APP);
+        assert_eq!(s.commands[1], command("Write a message to", false));
+        assert_eq!(s.commands[2], command("Open Notepad", false));
+    }
+
     #[test]
     fn language_follows_each_queued_command_and_its_correction() {
         use crate::synth::Language::{English, Norwegian};
@@ -587,6 +795,7 @@ mod tests {
                 language: Some(Norwegian),
             },
             t,
+            APP,
         );
         u.accept(
             &mut state,
@@ -595,6 +804,7 @@ mod tests {
                 language: Some(English),
             },
             t,
+            APP,
         );
         u.accept(
             &mut state,
@@ -603,9 +813,10 @@ mod tests {
                 language: Some(English),
             },
             t,
+            APP,
         );
-        assert_eq!(state.commands[0].language, Some(Norwegian));
-        assert_eq!(state.commands[1].language, Some(English));
+        assert_eq!(state.commands[0].line.language, Some(Norwegian));
+        assert_eq!(state.commands[1].line.language, Some(English));
         u.accept(
             &mut state,
             Transcript {
@@ -613,9 +824,10 @@ mod tests {
                 language: Some(Norwegian),
             },
             t,
+            APP,
         );
         assert_eq!(state.commands.len(), 2);
-        assert_eq!(state.commands[1].language, Some(Norwegian));
+        assert_eq!(state.commands[1].line.language, Some(Norwegian));
     }
 
     #[test]
@@ -637,7 +849,9 @@ mod tests {
         let stream = fake();
         let gate = stream.gate();
         let pending = gate.state().aborted.clone();
-        gate.state().commands.push_back(line("Open calculator"));
+        gate.state()
+            .commands
+            .push_back(command("Open calculator", false));
         let control = gate.clone();
         let muted = thread::spawn(move || {
             let s = control.state();
@@ -652,10 +866,12 @@ mod tests {
         stream.gate().pause(false);
         assert!(!gate.state().stopped);
         let no = AtomicBool::new(false);
-        gate.state().commands.push_back(line("Open my calendar"));
+        gate.state()
+            .commands
+            .push_back(command("Open my calendar", false));
         assert_eq!(
             stream.next(&no, &no).unwrap(),
-            Some(line("Open my calendar"))
+            Some(command("Open my calendar", false))
         );
         gate.stop();
         assert!(stream.next(&no, &no).unwrap().is_none());
@@ -663,7 +879,11 @@ mod tests {
     #[test]
     fn cancellation_drops_the_remaining_queue() {
         let stream = fake();
-        stream.gate.state().commands.push_back(line("old"));
+        stream
+            .gate
+            .state()
+            .commands
+            .push_back(command("old", false));
         assert!(
             stream
                 .next(&AtomicBool::new(false), &AtomicBool::new(true))

@@ -337,6 +337,24 @@ fn speech(pcm: &[i16]) -> bool {
     active >= 5 && peak * active >= total * 2
 }
 
+// A held key can add many seconds of silence. Skip only near-zero edges,
+// retaining half a second around even very quiet sounds and all inner pauses.
+// Meeting segments keep their original sample offsets.
+fn command_audio(pcm: &[i16]) -> &[i16] {
+    const PAD: usize = RATE / 2;
+    if pcm.len() <= RATE {
+        return pcm;
+    }
+    let audible = |s: &i16| s.unsigned_abs() > 8;
+    let Some(first) = pcm.iter().position(audible) else {
+        return pcm;
+    };
+    let last = pcm.iter().rposition(audible).unwrap_or(first);
+    let start = first.saturating_sub(PAD).min(pcm.len() - RATE);
+    let end = (last + 1 + PAD).max(start + RATE).min(pcm.len());
+    &pcm[start..end]
+}
+
 const HEADER: u32 = size_of::<WAVEHDR>() as u32;
 const BUFFERS: usize = 8;
 struct Buffer {
@@ -762,6 +780,7 @@ impl Model {
         if cancel.load(Ordering::Acquire) {
             return Err(STOPPED);
         }
+        let pcm = command_audio(pcm);
         let text = if mode == "fast" {
             self.vosk(pcm, cancel)?
         } else {
@@ -993,6 +1012,23 @@ mod tests {
         assert!(!speech(&pcm));
         pcm[FRAME..FRAME * 2].fill(6000);
         assert!(speech(&pcm));
+    }
+    #[test]
+    fn held_key_silence_does_not_hide_short_commands_or_internal_pauses() {
+        let mut pcm = vec![0; RATE * 12];
+        pcm[RATE * 7] = 9;
+        pcm[RATE * 8] = i16::MIN;
+        pcm[RATE * 9 - 1] = -9;
+        assert_eq!(
+            command_audio(&pcm),
+            &pcm[RATE * 7 - RATE / 2..RATE * 9 + RATE / 2]
+        );
+        let mut edges = vec![0; RATE * 2];
+        edges[0] = 9;
+        assert_eq!(command_audio(&edges), &edges[..RATE]);
+        edges.reverse();
+        assert_eq!(command_audio(&edges), &edges[RATE..]);
+        assert_eq!(command_audio(&edges[..FRAME]), &edges[..FRAME]);
     }
     #[test]
     fn loops_and_controls_cannot_become_commands() {

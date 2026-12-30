@@ -263,6 +263,29 @@ pub struct Executor {
 }
 
 impl Executor {
+    // Only a new user request can create a replacement. A workflow keeps its
+    // original session for every step, even if it loses a reply after a write.
+    pub fn for_request<'a>(
+        slot: &'a mut Option<Self>,
+        dir: &Path,
+        hash: &str,
+    ) -> Result<&'a mut Self, String> {
+        if !slot.as_mut().is_some_and(Self::live) {
+            slot.take();
+            *slot = Some(Self::open(&dir.join("glide-executor.exe"), hash)?);
+        }
+        slot.as_mut().ok_or_else(|| SESSION_LOST.into())
+    }
+
+    fn live(&mut self) -> bool {
+        self.requests.is_some() && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn continuation(slot: &mut Option<Self>) -> Option<&mut Self> {
+        let worker = slot.as_mut()?;
+        worker.live().then_some(worker)
+    }
+
     pub fn open(path: &Path, expected_sha256: &str) -> Result<Self, String> {
         let mut child = spawn_verified(path, expected_sha256, &[])?;
         let (tx, rx) = mpsc::sync_channel::<Frame>(1);
@@ -481,5 +504,24 @@ mod tests {
         cancel.store(false, Ordering::Release);
         assert!(worker.execute(ping, &cancel).is_err());
         assert!(worker.child.try_wait().unwrap().is_some());
+        let mut slot = Some(worker);
+        assert!(Executor::continuation(&mut slot).is_none());
+        let dir = exe.parent().unwrap();
+        assert!(Executor::for_request(&mut slot, dir, &"0".repeat(64)).is_err());
+        assert!(slot.is_none());
+        let recovered = Executor::for_request(&mut slot, dir, &hash).unwrap();
+        assert_eq!(
+            recovered.execute(json!({"ping":{}}), &cancel).unwrap()["seq"],
+            1
+        );
+        let next = Executor::for_request(&mut slot, dir, &hash).unwrap();
+        assert_eq!(next.execute(json!({"ping":{}}), &cancel).unwrap()["seq"], 2);
+        terminate(&mut next.child);
+        assert!(Executor::continuation(&mut slot).is_none());
+        let fresh = Executor::for_request(&mut slot, dir, &hash).unwrap();
+        assert_eq!(
+            fresh.execute(json!({"ping":{}}), &cancel).unwrap()["seq"],
+            1
+        );
     }
 }

@@ -53,7 +53,7 @@ pub(crate) fn private(text: &str) -> bool {
         r"[\p{Cf}@＠=\\]|(?:https?|file):|www\.|\b(?:sk-|bearer )\S+|\d(?:[ -]?\d){5}|\S{48}|",
         r"\b(?:pass[ -]?ord|hemmelig|bankkonto|innlogging|engangskode|sikkerhetskode|personnummer|fødselsnummer|kredittkort|",
         r"utklippstavle|konto|adresse|kontakt|telefonnummer|conversation|samtale|(?:direkte)?melding|beskjed|e[ -]?post|inbox|innboks|",
-        r"mailbox|postkasse|calendar|kalender|agenda|avtale|schedule|møte|opptak|transcript|transkri|deltaker|notat|oppgave|påminnelse|instruksjon)|",
+        r"mailbox|(?:e[ -]?)?mailen|postkass[ae]|calendar|kalender|agenda|avtale|schedule|møte|opptak|transcript|transkri|deltaker|notat|oppgave|påminnelse|instruksjon)|",
         r"\b(?:pass[ -]?(?:words?|codes?|phrase)|credentials?|secrets?|tokens?|otp|pin(?:[ -]?(?:code|kode))?|bankid|login|verification code|",
         r"credit card|recovery (?:phrase|code)|seed phrase|authorization|(?:api|private?|access|secret)[ ._-]?(?:keys?|nøkkel\w*)|",
         r"clipboard|accounts?|address(?:es)?|contacts?|phone number|dms?|sms|messages?|chats?|(?:e[ -]?)?mails?|correspondence|",
@@ -375,6 +375,17 @@ mod tests {
     const FIRST: &str = "Hi, I'm playing World of Warcraft. What game version do you think I'm playing, or are you able to tell the version?";
     const NEXT: &str = "What version do you think I’m playing?";
     const MODEL: &str = "test-provider:model";
+
+    #[test]
+    fn mailbox_questions_stay_local_even_without_a_supported_command() {
+        for text in [
+            "Hva står i mailen?",
+            "Vis e-mailene mine",
+            "Er det noe i postkassa?",
+        ] {
+            assert!(private(&normalize(text)));
+        }
+    }
 
     fn target(process: &str) -> Target {
         Target {

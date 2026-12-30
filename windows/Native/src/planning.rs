@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub fn eligible(text: &str, target: &Target) -> bool {
     let lower = text.to_lowercase();
     if questions::private(&lower)
+        || crate::plan::review(&lower)
         || questions::reviewed_window(target)
         || text.encode_utf16().count() > 500
         || !target
@@ -47,6 +48,8 @@ pub fn eligible(text: &str, target: &Target) -> bool {
             w.trim_matches(|c: char| !c.is_alphanumeric()),
             "send"
                 | "sende"
+                | "mailen"
+                | "postkassa"
                 | "skriv"
                 | "write"
                 | "paste"
@@ -180,6 +183,12 @@ fn only_compiled_navigation_can_be_offered() {
     for s in [
         "Open Teams and send a message",
         "Åpne kalenderen",
+        "Open my email and tell me what appointments I have today",
+        "Åpne e-postinnboksen min og vis dagens møter",
+        "Vis mailen min",
+        "Åpne postkassa mi",
+        "Open Calculator then click Archive",
+        "Åpne Kalkulator og klikk Videresend",
         "open https://example.org",
         "Skriv til Johan",
         "Open Calculator then save",

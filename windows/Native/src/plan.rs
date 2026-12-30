@@ -19,6 +19,17 @@ pub enum Step {
     Point(String),
 }
 
+impl Step {
+    pub fn mail_view(&self) -> Option<&'static str> {
+        match self {
+            Self::Mail => Some("mail"),
+            Self::Calendar { today: true } => Some("today"),
+            Self::Calendar { today: false } => Some("calendar"),
+            _ => None,
+        }
+    }
+}
+
 macro_rules! re {
     ($($pattern:literal),+ $(,)?) => {{
         static RE: LazyLock<Regex> =
@@ -60,7 +71,7 @@ fn reason(text: &str) -> &str {
     let Some((first, rest)) = text.split_once(',') else {
         return text;
     };
-    if re!(r"^(?:i (?:want|need|would like) to (?:read (?:the )?(?:news|newspaper)|see my email)|i['’]m done here|i think i need some music|jeg vil lese (?:nyheter|avisen))$").is_match(first) {
+    if re!(r"^(?:i (?:want|need|would like) to read (?:the )?(?:news|newspaper)|i['’]m done here|i think i need some music|jeg vil lese (?:nyheter|avisen))$").is_match(first) {
         without_prefix(rest.trim_start(), re!(r"^(?:so|så|then) +"))
     } else {
         text
@@ -183,12 +194,13 @@ fn view(phrase: &str, continuation: bool) -> Option<Step> {
     let noun = without_prefix(
         phrase,
         re!(
-            r"^(?:open(?: up)?|launch|start|switch to|go to|take me to|bring me to|get me to|pull up|bring up|show(?: me)?|display|check|look at|let me see|see|find|åpne|opne|bytt til|gå til|ta meg til|hent opp|vis(?:e)?(?: meg)?|sjekk(?:e)?|se på|finn) +"
+            r"^(?:open(?: up)?|launch|start|switch to|go to|take me to|bring me to|get me to|pull up|bring up|show(?: me)?|display|check|look at|let me see|see|find|",
+            r"åpne(?: opp)?|opne|bytt til|gå (?:til|inn på)|ta meg til|hent opp|vis(?:e)?(?: meg)?|sjekk(?:e)?|(?:la meg )?se(?: på)?|finn) +"
         ),
     );
     if noun.len() != phrase.len() || continuation {
         let noun = without_prefix(noun, re!(r"^(?:my|the|min|mine) +"));
-        if re!(r"^(?:mail(?:box)?|e[ -]?mail(?:s)?|inbox|e[ -]?post(?:en)?|mailen|innboks(?:en)?|postkass(?:a|en|e))(?: min)?$").is_match(noun) {
+        if re!(r"^(?:mail(?:box)?|e[ -]?mail(?:s)?|(?:e[ -]?mail |mail )?inbox|e[ -]?post(?:en)?|mailen|(?:e-?post[ -]?)?innboks(?:en|a)?|postkass(?:a|en|e))(?: min| mi)?$").is_match(noun) {
             return Some(Step::Mail);
         }
         if let Some(m) = re!(r"^(?:(today['’]s|dagens) )?(calendar|kalender(?:en)?|schedule|agenda|meetings|appointments|møter|avtaler)(?: min| mine)?(?: (?:for )?(today|i dag|idag))?$").captures(noun) {
@@ -198,12 +210,34 @@ fn view(phrase: &str, continuation: bool) -> Option<Step> {
             }
         }
     }
-    if re!(r"^(?:what do i have|what have i got|what am i doing|what['’]s planned|what is planned|do i have (?:anything|any (?:plans|meetings|appointments))|hva har jeg|hva skal jeg|har jeg (?:noe|noen møter|noen avtaler)) (?:planned |scheduled |for )?(?:today|i dag|idag)$").is_match(phrase) {
+    // Match the whole question, including embedded speech after an earlier
+    // step. Never infer a date, a different account, or a meeting action.
+    let question = without_prefix(
+        phrase,
+        re!(
+            r"^(?:show me|tell me|check|see|find out|vis(?:e)? meg|sjekk(?:e)?|se|finn ut|fortell meg) +"
+        ),
+    );
+    if question == phrase && re!(r"^(?:if|whether|om) ").is_match(question) {
+        return None;
+    }
+    if re!(
+        r"^(?:what (?:do i have|have i got|i have|am i doing)|what(?:['’]s| is) (?:planned|scheduled)|",
+        r"what (?:meetings|appointments|plans) (?:do i have|have i got|i have)|",
+        r"(?:do i have|(?:if|whether) i have) (?:anything|(?:any )?(?:plans|meetings|appointments))(?: on my calendar)?|",
+        r"hva (?:har jeg|jeg har|skal jeg|jeg skal)|hvilke (?:møter|avtaler|planer) (?:har jeg|jeg har)|",
+        r"(?:har jeg|om jeg har) (?:noe|(?:noen )?(?:møter|avtaler|planer))(?: i kalenderen(?: min)?)?)",
+        r"(?: (?:planned|scheduled|planlagt|på (?:planen|agendaen)))? (?:for )?(?:today|i dag|idag)$"
+    ).is_match(question) {
         return Some(Step::Calendar { today: true });
     }
-    let m = re!(r"^(?:show me |tell me |vis meg )?(?:what['’]s|what is|what do i have|what have i got|what does|hva har jeg|hva står) (?:on |in |i |på )?(?:my |the |min )?(?:calendar|schedule|agenda|day|kalender(?:en)?)(?: min)?(?: look like)?(?: (?:for )?(today|i dag|idag))?$").captures(phrase)?;
+    let m = re!(
+        r"^(?:what['’]s|what is|what do i have|what have i got|what i have|what does|hva har jeg|hva jeg har|hva (?:som )?står)",
+        r" (?:on |in |i |på )?(?:my |the |min )?(?:(today['’]s|dagens) )?(?:calendar|schedule|agenda|day|kalender(?:en)?|planen|agendaen)",
+        r"(?: min)?(?: look like)?(?: (?:for )?(today|i dag|idag))?$"
+    ).captures(question)?;
     Some(Step::Calendar {
-        today: m.get(1).is_some(),
+        today: m.get(1).is_some() || m.get(2).is_some(),
     })
 }
 
@@ -311,6 +345,7 @@ fn tabs(text: &str) -> Option<Vec<Step>> {
 pub fn review(label: &str) -> bool {
     re!(
         r"\b(?:send|sende|sent|reply|svar|post|publish|publiser|share|del|submit|delete|remove|erase|discard|clear|empty|reset|format|",
+        r"archive|arkiver|forward|videresend|move|flytt|mark as|merk som|junk|spam|søppelpost|decline|tentative|avslå|foreløpig|",
         r"slett|fjern|forkast|tøm|tilbakestill|pay|buy|purchase|order|checkout|check out|book|donate|subscribe|unsubscribe|transfer|",
         r"betal|kjøp|bestill|overfør|install|uninstall|update|upgrade|installer|avinstaller|oppdater|sign out|log out|sign in|log in|",
         r"logg ut|logg inn|yes|no|ok|okay|confirm|accept|agree|allow|approve|continue|proceed|apply|save|overwrite|replace|run|execute|",
@@ -361,8 +396,8 @@ fn app(name: &str) -> Option<String> {
             r"\b(?:and|then|sjekk|or|og|deretter|så|eller|instead|not|no|if|unless|never|without|ikke|unntatt|hvis|aldri|",
             r"stop|stopp|avbryt|cancel|again|twice|delete|slett|send|skriv|write|type|compose|draft|message|melding|pay|buy|",
             r"kjøp|betal|passord|password|token|secret|search|søk|menu|tab|pane|list|panel|button|page|fane|fanen|meny|knapp|",
-            r"today|tomorrow|morgen|idag|address|account|konto|inbox|mail|mailbox|e-?mail|e-?post(?:en)?|innboks(?:en)?|",
-            r"calendar|kalender(?:en)?|but|men|for|from|to|in|with|med|til|på|via)\b",
+            r"today|tomorrow|morgen|idag|i dag|dagens|address|account|konto|inbox|mail|mailen|mailbox|e-?mails?|e-?post(?:en)?|(?:e-?post)?innboks(?:en|a)?|postkass(?:a|en|e)|",
+            r"calendar|kalender(?:en)?|schedule|agenda|meetings|appointments|møter|avtaler|but|men|for|from|to|in|with|med|til|på|via)\b",
         ).is_match(name)
         || re!(
             r"^(?:open|go|åpne|gå|find|show|vis|finn|read|les|start|launch|switch|bytt|check|wait|trykk|klikk|click|press|",
@@ -556,7 +591,7 @@ pub fn parse(text: &str) -> Option<Vec<Step>> {
             steps.push(Step::Note(line));
             break;
         }
-        if re!(r"^(?:write|type|skriv|send|message|dm|tell|compose|draft|reply|paste|dikter|lim inn|ta notat|take a note|note to self|jot)\b").is_match(remaining) {
+        if re!(r"^(?:write|type|skriv|send|message|dm|compose|draft|reply|paste|dikter|lim inn|ta notat|take a note|note to self|jot)\b").is_match(remaining) {
             return None;
         }
         let command = without_suffix(
@@ -565,9 +600,16 @@ pub fn parse(text: &str) -> Option<Vec<Step>> {
                 r"(?:,? (?:please|for me|thanks|thank you|quickly|if you can|takk|for meg|er du snill))+$"
             ),
         );
-        let split = re!(r"(?:[,;.]? +(?:and then|then|after that|og så|og deretter|deretter|så|and also|as well as|and|og)\b[ ,]*|[,;.] +(?:(?:and|og) +)?)").find(command);
+        let split = re!(r"(?:[,;.]? +(?:and then|then|and after that|after that|og så|og deretter|og etterpå|deretter|så|and also|as well as|and|og)\b[ ,]*|[,;.] +(?:(?:and|og) +)?)").find(command);
         let piece = split.map_or(command, |m| &command[..m.start()]).trim();
         if piece.is_empty() || piece.contains('@') {
+            return None;
+        }
+        // "Tell me what's on my calendar" is a local question only when
+        // the entire remaining text matches. Never split a message body.
+        if re!(r"^(?:tell|fortell)\b").is_match(piece)
+            && (split.is_some() || !matches!(view(piece, false), Some(Step::Calendar { .. })))
+        {
             return None;
         }
         // A search query must be a standalone instruction, never split

@@ -203,6 +203,17 @@ fn check_bar(exe: &Path, settings: bool, calculator: bool) -> io::Result<()> {
             .then_some(()))
         })?;
     }
+    let start = edit.submit("Vis Glide-status")?;
+    app.poll(|| {
+        let info = result.text(None)?;
+        Ok((edit.text(None)?.is_empty()
+            && info.starts_with(concat!("Glide ", env!("CARGO_PKG_VERSION")))
+            && info.contains("Veya")
+            && info.contains("Actions  ·  Ready")
+            && info.contains("Provider setting"))
+        .then_some(()))
+    })?;
+    elapsed("Local status", start);
     let mut ask = |request: &str, expected: &str| -> io::Result<()> {
         let start = edit.submit(request)?;
         app.poll(|| {

@@ -56,6 +56,7 @@ pub fn incomplete(text: &str) -> bool {
         return false;
     }
     re!(
+        r" (?:and|then|and then) (?:check|show me|look at)$| (?:og|så|deretter) (?:sjekk(?:e)?|vis(?:e)? meg|se på)$|",
         r"(?:^| )(?:to|for|and|the|a|an|my|with|then|from|by|of|og|til|deretter|med|etter|",
         r"times|plus|minus|divided by|multiplied by|ganger|pluss|delt på|calculate|regn ut)$"
     )
@@ -84,7 +85,7 @@ fn lead(text: &str) -> &str {
     // Closed list of reasons from real speech. Never discard arbitrary text
     // before a comma, e.g. a condition, a person's name or an earlier step.
     if let Some(prefix)=re!(
-        r"^(?:i (?:want|need|would like) to (?:read (?:the )?(?:news|newspaper)|see my (?:email|mail))|",
+        r"^(?:i (?:want|need|would like) to read (?:the )?(?:news|newspaper)|",
         r"i['’]d like to check something|i['’]m done here|i think i need some music|it['’]s time to relax|",
         r"let['’]s (?:look something up|get some work done)|jeg vil lese (?:nyhetene|nyheter|avisen|avisa)|",
         r"jeg er ferdig her|la oss søke etter noe)[,.;:!]+ *(?:(?:so|så|then) )?"
@@ -333,6 +334,8 @@ mod tests {
             "Åpne",
             "Søk etter",
             "Open Calculator and",
+            "Open my email and check",
+            "Åpne mailen min og så sjekk",
             "What is 250 minus",
             "Take a note,",
             "Make a shopping list with",
@@ -348,6 +351,9 @@ mod tests {
             "Write “milk and”",
             "Send it",
             "Open Outlook",
+            "Open my email and check my calendar for today",
+            "Åpne innboksen min og så sjekk dagens kalender",
+            "Write a note: open my email and check",
             "Open Notepad and write cheese",
             "Åpne Word",
             "Go to vg.no",

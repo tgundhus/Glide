@@ -432,6 +432,9 @@ impl Panel {
                     self.px(15),
                 );
             }
+            if menu && item.itemState & (ODS_DISABLED | ODS_GRAYED) != 0 {
+                SetTextColor(dc, self.color(COLOR_GRAYTEXT, 0x969390));
+            }
             if !menu && id == RUN && self.busy.get() {
                 SetTextColor(dc, self.color(COLOR_WINDOWTEXT, 0x8484ff));
             }

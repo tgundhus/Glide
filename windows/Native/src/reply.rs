@@ -47,7 +47,10 @@ fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
         jeg eg dere meg deg mitt ditt vil kunne skal blir dette ikke ikkje og eller til fra nå også
         gjerne bare takk tusen hei heisann hjelp hjelpe hyggelig nei heter heiter klokken klokka datoen
         kveld gjør gjøre gjere betyr svar svare svaret snakker snakke norsk engelsk forklare åpne opne
-        klart selvfølgelig sjølvsagt spørsmål ferdig åpnet finnes funnet skjermen
+        klart selvfølgelig sjølvsagt spørsmål ferdig åpnet åpner opna opnar finnes fant funnet skjermen
+        møte møtet møter møtene avtale avtalen avtaler kalenderen innboksen meldingen meldinga
+        ingen ledig opptatt sendt lagret lagra utkast vedlegg minutter gjenstår begynner
+        mandag tirsdag onsdag torsdag fredag lørdag søndag
         vennligst vær snill velg avbryt stopp tilbake tillbake frem fram neste forrige fane fanen
         opp ned oppover nedover inn ut litt rull skroll oppdater siden søk vis skriv sjekk
         hallo ja dag morgen kan du vi min din er var har det den med på så".split_whitespace().collect()
@@ -58,6 +61,8 @@ fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
         please thanks thank hello hi hey help welcome yes sure today means answer speak try use english
         good morning evening ready absolutely question select show find search write check
         stop cancel back forward next previous tab page up down out little reload refresh switch
+        meeting meetings appointment appointments calendar inbox message messages sent saved
+        minutes hours remaining starts tomorrow monday tuesday wednesday thursday friday saturday sunday
         done opened selected buttons visible in was am".split_whitespace().collect()
     });
     let mut score = 0i32;
@@ -86,12 +91,10 @@ fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
 }
 
 // Prefer the language actually written in the answer. Numbers, product names
-// and short replies often have no language signal, so keep Whisper's decision
-// with the individual question instead of inferring it from the previous one.
+// and short replies often have no language signal. A clear command in the
+// transcript outranks a conflicting language guess on a short recording.
 fn reply_language(question: &str, answer: &str, detected: Option<Language>) -> Option<Language> {
-    language(answer, None)
-        .or(detected)
-        .or_else(|| language(question, None))
+    language(answer, None).or_else(|| language(question, detected))
 }
 
 // The worker accepts at most 240 UTF-16 code units per phrase. Prefer a
@@ -627,6 +630,34 @@ mod tests {
         );
         assert_eq!(
             reply_language("Open Teams", "Jeg kan hjelpe.", Some(English)),
+            Some(Norwegian)
+        );
+    }
+
+    #[test]
+    fn short_local_replies_survive_a_wrong_auto_language_guess() {
+        for answer in [
+            "Ingen møter.",
+            "Avtalen begynner 14.30.",
+            "Åpner innboksen.",
+            "42.",
+        ] {
+            assert_eq!(
+                reply_language("Hva står i kalenderen?", answer, Some(English)),
+                Some(Norwegian),
+                "{answer}"
+            );
+        }
+        assert_eq!(
+            reply_language("Microsoft Teams", "Meldingen sendt.", Some(English)),
+            Some(Norwegian)
+        );
+        assert_eq!(
+            reply_language("Microsoft Teams", "Meeting starts Monday.", Some(Norwegian)),
+            Some(English)
+        );
+        assert_eq!(
+            reply_language("Hva betyr «meeting»?", "42.", Some(English)),
             Some(Norwegian)
         );
     }

@@ -72,6 +72,17 @@ fn default_is_a_hint_to_retrieve_an_exact_catalog_entry() {
 }
 
 #[test]
+fn alternate_browser_names_participate_in_ambiguity_checks() {
+    let firefox = desktop("Mozilla Firefox", r"C:\Apps\firefox.exe");
+    let edge = desktop("Edge", r"C:\Apps\msedge.exe");
+    let single = Catalog::index(vec![firefox.clone()], |_| None);
+    assert_eq!(single.resolve("nettleseren").unwrap().name, firefox.name);
+    let both = Catalog::index(vec![firefox, edge], |_| None);
+    assert!(both.resolve("browser").is_none());
+    assert_eq!(both.resolve("Firefox").unwrap().name, "Mozilla Firefox");
+}
+
+#[test]
 fn blocked_or_ambiguous_app_cannot_launch() {
     let wrong = desktop("Microsoft Edge", r"C:\Apps\notepad.exe");
     let mut custom = desktop("Chat", r"C:\Apps\start.exe");
@@ -108,7 +119,7 @@ fn duplicate_aliases_and_role_candidates_do_not_disappear_into_fallbacks() {
         |_| None,
     );
     assert!(catalog.resolve("chat").is_none());
-    assert!(!catalog.roles().iter().any(|(id, _)| id == "chat"));
+    assert!(!catalog.role_options.iter().any(|(id, _)| id == "chat"));
     assert_eq!(catalog.resolve("Teams").unwrap().name, "Microsoft Teams");
 
     // The shell can report a duplicate display name before the second
@@ -123,18 +134,69 @@ fn duplicate_aliases_and_role_candidates_do_not_disappear_into_fallbacks() {
 }
 
 #[test]
+fn literal_requests_never_fall_through_to_other_model_options() {
+    let catalog = Catalog::index(
+        vec![
+            desktop("Microsoft Edge", r"C:\Apps\msedge.exe"),
+            desktop("Google Chrome", r"C:\Apps\chrome.exe"),
+            desktop("Editor", r"C:\Apps\editor.exe"),
+            desktop("Editor", r"C:\Other\editor.exe"),
+        ],
+        |_| None,
+    );
+    assert!(catalog.resolve("browser").is_none());
+    for request in [
+        "Open a browser app",
+        "Åpne en nettleser app",
+        "Open the Editor app",
+        "Open a Chrome app",
+        "Open the Slack app",
+        "Åpne Teams app",
+        "Open the music player",
+        "Åpne en bildeviser app",
+    ] {
+        assert!(!catalog.can_suggest_role(request), "{request}");
+    }
+    for request in [
+        "Open a tool for reading books",
+        "Åpne et program for å redigere bilder",
+    ] {
+        assert!(catalog.can_suggest_role(request), "{request}");
+    }
+}
+
+#[test]
+fn ordinary_bilingual_names_compile_without_a_worker() {
+    let catalog = Catalog::index(vec![desktop("Word", r"C:\Office\winword.exe")], |_| None);
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    for (query, target) in [
+        ("Open the file manager", "File Explorer"),
+        ("Åpne filbehandleren min", "File Explorer"),
+        ("Åpne tekstbehandleren", "Word"),
+        ("Open the text editor", "Notepad"),
+        ("Åpne teksteditoren", "Notepad"),
+    ] {
+        let steps = crate::workflow::compile(query, &catalog, &prefs).unwrap();
+        assert!(
+            matches!(&steps[..], [crate::workflow::Action::App(app, None)] if app.name == target),
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn exact_protocol_and_role_order() {
     let catalog = Catalog::index(vec![package("Samtaler", TEAMS)], |_| None);
     assert_eq!(
         catalog
-            .roles()
+            .role_options
             .iter()
             .map(|(id, _)| id.as_str())
             .collect::<Vec<_>>(),
         ["files", "text_editor", "calculator", "chat", "meetings"]
     );
-    for (id, _) in catalog.roles() {
-        assert!(catalog.resolve(&id).is_some());
+    for (id, _) in &catalog.role_options {
+        assert!(catalog.resolve(id).is_some());
     }
     let src = Target {
         window: 1,
@@ -161,6 +223,132 @@ fn exact_protocol_and_role_order() {
 }
 
 #[test]
+fn purpose_hints_narrow_choices_without_silently_substituting_roles() {
+    for (text, id) in [
+        ("Open a tool for editing spreadsheets", "spreadsheets"),
+        ("Åpne et program for å lage presentasjoner", "presentations"),
+        ("Open a program to play music", "music"),
+        ("Åpne et program for å spille musikk", "music"),
+    ] {
+        assert_eq!(roles::purpose(text), Ok(Some(id)));
+        assert!(roles::related(id).contains(&id));
+        assert!(roles::related(id).len() < roles::ALL.len());
+    }
+    assert!(roles::purpose("open something for video meetings").is_err());
+    assert_eq!(roles::purpose("open something for drawing"), Ok(None));
+}
+
+#[test]
+#[ignore = "requires both verified Veya checkpoints plus GLIDE_TEST_VEYA_DIR and GLIDE_TEST_VEYA_HASH"]
+fn real_bilingual_desktop_routes() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    // Synthetic Start entries only. Never read the current profile, windows,
+    // associations or real app paths, and never dispatch a compiled action.
+    let catalog = Catalog::index(
+        vec![
+            desktop("Microsoft Edge", r"C:\Fixture\msedge.exe"),
+            package("Outlook", OUTLOOK),
+            desktop("Spotify", r"C:\Fixture\spotify.exe"),
+            desktop("VLC media player", r"C:\Fixture\vlc.exe"),
+            desktop("Photos", r"C:\Fixture\photos.exe"),
+            desktop("OneNote", r"C:\Fixture\onenote.exe"),
+            desktop("Word", r"C:\Fixture\winword.exe"),
+            desktop("Excel", r"C:\Fixture\excel.exe"),
+            desktop("PowerPoint", r"C:\Fixture\powerpnt.exe"),
+            package("Microsoft Teams", TEAMS),
+            desktop("Visual Studio Code", r"C:\Fixture\code.exe"),
+            desktop("Settings", r"C:\Fixture\settings.exe"),
+        ],
+        |_| None,
+    );
+    assert_eq!(catalog.role_options.len(), roles::ALL.len());
+    let dir = std::path::PathBuf::from(std::env::var_os("GLIDE_TEST_VEYA_DIR").unwrap());
+    let hash = std::env::var("GLIDE_TEST_VEYA_HASH").unwrap();
+    let start = Instant::now();
+    let mut client = crate::veya::open(&dir, &hash, false).unwrap();
+    eprintln!(
+        "Veya ready in {:?}, {} app roles",
+        start.elapsed(),
+        catalog.role_options.len()
+    );
+    let cancel = AtomicBool::new(false);
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    let mut wrong = 0;
+    for (model, cases) in [
+        (
+            "english",
+            [
+                ("Open a tool for editing spreadsheets", "spreadsheets"),
+                (
+                    "Open something for making slide presentations",
+                    "presentations",
+                ),
+                ("Open a program to play music", "music"),
+                ("Open a program for viewing photos", "photos"),
+                ("Open a tool for watching videos", "video"),
+                ("Open a program to write documents", "documents"),
+            ],
+        ),
+        (
+            "multilingual",
+            [
+                ("Åpne et program for å redigere regneark", "spreadsheets"),
+                ("Åpne et program for å lage presentasjoner", "presentations"),
+                ("Åpne et program for å spille musikk", "music"),
+                ("Åpne noe for å se bilder", "photos"),
+                ("Åpne et program for å se videoer", "video"),
+                ("Åpne et program for å skrive dokumenter", "documents"),
+            ],
+        ),
+    ] {
+        let mut correct = 0;
+        let mut abstained = 0;
+        for (text, expected) in cases {
+            let mut first = None;
+            for repeat in [false, true] {
+                let start = Instant::now();
+                let choice = catalog.suggest_role(&mut client, text, &cancel).unwrap();
+                let elapsed = start.elapsed();
+                let (used, cached, reason) = client.last_route.take().unwrap();
+                eprintln!(
+                    "{used} expected={expected} choice={choice:?} reason={reason} cached={cached} elapsed={elapsed:?}"
+                );
+                assert_eq!(used, model);
+                assert_eq!(cached, repeat);
+                if repeat {
+                    assert_eq!(choice, first);
+                    continue;
+                }
+                if let Some(id) = &choice {
+                    let app = catalog.resolve(id).unwrap();
+                    let phrase = format!("Open {}", id.replace('_', " "));
+                    let plan = crate::workflow::compile(&phrase, &catalog, &prefs).unwrap();
+                    assert!(
+                        matches!(&plan[..], [crate::workflow::Action::App(found, _)] if found.action == app.action)
+                    );
+                    if id == expected {
+                        correct += 1;
+                    } else {
+                        wrong += 1;
+                    }
+                } else {
+                    abstained += 1;
+                }
+                first = choice;
+            }
+        }
+        eprintln!(
+            "{model} correct={correct}/{} abstained={abstained}",
+            cases.len()
+        );
+        assert_eq!(correct, cases.len(), "missed a {model} route");
+    }
+    assert_eq!(wrong, 0, "unexpected local app suggestions");
+}
+
+#[test]
 #[ignore = "Read local Start catalog, without launching apps or printing names"]
 fn scan_real_apps() {
     let start = std::time::Instant::now();
@@ -169,13 +357,13 @@ fn scan_real_apps() {
     assert!(!catalog.apps.is_empty());
     assert!(
         catalog
-            .roles()
-            .into_iter()
-            .all(|(role, _)| catalog.resolve(&role).is_some())
+            .role_options
+            .iter()
+            .all(|(role, _)| catalog.resolve(role).is_some())
     );
     eprintln!(
         "{} unique apps, {} resolved roles, {loaded:?} to index",
         catalog.apps.len(),
-        catalog.roles().len()
+        catalog.role_options.len()
     );
 }

@@ -26,6 +26,7 @@ pub(super) const ALL: &[Role] = &[
         aliases: &[
             "browser",
             "web browser",
+            "internet browser",
             "internet",
             "internett",
             "nettleser",
@@ -35,9 +36,11 @@ pub(super) const ALL: &[Role] = &[
         ],
         apps: &[
             "Microsoft Edge",
+            "Edge",
             "Google Chrome",
             "Chrome",
             "Firefox",
+            "Mozilla Firefox",
             "Brave",
             "Opera",
             "Vivaldi",
@@ -140,7 +143,17 @@ pub(super) const ALL: &[Role] = &[
         id: "photos",
         description: "photos, pictures, images, gallery",
         aliases: &[
-            "photos", "photo", "pictures", "bilder", "bildene", "bilete", "bileta",
+            "photos",
+            "photo",
+            "pictures",
+            "photo viewer",
+            "image viewer",
+            "bilder",
+            "bildene",
+            "bilete",
+            "bileta",
+            "bildeviser",
+            "bildeviseren",
         ],
         apps: &[
             "Photos",
@@ -155,6 +168,7 @@ pub(super) const ALL: &[Role] = &[
         aliases: &[
             "files",
             "file explorer",
+            "file manager",
             "explorer",
             "filer",
             "filene",
@@ -162,6 +176,10 @@ pub(super) const ALL: &[Role] = &[
             "filutforskeren",
             "filutforskar",
             "filutforskaren",
+            "filbehandler",
+            "filbehandleren",
+            "filbehandlar",
+            "filbehandlaren",
         ],
         apps: &["File Explorer"],
         default: DefaultApp::Builtin("file explorer"),
@@ -186,7 +204,9 @@ pub(super) const ALL: &[Role] = &[
             "text editor",
             "notepad",
             "teksteditor",
+            "teksteditoren",
             "tekstredigerer",
+            "tekstredigereren",
             "notisblokk",
             "notisblokken",
             "notisblokka",
@@ -220,7 +240,9 @@ pub(super) const ALL: &[Role] = &[
             "dokumentet",
             "word processor",
             "tekstbehandler",
+            "tekstbehandleren",
             "tekstbehandlar",
+            "tekstbehandlaren",
         ],
         apps: &["Word"],
         default: DefaultApp::None,
@@ -248,6 +270,8 @@ pub(super) const ALL: &[Role] = &[
             "presentation",
             "presentasjon",
             "presentasjonen",
+            "presentasjoner",
+            "presentasjonar",
             "slides",
             "slideshow",
             "lysbilder",
@@ -319,7 +343,12 @@ pub(super) const ALL: &[Role] = &[
         aliases: &[
             "settings",
             "setting",
+            "system settings",
+            "windows settings",
             "innstillinger",
+            "systeminnstillinger",
+            "systeminnstillingene",
+            "windows-innstillinger",
             "innstillingene",
             "innstillingar",
             "innstillingane",
@@ -377,29 +406,81 @@ impl Role {
     }
 }
 
-pub(super) fn named(query: &str) -> Option<&'static Role> {
+pub(super) fn subject(query: &str) -> &str {
     let without_prefix = [
-        "my ", "the ", "a ", "an ", "our ", "min ", "mi ", "mitt ", "mine ", "den ", "det ",
+        "my ", "the ", "a ", "an ", "our ", "min ", "mi ", "mitt ", "mine ", "den ", "det ", "en ",
+        "ei ", "et ", "eit ",
     ]
     .iter()
     .find_map(|p| query.strip_prefix(p))
     .unwrap_or(query);
-    let key = [
+    let without_owner = [" min", " mi", " mitt", " mine"]
+        .iter()
+        .find_map(|s| without_prefix.strip_suffix(s))
+        .unwrap_or(without_prefix);
+    [
         " app",
         " application",
         " program",
         " appen",
+        "-appen",
         " programmet",
-        " min",
-        " mi",
-        " mitt",
-        " mine",
     ]
     .iter()
-    .find_map(|s| without_prefix.strip_suffix(s))
-    .unwrap_or(without_prefix);
+    .find_map(|s| without_owner.strip_suffix(s))
+    .unwrap_or(without_owner)
+}
+
+pub(super) fn named(query: &str) -> Option<&'static Role> {
+    let key = subject(query);
     ALL.iter()
         .find(|r| query == r.id || r.aliases.contains(&key))
+}
+
+// Preserve catalog order and expose only related alternatives to Veya. The
+// evidence must come from the user's words, never from observed window text.
+pub(super) fn purpose(text: &str) -> Result<Option<&'static str>, ()> {
+    let mut hint = None;
+    for word in text.to_lowercase().split_whitespace() {
+        if let Some(role) = named(word) {
+            if hint.is_some_and(|id| id != role.id) {
+                return Err(());
+            }
+            hint = Some(role.id);
+        }
+    }
+    Ok(hint)
+}
+
+pub(super) fn related(id: &str) -> &'static [&'static str] {
+    const GROUPS: &[&[&str]] = &[
+        // File content, including slides with photos, music or video, shares
+        // one comparison group within Veya's single-pass option limit.
+        &[
+            "music",
+            "video",
+            "photos",
+            "documents",
+            "spreadsheets",
+            "presentations",
+        ],
+        &["notes", "text_editor", "code_editor"],
+        &["mail", "calendar", "chat", "meetings"],
+        &["files", "browser", "pdf_reader"],
+    ];
+    GROUPS
+        .iter()
+        .copied()
+        .find(|group| group.contains(&id))
+        .unwrap_or_default()
+}
+
+pub(super) fn known_app(name: &str) -> bool {
+    ALL.iter().any(|role| {
+        role.apps
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(name))
+    })
 }
 
 fn read(root: HKEY, path: &str, name: &str) -> Option<String> {

@@ -85,6 +85,16 @@ impl Pack {
     }
 
     pub fn size_at(self, dir: &Path) -> &'static str {
+        if self == Self::Multilingual {
+            return match (
+                checkpoint_present(Self::English, dir),
+                checkpoint_present(Self::Multilingual, dir),
+            ) {
+                (false, false) => "1.56 GB incl. English",
+                (false, true) => Self::English.size(),
+                _ => self.size(),
+            };
+        }
         if self != Self::Meeting {
             return self.size();
         }
@@ -197,15 +207,20 @@ fn whisper(pack: Pack) -> Pin {
     }
 }
 
+fn checkpoint_present(pack: Pack, dir: &Path) -> bool {
+    let (relative, _, files, _) = checkpoint(pack);
+    location(pack, dir, relative).is_ok_and(|loc| {
+        files
+            .iter()
+            .all(|(name, size, _)| sized(&loc.path.join(name), *size))
+    })
+}
+
 pub fn installed(pack: Pack, dir: &Path) -> bool {
     match pack {
-        Pack::English | Pack::Multilingual => {
-            let (relative, _, files, _) = checkpoint(pack);
-            location(pack, dir, relative).is_ok_and(|loc| {
-                files
-                    .iter()
-                    .all(|(name, size, _)| sized(&loc.path.join(name), *size))
-            })
+        Pack::English => checkpoint_present(Pack::English, dir),
+        Pack::Multilingual => {
+            checkpoint_present(Pack::English, dir) && checkpoint_present(Pack::Multilingual, dir)
         }
         Pack::Vosk => location(pack, dir, VOSK).is_ok_and(|loc| {
             voice::VOSK_FILES
@@ -235,17 +250,61 @@ pub fn install(
     cancel: &AtomicBool,
     mut progress: impl FnMut(String),
 ) -> Result<()> {
+    install_pack(pack, dir, cancel, &mut progress, true)
+}
+
+// Unattended setup is offline and additive. Replacing damaged or customized
+// checkpoints requires an explicit Repair in Downloads.
+pub(crate) fn add_bilingual(dir: &Path) -> Result<()> {
+    install_pack(
+        Pack::Multilingual,
+        dir,
+        &AtomicBool::new(false),
+        &mut |_| {},
+        false,
+    )
+}
+
+fn install_pack(
+    pack: Pack,
+    dir: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+    allow_repair: bool,
+) -> Result<()> {
     let _guard = INSTALLING
         .try_lock()
         .map_err(|_| "Another installation is running.")?;
     let mut job = Job {
         cancel,
-        progress: &mut progress,
+        progress,
         deadline: Instant::now() + Duration::from_secs(30 * 60),
     };
     job.check()?;
     match pack {
-        Pack::English | Pack::Multilingual => job.veya(pack, dir)?,
+        Pack::English => job.veya(pack, dir, allow_repair)?,
+        Pack::Multilingual => {
+            // The bilingual worker always opens English first. Check both
+            // sources and the combined free space before publishing either.
+            let mut bytes = 0;
+            for required in [Pack::English, Pack::Multilingual] {
+                if !checkpoint_present(required, dir) {
+                    let (relative, archive, files, _) = checkpoint(required);
+                    if let Some(reason) = location(required, dir, relative)?.read_only {
+                        return Err(reason.into());
+                    }
+                    if !dir.join(archive).is_file() {
+                        return Err(format!("Place {archive} in Glide’s runtime folder."));
+                    }
+                    bytes += files.iter().map(|(_, size, _)| size).sum::<u64>();
+                }
+            }
+            if bytes > 0 {
+                stage::space(&veya::local_app_data().ok_or(IO)?, bytes)?;
+            }
+            job.veya(Pack::English, dir, allow_repair)?;
+            job.veya(Pack::Multilingual, dir, allow_repair)?;
+        }
         Pack::Vosk => job.vosk(dir)?,
         Pack::WhisperSmall | Pack::WhisperTurbo => job.whisper(pack, dir)?,
         Pack::ReplyVoices => {
@@ -363,9 +422,19 @@ impl Job<'_> {
         Ok(file)
     }
 
-    fn veya(&mut self, pack: Pack, dir: &Path) -> Result<()> {
-        let (relative, name, files, max) = checkpoint(pack);
-        let location = location(pack, dir, relative)?;
+    fn veya(&mut self, pack: Pack, dir: &Path, allow_repair: bool) -> Result<()> {
+        let location = location(pack, dir, checkpoint(pack).0)?;
+        self.install_checkpoint(pack, dir, location, allow_repair)
+    }
+
+    fn install_checkpoint(
+        &mut self,
+        pack: Pack,
+        dir: &Path,
+        location: Location,
+        allow_repair: bool,
+    ) -> Result<()> {
+        let (_, name, files, max) = checkpoint(pack);
         let repair = location.path.try_exists().map_err(|_| IO)?;
         if repair {
             self.report("Checking Veya")?;
@@ -381,6 +450,9 @@ impl Job<'_> {
                 return Ok(());
             }
             self.check()?;
+            if !allow_repair {
+                return Err("Open Downloads to repair the existing Veya model.".into());
+            }
         }
         if let Some(reason) = location.read_only {
             return Err(reason.into());

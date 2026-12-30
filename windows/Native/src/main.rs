@@ -57,6 +57,7 @@ pub enum Request {
         pid: u32,
     },
     Settings,
+    Status,
     Voice {
         origin: isize,
         pid: u32,

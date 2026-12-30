@@ -73,7 +73,7 @@ fn polite(text: &str) -> &str {
 }
 
 fn norsk(text: &str) -> bool {
-    re!(r"\b(?:jeg|kan du|åpne|vis|sjekk|min|innboksen|dagens|kalender(?:en)?|i dag|i morgen|skriv|e-?post(?:en)?|til|søk|finn|spill|ja|avbryt)\b").is_match(text)
+    re!(r"\b(?:jeg|kan du|[åo]pne|vis|sjekk|min|innboks(?:en|a)?|mailen|postkass(?:a|en?)|dagens|kalender(?:en)?|i dag|i morgen|skriv|e-?post(?:en)?|til|søk|finn|spill|ja|avbryt)\b").is_match(text)
 }
 
 pub fn matches(text: &str) -> bool {
@@ -97,7 +97,34 @@ struct Run<'a> {
     no: bool,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    fn new(
+        text: &str,
+        origin: Origin,
+        apps: &'a Catalog,
+        helper: &'a mut Executor,
+        prefs: &'a Prefs,
+        stop: &'a AtomicBool,
+    ) -> Result<Self, String> {
+        if stop.load(Ordering::Acquire) {
+            return Err("Stopped.".into());
+        }
+        let profile = Profile::read()?;
+        if profile.key() != prefs.profile_key {
+            clear();
+            return Err(CHANGED.into());
+        }
+        Ok(Self {
+            origin,
+            apps,
+            helper,
+            prefs,
+            profile,
+            stop,
+            no: norsk(text),
+        })
+    }
+
     fn check(&self) -> Result<(), String> {
         if self.stop.load(Ordering::Acquire) {
             return Err("Stopped.".into());
@@ -196,6 +223,34 @@ impl Run<'_> {
     }
 }
 
+// An account-neutral plan can use the configured web mailbox too. Never
+// discard a step or reinterpret named/provider-specific mailbox requests.
+pub(crate) struct Views(navigation::Plan);
+
+impl Views {
+    pub fn from_steps(steps: &[crate::plan::Step]) -> Option<Self> {
+        let mut request = navigation::Plan::default();
+        for step in steps {
+            request.views.push(step.mail_view()?);
+        }
+        (!request.views.is_empty()).then_some(Self(request))
+    }
+
+    pub fn run(
+        self,
+        text: &str,
+        origin: Origin,
+        apps: &Catalog,
+        helper: &mut Executor,
+        prefs: &Prefs,
+        stop: &AtomicBool,
+    ) -> Result<String, String> {
+        let mut run = Run::new(text, origin, apps, helper, prefs, stop)?;
+        clear();
+        run.navigation(self.0)
+    }
+}
+
 pub fn run(
     text: &str,
     origin: Origin,
@@ -204,23 +259,10 @@ pub fn run(
     prefs: &Prefs,
     stop: &AtomicBool,
 ) -> Result<String, String> {
-    if !matches(text) || stop.load(Ordering::Acquire) {
+    if !matches(text) {
         return Err("Stopped.".into());
     }
-    let profile = Profile::read()?;
-    if profile.key() != prefs.profile_key {
-        clear();
-        return Err(CHANGED.into());
-    }
-    let mut run = Run {
-        origin,
-        apps,
-        helper,
-        prefs,
-        profile,
-        stop,
-        no: norsk(text),
-    };
+    let mut run = Run::new(text, origin, apps, helper, prefs, stop)?;
     let phrase = polite(text);
     if continuing(text) || compose::starts(phrase) {
         return compose::handle(&mut run, text);
@@ -238,4 +280,61 @@ pub fn run(
         .into());
     };
     run.navigation(request)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn local_mailbox_variants_keep_norwegian_replies() {
+        for text in ["Gå inn på mailen", "Se postkassa mi", "Opne innboksa"] {
+            assert!(super::norsk(text));
+        }
+        assert!(!super::norsk("Open my inbox"));
+    }
+
+    use super::*;
+    use crate::{natural, plan};
+
+    #[test]
+    fn spoken_views_reach_the_selected_account_without_reparsing() {
+        let address = "test@example.org";
+        let profile = json!({
+            "Mail": [
+                {"Provider":"Outlook", "Address":"other@example.org"},
+                {"Provider":"Gmail", "Address":address}
+            ],
+            "MailDefault": key("Gmail", address)
+        });
+        for text in [
+            "I want to see my email, then check my calendar for today",
+            "Open my email and tell me what appointments I have today.",
+            "Kan du åpne e-posten min og sjekke hvilke møter jeg har i dag?",
+        ] {
+            let steps = plan::parse(&natural::normalize(text)).unwrap();
+            let Views(request) = Views::from_steps(&steps).unwrap();
+            assert_eq!(request.views, ["mail", "today"], "{text}");
+            let target = navigation::resolve(&profile, false, &request, true).unwrap();
+            assert_eq!(target, navigation::Target::Google(Some(address)));
+            let (mail, calendar) = target.web_views(&request.views, (2026, 2, 3)).unwrap();
+            assert!(mail.ends_with("authuser=test%40example.org"));
+            assert!(
+                calendar
+                    .unwrap()
+                    .ends_with("/day/2026/2/3?authuser=test%40example.org")
+            );
+        }
+    }
+
+    #[test]
+    fn web_fallback_never_runs_a_subset() {
+        use plan::Step::{Calendar, Launch, Mail};
+        assert!(Views::from_steps(&[]).is_none());
+        assert!(Views::from_steps(&[Mail, Launch("calculator".into())]).is_none());
+        let Views(request) = Views::from_steps(&[Mail, Calendar { today: true }, Mail]).unwrap();
+        assert!(
+            navigation::Target::Google(None)
+                .web_views(&request.views, (2026, 2, 3))
+                .is_none()
+        );
+    }
 }

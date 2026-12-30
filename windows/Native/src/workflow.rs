@@ -46,12 +46,7 @@ pub fn resolve(steps: &[Step], apps: &Catalog, prefs: &crate::Prefs) -> Option<V
             Step::Answer(answer) => Action::Answer(answer.clone()),
             Step::Website(address) => Action::Site(address.clone()),
             Step::Mail | Step::Calendar { .. } if prefs.desktop_mail && prefs.context => {
-                let view = match step {
-                    Step::Mail => "mail",
-                    Step::Calendar { today: true } => "today",
-                    _ => "calendar",
-                };
-                Action::View(apps.outlook()?, view)
+                Action::View(apps.outlook()?, step.mail_view()?)
             }
             Step::Browser(key)
                 if prefs.context && (matches!(key.as_str(),"scroll_up"|"scroll_down") ||

@@ -85,6 +85,7 @@ struct Panel {
     moved: Cell<bool>,
     explorer_restart: u32,
     type_key: RefCell<Option<String>>,
+    voice_label: RefCell<Option<String>>,
     voice_key: Cell<Option<(u32, u32)>>,
     voice_toggle: Cell<bool>,
     hold: Cell<bool>,
@@ -111,6 +112,7 @@ impl Panel {
         );
         self.voice_key
             .set(voice.as_deref().and_then(shortcut::parse));
+        self.voice_label.replace(voice);
         self.voice_toggle.set(prefs.voice_toggle);
     }
 
@@ -673,6 +675,7 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
             moved: Cell::new(false),
             explorer_restart: RegisterWindowMessageW(w!("TaskbarCreated")),
             type_key: RefCell::new(None),
+            voice_label: RefCell::new(None),
             voice_key: Cell::new(None),
             voice_toggle: Cell::new(false),
             listening: Cell::new(false),

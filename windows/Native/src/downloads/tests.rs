@@ -5,6 +5,26 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 const ABC: &str = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
 const FILES: &[Pin] = &[("tokenizer/sample.json", 3, ABC)];
 
+#[test]
+fn bilingual_install_never_replaces_a_damaged_existing_model_without_repair() {
+    let cancel = AtomicBool::new(false);
+    let dir = fixture();
+    let path = dir.join(r"models\veya\english");
+    std::fs::create_dir_all(&path).unwrap();
+    let model = path.join("model.onnx");
+    std::fs::write(&model, b"untouched").unwrap();
+    let location = Location {
+        path,
+        read_only: None,
+    };
+    let error = job(&cancel, &mut |_| {})
+        .install_checkpoint(Pack::English, &dir, location, false)
+        .unwrap_err();
+    assert!(error.contains("repair"));
+    assert_eq!(std::fs::read(model).unwrap(), b"untouched");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn fixture() -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()

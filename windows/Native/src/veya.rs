@@ -238,6 +238,8 @@ pub struct Client {
     id: u64,
     anonymous: bool,
     multilingual: bool,
+    #[cfg(test)]
+    pub last_route: Option<(String, bool, String)>,
 }
 
 pub fn open(dir: &Path, hash: &str, anonymous: bool) -> Result<Client, String> {
@@ -293,6 +295,8 @@ pub fn open(dir: &Path, hash: &str, anonymous: bool) -> Result<Client, String> {
         id: 0,
         anonymous,
         multilingual: second.is_some(),
+        #[cfg(test)]
+        last_route: None,
     };
     let mut input = client.worker.stdin.take().ok_or(CLOSED)?;
     let mut output = BufReader::new(client.worker.stdout.take().ok_or(CLOSED)?);
@@ -325,6 +329,10 @@ pub fn open(dir: &Path, hash: &str, anonymous: bool) -> Result<Client, String> {
 }
 
 impl Client {
+    pub fn multilingual(&self) -> bool {
+        self.multilingual
+    }
+
     pub fn is_running(&mut self) -> bool {
         matches!(self.worker.try_wait(), Ok(None))
     }
@@ -394,6 +402,9 @@ impl Client {
         min_confidence: f64,
         cancel: &AtomicBool,
     ) -> Result<Option<String>, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
         let id = self.next_id();
         let line = request(
             id,
@@ -404,6 +415,24 @@ impl Client {
             self.anonymous,
         )?;
         let reply = self.exchange(line, cancel, Duration::from_secs(10))?;
+        #[cfg(test)]
+        {
+            self.last_route = match &reply {
+                Frame::Selection {
+                    model,
+                    cached,
+                    reason,
+                    ..
+                }
+                | Frame::Abstention {
+                    model,
+                    cached,
+                    reason,
+                    ..
+                } => Some((model.clone(), *cached, reason.clone())),
+                _ => None,
+            };
+        }
         let result = reply.decision(options, min_confidence, self.anonymous, self.multilingual);
         if matches!(result, Err(INVALID)) {
             self.stop();

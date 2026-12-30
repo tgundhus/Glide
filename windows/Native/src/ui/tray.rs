@@ -4,6 +4,7 @@ const SHOW: usize = 201;
 const TALK: usize = 202;
 const PREFS: usize = 203;
 const EXIT: usize = 204;
+const STATUS: usize = 205;
 
 impl Panel {
     pub(super) fn tray(&self, action: NOTIFY_ICON_MESSAGE) {
@@ -37,7 +38,12 @@ impl Panel {
                 |key| format!("Open Glide    {key}"),
             ),
             TALK if self.listening.get() => "Stop listening".to_owned(),
-            TALK => "Talk".to_owned(),
+            TALK => self
+                .voice_label
+                .borrow()
+                .as_ref()
+                .map_or_else(|| "Talk".to_owned(), |key| format!("Talk    {key}")),
+            STATUS => "Glide status".to_owned(),
             PREFS => "Settings".to_owned(),
             EXIT => "Quit Glide".to_owned(),
             _ => String::new(),
@@ -53,11 +59,23 @@ impl Panel {
             if menu.is_null() {
                 return;
             }
-            for id in [SHOW, TALK, PREFS, EXIT] {
-                if self.contrast.get() {
-                    AppendMenuW(menu, MF_STRING, id, wide(&self.menu_text(id)).as_ptr());
+            for id in [SHOW, TALK, STATUS, PREFS, EXIT] {
+                let flags = if id == STATUS
+                    && (self.busy.get() || self.review.get() || GetWindowTextLengthW(self.edit) > 0)
+                {
+                    MF_GRAYED
                 } else {
-                    AppendMenuW(menu, MF_OWNERDRAW, id, null());
+                    0
+                };
+                if self.contrast.get() {
+                    AppendMenuW(
+                        menu,
+                        MF_STRING | flags,
+                        id,
+                        wide(&self.menu_text(id)).as_ptr(),
+                    );
+                } else {
+                    AppendMenuW(menu, MF_OWNERDRAW | flags, id, null());
                 }
             }
             let mut point = POINT::default();
@@ -79,6 +97,7 @@ impl Panel {
         match id {
             SHOW => self.show(),
             TALK => self.voice(false),
+            STATUS => self.dispatch(Request::Status),
             PREFS => self.dispatch(Request::Settings),
             EXIT => {
                 // SAFETY: exits the message loop on the creating thread.
