@@ -1442,6 +1442,22 @@ mod tests {
     }
 
     #[test]
+    fn tray_status_retires_the_active_app_and_provider_subjects_together() {
+        let mut host = catalog_host(&[]);
+        host.next_scan = Instant::now() + Duration::from_secs(120);
+        host.app_subject = facts::Subject::App {
+            stamp: [9; 32],
+            profile: "example".into(),
+            until: Instant::now() + Duration::from_secs(60),
+        };
+        host.chat = chat::Chat::awaiting_choice();
+        let result = host.handle(Request::Status, &Signals::default()).unwrap();
+        assert!(matches!(result, Reply::Done(_)));
+        assert!(matches!(host.app_subject, facts::Subject::None));
+        assert!(host.chat.expires_in().is_none());
+    }
+
+    #[test]
     fn local_results_retire_unanswered_provider_choices() {
         let stop = AtomicBool::new(false);
         let mut host = catalog_host(&[]);
