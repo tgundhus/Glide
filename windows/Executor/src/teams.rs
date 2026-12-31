@@ -21,6 +21,7 @@ pub(crate) struct Message {
     window: isize,
     pid: u32,
     recipient: String,
+    row: String,
     editor: String,
     scope: String,
     body: String,
@@ -65,6 +66,7 @@ impl Message {
                 .unwrap()
         });
         if !identity(&self.recipient, &self.scope)
+            || !row_id(&self.row)
             || !self.editor.is_ascii()
             || !ID.is_match(&self.editor)
             || self.body.is_empty() != check_only
@@ -80,11 +82,29 @@ impl Message {
         hash.update(self.window.to_le_bytes());
         hash.update(self.pid.to_le_bytes());
         hash.update(renderer.to_le_bytes());
-        for field in [&self.recipient[..], &self.editor, &self.body, title] {
+        for field in [
+            &self.recipient[..],
+            &self.row,
+            &self.editor,
+            &self.body,
+            title,
+        ] {
             hash.update(field.len().to_le_bytes());
             hash.update(field);
         }
         hash.finalize().into()
+    }
+
+    fn bound_row(&self, key: &str, label: &str, offscreen: bool, found: bool) -> ComResult<bool> {
+        if !row_candidate(&self.recipient, label, found)? {
+            return Ok(false);
+        }
+        // A second match outside the viewport is still ambiguous. A single
+        // match must be the same visible row that the shell resolved.
+        if offscreen || key != self.row {
+            return Err(E_FAIL.into());
+        }
+        Ok(true)
     }
 }
 
@@ -228,21 +248,23 @@ fn inspect(
             &message.recipient.as_str().into(),
             PropertyConditionFlags_MatchSubstring,
         )?;
-        let contacts = client.CreateOrCondition(
-            &role(UIA_TreeItemControlTypeId)?,
-            &role(UIA_ListItemControlTypeId)?,
-        )?;
+        let sidebar = client.CreateAndCondition(&role(UIA_TreeItemControlTypeId)?, &named)?;
         let controls = client.CreateOrConditionFromNativeArray(&[
-            Some(client.CreateAndCondition(&contacts, &named)?),
+            Some(client.CreateAndCondition(&role(UIA_ListItemControlTypeId)?, &named)?),
             Some(id(TAB)?),
             Some(id(&message.editor)?),
             Some(client.CreateAndCondition(&role(UIA_ButtonControlTypeId)?, &name("Send")?)?),
         ])?;
-        let visible = client.CreateAndConditionFromNativeArray(&[
-            Some(controls),
-            Some(client.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?),
-            Some(client.CreatePropertyCondition(UIA_IsPasswordPropertyId, &false.into())?),
-        ])?;
+        // Include offscreen sidebar matches in the same cached query. Only
+        // the visible editor, tab, header and button may be acted on.
+        let visible = client.CreateAndCondition(
+            &controls,
+            &client.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?,
+        )?;
+        let filter = client.CreateAndCondition(
+            &client.CreateOrCondition(&visible, &sidebar)?,
+            &client.CreatePropertyCondition(UIA_IsPasswordPropertyId, &false.into())?,
+        )?;
         let cache = client.CreateCacheRequest()?;
         for property in [
             UIA_ControlTypePropertyId,
@@ -250,11 +272,12 @@ fn inspect(
             UIA_NamePropertyId,
             UIA_ProcessIdPropertyId,
             UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
             UIA_ClassNamePropertyId,
         ] {
             cache.AddProperty(property)?;
         }
-        let items = root.FindAllBuildCache(TreeScope_Descendants, &visible, &cache)?;
+        let items = root.FindAllBuildCache(TreeScope_Descendants, &filter, &cache)?;
         let count = items.Length()?;
         if !(4..=64).contains(&count) {
             return Err(E_FAIL.into());
@@ -291,11 +314,13 @@ fn inspect(
                 }
                 kind if kind == UIA_TreeItemControlTypeId
                     && key.starts_with("menur")
-                    && row_candidate(&message.recipient, &label, row.is_some())? =>
+                    && message.bound_row(
+                        &key,
+                        &label,
+                        item.CachedIsOffscreen()?.as_bool(),
+                        row.is_some(),
+                    )? =>
                 {
-                    if !row_id(&key) {
-                        return Err(E_FAIL.into());
-                    }
                     row = Some(label);
                 }
                 kind if kind == UIA_TabItemControlTypeId && key == TAB => {
@@ -353,6 +378,7 @@ fn inspect(
                     editor.CurrentBoundingRectangle()?,
                     send.as_ref().ok_or(E_FAIL)?.CurrentBoundingRectangle()?,
                 )
+            || root.CurrentName()? != title.as_str()
         {
             return Err(E_FAIL.into());
         }
@@ -418,6 +444,7 @@ fn bind(target: &Target, message: &Message, sending: bool) -> Result<Bound, Fail
 pub(crate) fn check(
     target: Target,
     recipient: String,
+    row: String,
     editor: String,
     scope: String,
 ) -> Result<(), Failure> {
@@ -425,6 +452,7 @@ pub(crate) fn check(
         window: target.window,
         pid: target.pid,
         recipient,
+        row,
         editor,
         scope,
         body: String::new(),
@@ -1068,10 +1096,28 @@ mod tests {
             window: 1,
             pid: 2,
             recipient: "Alex Morgan".into(),
+            row: "menur7i".into(),
             editor: "new-message-11111111-2222-3333-4444-555555555555".into(),
             scope: format!("{:X}", Sha256::digest(TITLE.as_bytes())),
             body: "kommer du inn?".into(),
         }
+    }
+
+    #[test]
+    fn final_inspection_rejects_offscreen_duplicates_and_replaced_rows() {
+        let m = message();
+        let label = "Chat Alex Morgan Away Draft";
+        assert!(m.bound_row("menur7i", label, false, false).unwrap());
+        for found in [false, true] {
+            assert!(m.bound_row("menur7j", label, true, found).is_err());
+            assert!(m.bound_row("menur7j", label, false, found).is_err());
+            assert!(m.bound_row("menur7i", label, true, found).is_err());
+            assert!(
+                !m.bound_row("menur7j", "Chat Alex Morgan Smith Busy", true, found)
+                    .unwrap()
+            );
+        }
+        assert!(m.bound_row("menur7i", label, false, true).is_err());
     }
 
     #[test]
@@ -1179,6 +1225,9 @@ mod tests {
             assert_eq!(item.validate(false), Err(Failure::Denied));
         }
         let mut item = message();
+        item.row = "menur".into();
+        assert_eq!(item.validate(false), Err(Failure::Denied));
+        let mut item = message();
         item.editor.push('0');
         assert_eq!(item.validate(false), Err(Failure::Denied));
         let mut item = message();
@@ -1256,6 +1305,10 @@ mod tests {
             },
             Message {
                 body: "Another message".into(),
+                ..message()
+            },
+            Message {
+                row: "menur7j".into(),
                 ..message()
             },
             Message {

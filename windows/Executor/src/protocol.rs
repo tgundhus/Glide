@@ -49,6 +49,7 @@ enum Action {
         window: isize,
         pid: u32,
         recipient: String,
+        row: String,
         editor: String,
         scope: String,
     },
@@ -245,9 +246,10 @@ impl Session {
                 window,
                 pid,
                 recipient,
+                row,
                 editor,
                 scope,
-            } => crate::teams::check(target(window, pid), recipient, editor, scope),
+            } => crate::teams::check(target(window, pid), recipient, row, editor, scope),
             Action::TeamsDraft(message) => {
                 self.teams = Some(crate::teams::draft(message, expires)?);
                 Ok(())
@@ -432,10 +434,13 @@ mod tests {
             r#"{"teams_reveal":{"window":1,"pid":2,"recipient":"Alex Morgan","scope":"hash"}}"#,
             r#"{"teams_select":{"window":1,"pid":2,"recipient":"Alex Morgan","row":"menur7i","scope":"hash","body":"hello"}}"#,
             r#"{"teams_select":{"window":1,"pid":2,"recipient":"Alex Morgan","scope":"hash"}}"#,
-            r#"{"teams_draft":{"window":1,"pid":2,"recipient":"Alex Morgan","editor":"test","body":"hello"}}"#,
-            r#"{"teams_draft":{"window":1,"pid":2,"recipient":"Alex Morgan","editor":"test","scope":"hash","body":"hello","send":true}}"#,
-            r#"{"teams_send":{"window":1,"pid":2,"recipient":"Alex Morgan","editor":"test","scope":"hash"}}"#,
-            r#"{"teams_check":{"window":1,"pid":2,"recipient":"Alex Morgan","editor":"test","scope":"hash","body":"hello"}}"#,
+            r#"{"teams_draft":{"window":1,"pid":2,"recipient":"Alex Morgan","row":"menur7i","editor":"test","body":"hello"}}"#,
+            r#"{"teams_draft":{"window":1,"pid":2,"recipient":"Alex Morgan","row":"menur7i","editor":"test","scope":"hash","body":"hello","send":true}}"#,
+            r#"{"teams_send":{"window":1,"pid":2,"recipient":"Alex Morgan","row":"menur7i","editor":"test","scope":"hash"}}"#,
+            r#"{"teams_check":{"window":1,"pid":2,"recipient":"Alex Morgan","row":"menur7i","editor":"test","scope":"hash","body":"hello"}}"#,
+            r#"{"teams_check":{"window":1,"pid":2,"recipient":"Alex Morgan","editor":"test","scope":"hash"}}"#,
+            r#"{"teams_draft":{"window":1,"pid":2,"recipient":"Alex Morgan","editor":"test","scope":"hash","body":"hello"}}"#,
+            r#"{"teams_send":{"window":1,"pid":2,"recipient":"Alex Morgan","editor":"test","scope":"hash","body":"hello"}}"#,
             r#"{"mattermost_draft":{"window":1,"pid":1,"recipient":"Alice","body":"Hi"}}"#,
             r#"{"mattermost_place":{"window":1,"pid":1,"body":"Hi"}}"#,
             r#"{"mattermost_place":{"window":1,"pid":1,"preview":2,"body":"Hi","send":true}}"#,
@@ -497,7 +502,7 @@ mod tests {
             Request {
             seq,
             expires: now() + 3000,
-            action: serde_json::from_str(r#"{"teams_send":{"window":0,"pid":0,"recipient":"Alex Morgan","editor":"new-message-11111111-2222-3333-4444-555555555555","scope":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","body":"Hello"}}"#).unwrap()
+            action: serde_json::from_str(r#"{"teams_send":{"window":0,"pid":0,"recipient":"Alex Morgan","row":"menur7i","editor":"new-message-11111111-2222-3333-4444-555555555555","scope":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","body":"Hello"}}"#).unwrap()
         }
         };
         assert_eq!(session.dispatch(request(1)), Err(Failure::Changed));

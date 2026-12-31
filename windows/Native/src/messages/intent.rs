@@ -29,6 +29,19 @@ macro_rules! location {
         r"(?:in|on|via|using|through|over|i|på|inne i|inne på|gjennom) +"
     };
 }
+// Use exactly the same channel suffix for identifying the address boundary
+// and for binding the final, validated request.
+macro_rules! destination {
+    () => {
+        concat!(
+            r"[ ,]+(?:(?:one of the people|en av personene) +)?",
+            location!(),
+            r"(",
+            app!(),
+            r")"
+        )
+    };
+}
 macro_rules! message {
     () => {
         concat!(
@@ -55,7 +68,7 @@ fn channel(name: &str) -> Channel {
     }
 }
 
-fn courtesy(text: &str) -> &str {
+pub(crate) fn courtesy(text: &str) -> &str {
     let lead = pattern!(
         r"^(?:(?:okay|ok|greit|um+|uh+|eh+|øh+)[, ]+)?",
         r"(?:(?:(?:hey|hei|hello) +)?glide[,.! ]+)?(?:(?:please|vennligst),? +)?",
@@ -177,27 +190,75 @@ fn valid_name(name: &str) -> bool {
     pattern!(r"^(?:@[a-z0-9][a-z0-9._-]{0,63}|[\pL\pN][\pL\pN\pM.'’_-]*(?: [\pL\pN][\pL\pN\pM.'’_-]*){0,4})$").is_match(name)
 }
 
-// An unmarked comma or pause can separate two people. Only an unambiguous
-// greeting, quotation or explicit separator can end an automatic send target.
-fn parts(text: &str) -> (&str, &str, bool) {
+// A period inside a handle is part of the address. A spoken greeting can
+// also be a surname, so never let it swallow an explicit destination.
+fn parts(text: &str) -> Result<(&str, &str, bool), &'static str> {
     let split = pattern!(
-        r" +[-–—] +|[–—]|: *|[ ,]+(?:(?:and|og) +)?(?:say(?:ing)?|that says|with the text|si(?: at)?|med teksten|som sier|",
-        r"(?P<ask>ask(?:ing)?|(?:der du )?spør(?:re)?|høre?)(?: +(?:ham|han|henne|him|her|them))?)\b[ ,:]*|",
-        r#"[ ,]+(?P<quote>["“«‘'])|(?:[,.] *| +)(?P<word>if|whether|om|hei|hallo|kommer du|kan du|er du|blir du|hva|hvordan|takk|hi|hello|hey|can you|are you|will you|what|how|thanks)\b"#
+        r"(?P<dash> +[-–—] +)|: *|[ ,]+(?P<cue>(?:(?:and|og) +)?(?:say(?:ing)?|that says|with the text|si(?: at)?|med teksten|som sier|",
+        r"(?P<ask>ask(?:ing)?|(?:der du )?spør(?:re)?|høre?)(?: +(?:ham|han|henne|him|her|them))?))\b[ ,:]*|",
+        r#"[ ,]+(?P<quote>["“«‘'])|(?:, *|\. +| +)(?P<word>if|whether|om|hei|hallo|kommer du|kan du|er du|blir du|hva|hvordan|takk|hi|hello|hey|can you|are you|will you|what|how|thanks)\b"#
     );
-    let Some(found) = split.captures(text) else {
-        return (text, "", false);
+    let Some(mut found) = split.captures(text) else {
+        return Ok((text, "", false));
     };
+    if let Some(hint) = found.name("word").or_else(|| {
+        found
+            .name("cue")
+            .filter(|m| pattern!(r"^(?:say|ask|si|spør|hør)$").is_match(m.as_str()))
+    }) {
+        // A stronger service suffix must not disappear into a guessed body.
+        // Do not constrain the intervening name here. The address validator
+        // must see all of it, including invalid punctuation and extra names.
+        let tail = &text[hint.start()..];
+        let bound = pattern!(destination!(), r"$").is_match(&text[..found.get(0).unwrap().start()]);
+        let address = tail.split(['«', '“', '"', '‘']).next().unwrap_or_default();
+        if let Some(suffix) = pattern!(destination!(), r"\b").find(address) {
+            if bound {
+                return Err(UNCLEAR);
+            }
+            let end = hint.start() + suffix.end();
+            found = split
+                .captures_at(text, end)
+                .filter(|c| c.get(0).unwrap().start() == end)
+                .ok_or(UNCLEAR)?;
+        } else if !bound
+            && (pattern!(
+                r"\b",
+                app!(),
+                r#"\b|[\p{Pd}\p{Pi}"：﹕]|[ ,]'|[^\pN]:|:(?:[^\pN]|$)"#
+            )
+            .is_match(tail)
+                || found.name("word").is_some()
+                    && split
+                        .captures_at(text, hint.end())
+                        .is_some_and(|c| c.name("cue").is_some()))
+        {
+            // The app can also precede the name or be implied. In that
+            // case an apparent greeting before a colon is ambiguous.
+            return Err(UNCLEAR);
+        }
+    }
     let whole = found.get(0).unwrap();
+    // A spaced dash can separate a body, an app suffix or two parts of
+    // a name. Never discard a second addressing cue. Timestamps are fine.
+    if found.name("dash").is_some() {
+        let after = text[whole.end()..].trim();
+        if !after.starts_with(['«', '“', '"', '‘', '\''])
+            && (pattern!(r"\b", app!(), r"\b|[：﹕]|(?:^|[^\pN]):|:(?:[^\pN]|$)").is_match(after)
+                || pattern!(r" +[-–—] +").is_match(after))
+        {
+            return Err(UNCLEAR);
+        }
+    }
     let body = found
         .name("word")
         .or_else(|| found.name("quote"))
         .map_or(whole.end(), |m| m.start());
-    (
+    Ok((
         text[..whole.start()].trim_end_matches([' ', ',']),
         text[body..].trim(),
         found.name("ask").is_some(),
-    )
+    ))
 }
 
 // A draft instruction may be separated from the noun by a whole clause.
@@ -206,6 +267,14 @@ fn parts(text: &str) -> (&str, &str, bool) {
 fn withhold_send(body: &str) -> bool {
     if pattern!(
         r"\b(?:un[\s-]?sent|usendte?|sending(?:en)?|avsendelse(?:n)?|avvent|utsett|postpone|defer)\b|",
+        r"\b(?:schedule|delay|queue|planlegg|tidsinnstill|forsink)\s+(?:it|this|that|for|until|at|den|det|denne|til|klokka|klokken|",
+        r"(?:the\s+)?(?:delivery|submission|dispatch|posting)|levering(?:en)?|utsendelse(?:n)?)\b|",
+        // An adversative can change delivery or cancel the original request.
+        // Quoted literal bodies bypass this check. Never guess which clause to send.
+        r"\b(?:but|however|except|men|likevel|unntatt)\b|",
+        r"\b(?:only\s+(?:after|when|once|at|in|tomorrow)|(?:bare|kun|først)\s+(?:om|etter|når|dersom|klokka|klokken|i morgen))\b|",
+        r"\b(?:once|when|after)\s+i\s+(?:say|ask|tell|give|approve|confirm)\b|",
+        r"\b(?:når|etter at)\s+jeg\s+(?:sier|ber|gir|godkjenner|bekrefter)\b|",
         r"\b(?:hold|pause|pre[\s-]?view(?:s|ing)?|approv(?:e|al|ing)|confirm(?:ation)?|",
         r"forhåndsvis(?:e|ning(?:en|a)?)?|godkjenn(?:e|ing(?:en|a)?)?|bekreft(?:e|else(?:n)?)?)\b|",
         r"\b(?:without|skip|avoid|cancel|delay)\b.*\b(?:delivery|submission|posting|dispatch)\b|",
@@ -271,9 +340,11 @@ fn literal(body: &str, send: bool) -> Result<&str, &'static str> {
             // A correction can arrive inside the same utterance as the send.
             // Reject the whole request without guessing a new recipient or body.
             send && (withhold_send(body) || pattern!(
-                r"\b(?:cancel|never\s*mind|hold\s+(?:on|off)|forget\s+(?:it|that)|wait|stop|not|no|don['’]?t|never|instead|unless|only if|if he|if she|if they|",
+                r"\b(?:cancel|never\s*mind|hold\s+(?:on|off)|wait|stop|not|no|don['’]?t|never|instead|unless|only if|if he|if she|if they|",
+                r"(?:forget|disregard|scratch|ignore|withdraw|retract|undo|drop)\s+(?:it|that|this)|changed\s+my\s+mind|",
+                r"ombestem(?:te|t|mer)\s+meg|(?:trekk|ta)\s+(?:det|den|dette|denne)\s+tilbake|",
                 r"ikke|ikkje|nei|aldri|vent|avbryt|stopp|angre|(?:glem|dropp|stryk)\s+(?:det|den)|la\s+(?:det\s+)?være|i stedet|isteden|bare hvis|hvis han|hvis hun|hvis de|",
-                r"(?:scratch|make)\s+that|i\s+meant?|actually\s+to|wrong\s+(?:person|recipient|contact|chat)|",
+                r"make\s+that|i\s+meant?|actually\s+to|wrong\s+(?:person|recipient|contact|chat)|",
                 r"jeg\s+(?:mente|mener)|eg\s+(?:meinte|meiner)|feil\s+(?:person|mottaker|kontakt|chat)|",
                 r"sende?|message|dm|forward|submit|videresend)\b|\b(?:and|then|og|så|deretter),? +(?:open|click|delete|press|share|write|tell|ask|text|reply|call|skriv|åpne|klikk|slett|trykk|del|spør(?:re)?|svar|ring)\b|",
                 r"[ ,]+", location!(),app!(),r"[.!?]*$"
@@ -374,7 +445,7 @@ fn head(text: &str) -> Result<Head<'_>, &'static str> {
     let (target, body, asked) = if open {
         (rest.trim_end_matches(['.', '!', '?']), "", false)
     } else {
-        parts(rest)
+        parts(rest)?
     };
     let mut target = target.trim();
     if body.is_empty() && !target.starts_with('@') {
@@ -397,13 +468,7 @@ fn head(text: &str) -> Result<Head<'_>, &'static str> {
         send = compose["verb"].to_lowercase().starts_with("send");
         target = target[..compose.get(0).unwrap().start()].trim_end();
     }
-    let destination = pattern!(
-        r"[ ,]+(?:(?:one of the people|en av personene) +)?",
-        location!(),
-        r"(",
-        app!(),
-        r")$"
-    );
+    let destination = pattern!(destination!(), r"$");
     // The service can come either before or after the message noun in
     // "send Alex on Teams a message". Never discard conflicting destinations.
     let mut destination_seen = false;

@@ -228,10 +228,11 @@ fn resolve(
     read: &mut impl FnMut() -> Result<Option<Snapshot>, String>,
 ) -> Result<Value, String> {
     let mut workspace = None;
-    let mut selected: Option<(String, String)> = None;
+    let mut selected: Option<String> = None;
     let mut tab_source = None;
     let mut in_chat = false;
-    let mut revealed: Option<(String, String, String)> = None;
+    let mut revealed: Option<String> = None;
+    let mut pinned: Option<(String, String)> = None;
     let mut current_scope = None;
     let mut misses = 0;
     let mut previous_miss = None;
@@ -271,13 +272,9 @@ fn resolve(
             continue;
         }
         in_chat = true;
-        if selected
-            .as_ref()
-            .is_some_and(|(name, source)| snap.active != *name && snap.scope != *source)
-            || selected.is_none()
-                && revealed
-                    .as_ref()
-                    .is_some_and(|(_, _, scope)| *scope != snap.scope)
+        if selected.as_ref().is_some_and(|source| {
+            snap.scope != *source && pinned.as_ref().is_none_or(|(_, name)| snap.active != *name)
+        }) || selected.is_none() && revealed.as_ref().is_some_and(|scope| *scope != snap.scope)
         {
             return Err(CHANGED.into());
         }
@@ -310,11 +307,10 @@ fn resolve(
             }
             continue;
         };
-        if selected.as_ref().is_some_and(|(prior, _)| prior != name)
-            || revealed
-                .as_ref()
-                .is_some_and(|(id, prior, _)| prior != name || selected.is_none() && id != row)
-        {
+        // A same-name replacement during reveal, selection or editor load
+        // cannot inherit the original direct chat's destination.
+        let (id, prior) = pinned.get_or_insert_with(|| (row.to_owned(), name.to_owned()));
+        if id != row || prior != name {
             return Err(CHANGED.into());
         }
         if snap.offscreen.iter().any(|id| id == row) {
@@ -322,14 +318,14 @@ fn resolve(
                 dispatch(json!({"teams_reveal":{
                     "window":target.window,"pid":target.pid,"recipient":name,"row":row,"scope":snap.scope
                 }}))?;
-                revealed = Some((row.to_owned(), name.to_owned(), snap.scope));
+                revealed = Some(snap.scope);
             }
             continue;
         }
         if snap.active == name {
             if let Some(editor) = &snap.editor {
                 return Ok(
-                    json!({"window":target.window,"pid":target.pid,"recipient":name,
+                    json!({"window":target.window,"pid":target.pid,"recipient":name,"row":row,
                     "scope":snap.scope,"editor":editor}),
                 );
             }
@@ -341,7 +337,7 @@ fn resolve(
             dispatch(
                 json!({"teams_select":{"window":target.window,"pid":target.pid,"recipient":name,"row":row,"scope":snap.scope}}),
             )?;
-            selected = Some((name.to_owned(), snap.scope));
+            selected = Some(snap.scope);
         }
     }
 }
@@ -418,6 +414,34 @@ mod tests {
                 .all(|action| !action.to_string().contains("Hei"))
         );
         assert_eq!(bound["recipient"], "Johan Example");
+        assert_eq!(bound["row"], calls[2]["teams_select"]["row"]);
+    }
+
+    #[test]
+    fn a_same_name_replacement_cannot_inherit_a_pending_teams_destination() {
+        let req = intent::parse("Send to Johan Example in Teams: Hi").unwrap();
+        let row = "Chat Johan Example Available";
+        for active in ["Another Person", "Johan Example"] {
+            let mut first = chat(active, "A", &[row]);
+            if active == "Johan Example" {
+                first.editor = None;
+            }
+            let replacement = chat("Johan Example", "A", &["Chat Another Person Away", row]);
+            let mut frames = [first, replacement].into_iter();
+            let mut actions = 0;
+            let result = resolve(
+                &target(),
+                &req,
+                &mut |action| {
+                    assert_eq!(action["teams_select"]["row"], "menur0");
+                    actions += 1;
+                    Ok(json!({"seq": 1}))
+                },
+                &mut || Ok(Some(frames.next().unwrap())),
+            );
+            assert_eq!(result, Err(CHANGED.into()));
+            assert_eq!(actions, usize::from(active != "Johan Example"));
+        }
     }
 
     #[test]
@@ -617,6 +641,10 @@ mod tests {
         .unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1]["teams_draft"]["recipient"], "Johan Example");
+        assert_eq!(
+            calls[1]["teams_draft"]["row"],
+            calls[0]["teams_select"]["row"]
+        );
         assert_eq!(calls[1]["teams_draft"]["body"], "Hei, hvordan går det?");
     }
 
@@ -683,6 +711,7 @@ mod tests {
         .unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["teams_check"]["recipient"], "Johan Example");
+        assert_eq!(calls[0]["teams_check"]["row"], "menur0");
         assert!(calls[0]["teams_check"].get("body").is_none());
     }
 

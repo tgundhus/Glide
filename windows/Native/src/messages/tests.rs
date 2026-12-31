@@ -432,8 +432,140 @@ fn unsafe_or_unclear_requests_stay_local() {
 }
 
 #[test]
+fn an_address_cannot_be_shortened_by_a_greeting() {
+    for (text, who, channel, body) in [
+        (
+            "Send to @anna.hi on Mattermost: Hello",
+            "@anna.hi",
+            Channel::Mattermost,
+            "Hello",
+        ),
+        (
+            "Send til @ola.hei på Mattermost: Hei!",
+            "@ola.hei",
+            Channel::Mattermost,
+            "Hei!",
+        ),
+        (
+            "Send to Alex How on Teams: Hello",
+            "Alex How",
+            Channel::Teams,
+            "Hello",
+        ),
+        (
+            "Send til Johan Hei på Teams – Hei",
+            "Johan Hei",
+            Channel::Teams,
+            "Hei",
+        ),
+        (
+            "Send to Alex How on Teams saying “Hi”",
+            "Alex How",
+            Channel::Teams,
+            "Hi",
+        ),
+        (
+            "Send to Alex on Teams say “Hi”",
+            "Alex",
+            Channel::Teams,
+            "Hi",
+        ),
+        (
+            "Send til Johan Moen på Teams. Hei, klokken 15:30?",
+            "Johan Moen",
+            Channel::Teams,
+            "Hei, klokken 15:30?",
+        ),
+    ] {
+        let req = intent::parse(text).unwrap_or_else(|e| panic!("{text} {e}"));
+        assert_eq!(req.app, Some(channel), "{text}");
+        assert_eq!(req.recipient, who, "{text}");
+        assert_eq!(req.body.as_deref(), Some(body), "{text}");
+        assert!(req.send);
+    }
+    for text in [
+        "In Teams, send to Alex How on Mattermost: Hi",
+        "Send to Alex How on Teams",
+        "Send to Alex How: Hello",
+        "Send to Alex Say on Teams: Hi",
+        "Send til Johan Ask: «Hei!»",
+        "Teams, send to Alex How «Hello»",
+        "Send to Alex How on Teams via Mattermost: Hello",
+        "Send til @anna.hei på Mattermost",
+    ] {
+        assert!(intent::parse(text).is_err(), "{text}");
+    }
+    let (result, actions) = simulate_teams("Send to Johan How on Teams: Hi", false);
+    assert!(result.is_err() && actions.is_empty());
+}
+
+#[test]
+fn spoken_surnames_and_service_suffixes_cannot_target_a_shorter_chat() {
+    for suffix in [
+        " on Teams",
+        ", on Teams",
+        ",on Microsoft Teams",
+        ", one of the people on Teams",
+        ", en av personene på Teams",
+        " inne på Teams",
+    ] {
+        for (start, expected) in [
+            ("Alex Lee", "Alex Lee How"),
+            ("Johan Moen", "Johan Moen How"),
+        ] {
+            let text = format!("Send to {start} How{suffix}: Hello");
+            let req = intent::parse(&text).unwrap_or_else(|e| panic!("{text} {e}"));
+            assert_eq!(req.app, Some(Channel::Teams), "{text}");
+            assert_eq!(req.recipient, expected, "{text}");
+            assert_eq!(req.body.as_deref(), Some("Hello"), "{text}");
+            let (result, actions) = simulate_teams(&text, false);
+            assert!(result.is_err() && actions.is_empty(), "{text}");
+        }
+    }
+    for text in [
+        "Send til Johan Moen – på Teams: Hei",
+        "Send to Alex Lee–Jones on Teams: Hello",
+        "Send to Alex Lee—Jones: Hi",
+        "Send to Alex Lee - Jones – Hi",
+        "Send til Johan Moen - via Slack Hei",
+        "Send to Johan Moen How，on Teams: Hi",
+        "Send to Johan Moen How; on Teams: Hi",
+        "Send to Johan Moen How on\u{a0}Teams: Hi",
+        "Send til Johan Moen Hei (på Teams): Hei",
+        "Send til Johan Moen Hei：Hei",
+        "Send to Johan Moen How 'Hello'",
+        "Send to Johan Moen How saying Hello",
+        "Send to Johan Moen How, on Teams via Mattermost: Hi",
+        "Send to Johan Moen How, one of the people on Teams",
+        "Send to Johan Moen How and Alex Lee on Teams: Hi",
+        "In Mattermost, send to Johan Moen How, on Teams: Hi",
+    ] {
+        assert!(intent::parse(text).is_err(), "{text}");
+        let (result, actions) = simulate_teams(text, false);
+        assert!(result.is_err() && actions.is_empty(), "{text}");
+    }
+    for text in [
+        "Send til Johan Moen på Teams – Hei kl. 15:30",
+        "Send til Johan Moen på Teams – «Hei kl. 15:30»",
+    ] {
+        let req = intent::parse(text).unwrap();
+        assert_eq!(req.body.as_deref(), Some("Hei kl. 15:30"));
+        assert_eq!(req.app, Some(Channel::Teams));
+    }
+    let text = "Send to Johan Moen on Teams and say “Hi, are you on Teams?”";
+    let req = intent::parse(text).unwrap();
+    assert_eq!(req.body.as_deref(), Some("Hi, are you on Teams?"));
+}
+
+#[test]
 fn unquoted_send_corrections_cannot_become_message_text() {
     for text in [
+        "Send to Johan Moen on Teams: Hi, disregard that.",
+        "Send to Johan Moen on Teams: Hi, scratch this.",
+        "Send to Johan Moen on Teams: Hi, I've changed my mind.",
+        "Send til Johan Moen på Teams: Hei, jeg ombestemte meg.",
+        "Send til Johan Moen på Teams: Hei, trekk det tilbake.",
+        "Send til Johan Moen på Teams: Hei, jeg har ombestemt meg.",
         "Send to Johan Moen on Teams: Hi, I meant Alex Smith",
         "Send to Johan Moen on Teams: Hi I  mean Alex Smith",
         "Send to Johan Moen on Teams: Hi, wrong recipient!",
@@ -495,6 +627,20 @@ fn new_chat_prefixes_are_distinct_from_plain_mail_continuations() {
 #[test]
 fn conflicting_send_requests_stop_before_the_chat_is_touched() {
     for text in [
+        "Send til Johan Moen på Teams: Hei, men først i morgen.",
+        "Send til Johan Moen på Teams: Hei, men bare om en time.",
+        "Send to Johan Moen on Teams: Hi, but only in 20 minutes.",
+        "Send til Johan Moen på Teams: Hei, men om en time.",
+        "Send til Johan Moen på Teams: Hei, men klokken 15.",
+        "Send to Johan Moen on Teams: Hello, but in 20 minutes.",
+        "Send to Johan Moen on Teams: Hello, but at 3 pm.",
+        "Send to Johan Moen on Teams: Hi, schedule the delivery for 3 pm.",
+        "Send to Johan Moen on Teams: Hi, schedule it for 3 pm.",
+        "Send to Johan Moen on Teams: Hi, but only once I say so.",
+        "Send to Johan Moen on Teams: Hi, only after lunch.",
+        "Send til Johan Moen på Teams: Hei, men bare når jeg ber om det.",
+        "Send til Johan Moen på Teams: Hei, tidsinnstill den til fredag.",
+        "Send til Johan Moen på Teams: Hei, kun etter lunsj.",
         "Send to Johan Moen on Teams: Hi, let me approve it first.",
         "Send til Johan Moen på Teams: Hei, kun forhåndsvisning.",
         "Send to Johan Moen on Teams: Hi, show me a preview.",
@@ -545,7 +691,7 @@ fn simulate_teams(text: &str, fail_draft: bool) -> (Result<String, String>, Vec<
     let mut actions = Vec::new();
     let result = intent::parse(text).map_err(String::from).and_then(|req| {
         let chat = json!({"window":41,"pid":72,"recipient":"Johan Moen",
-                          "editor":"new-message-1","scope":"opaque"});
+                          "editor":"new-message-1","scope":"opaque","row":"menur1"});
         direct(&req, chat, true, &mut |action| {
             let fail = fail_draft && action.get("teams_draft").is_some();
             actions.push(action);
@@ -617,6 +763,11 @@ fn explicit_quotes_and_ordinary_draft_references_preserve_literal_text() {
             "The draft is ready for review.",
         ),
         ("Utkastet er klart.", "Utkastet er klart."),
+        ("“Schedule it for 3 pm.”", "Schedule it for 3 pm."),
+        ("“Hi, disregard that.”", "Hi, disregard that."),
+        ("«Hei, jeg ombestemte meg.»", "Hei, jeg ombestemte meg."),
+        ("«Bare når jeg ber om det.»", "Bare når jeg ber om det."),
+        ("The schedule is ready.", "The schedule is ready."),
         (
             "The cancellation is confirmed.",
             "The cancellation is confirmed.",
@@ -702,6 +853,7 @@ fn verified_draft_and_send_use_the_same_bound_payload_exactly_once() {
             req.send = send;
             let mut chat = json!({"window":41,"pid":72,"recipient":"Johan Example"});
             if teams {
+                chat["row"] = json!("menur1");
                 chat["editor"] = json!("new-message-1");
                 chat["scope"] = json!("opaque");
             }
