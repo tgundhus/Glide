@@ -14,6 +14,7 @@ pub(super) fn matches(command: &str) -> bool {
 
 impl Host {
     pub(super) fn status(&mut self) -> Reply {
+        self.chat.clear();
         self.refresh_catalog();
         self.model.get(&self.dir, self.prefs.anonymous);
         let state = match &self.model {

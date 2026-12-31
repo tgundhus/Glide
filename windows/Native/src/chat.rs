@@ -55,6 +55,23 @@ fn delivery_guard(
 }
 
 impl Chat {
+    #[cfg(test)]
+    pub(crate) fn awaiting_choice() -> Self {
+        let mut chat = Self::default();
+        chat.history.remember(
+            "What is a solar eclipse?",
+            "Short or detailed?",
+            &Target {
+                window: 11,
+                pid: 22,
+                process: "brave".into(),
+            },
+            "example",
+            false,
+        );
+        chat
+    }
+
     pub fn expires_in(&self) -> Option<std::time::Duration> {
         self.history.expires_in()
     }

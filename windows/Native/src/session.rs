@@ -791,6 +791,7 @@ impl Host {
             return Ok(Reply::Done("Session cleared.".into()));
         }
         if mail::continuing(text) {
+            self.chat.clear();
             return mail::run(
                 text,
                 (origin, pid),
@@ -841,9 +842,13 @@ impl Host {
             return Ok(Reply::Done(answer));
         }
         if let Some(status) = self.memory.query(text) {
+            self.chat.clear();
             return Ok(Reply::Done(status));
         }
         if let Some(choices) = natural::news(text) {
+            // “First” now refers to the local site list, never an older
+            // provider question waiting for a choice.
+            self.chat.clear();
             let prompt = if choices.first() == Some(&"vg.no") {
                 "Hvilken avis vil du åpne?"
             } else {
@@ -1433,6 +1438,27 @@ mod tests {
             memory: Memory::default(),
             meeting: meeting::Assistant::default(),
             pending_review: None,
+        }
+    }
+
+    #[test]
+    fn local_results_retire_unanswered_provider_choices() {
+        let stop = AtomicBool::new(false);
+        let mut host = catalog_host(&[]);
+        host.next_scan = Instant::now() + Duration::from_secs(120);
+        for request in [
+            "Show recent apps",
+            "Vis siste nettsider",
+            "Read the news",
+            "Vis nyhetene",
+        ] {
+            host.chat = chat::Chat::awaiting_choice();
+            assert!(host.chat.expires_in().is_some());
+            let reply = host
+                .submit(request.into(), 11, 22, Input::Typed, &stop)
+                .unwrap();
+            assert!(matches!(reply, Reply::Done(_)), "{request}");
+            assert!(host.chat.expires_in().is_none(), "{request}");
         }
     }
 
