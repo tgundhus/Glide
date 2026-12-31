@@ -137,7 +137,21 @@ unsafe extern "system" fn events(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
 enum View {
     Consent,
     Recording,
+    Progress,
     Finished,
+}
+
+impl View {
+    // Reserve the upper-right strip for the active call. A prior transcript
+    // must never cover Stop and trip the two-second visibility watchdog.
+    fn top(&self) -> i32 {
+        match self {
+            Self::Recording => 16,
+            Self::Progress => 72,
+            Self::Finished => 128,
+            Self::Consent => 0,
+        }
+    }
 }
 
 struct Panel {
@@ -221,13 +235,13 @@ impl Panel {
             };
             let (width, height) = match view {
                 View::Consent => (panel.px(436), panel.px(206)),
-                View::Recording => (panel.px(292), panel.px(48)),
+                View::Recording | View::Progress => (panel.px(292), panel.px(48)),
                 View::Finished => (panel.px(400), panel.px(154)),
             };
             let (left, top) = if passive {
                 (
                     bounds.right - width - panel.px(16),
-                    bounds.top + panel.px(16),
+                    bounds.top + panel.px(view.top()),
                 )
             } else {
                 (
@@ -695,7 +709,7 @@ fn cancel_progress(value: &AtomicU8, cancel: &AtomicBool) {
 fn progress_panel(no: bool, value: &AtomicU8, cancel: &AtomicBool) -> Option<()> {
     // SAFETY: Dedicated UI thread with the same coordinate system as the recording control.
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let panel = Panel::new(View::Recording)?;
+    let panel = Panel::new(View::Progress)?;
     let label = if no { "Transkriberer" } else { "Transcribing" };
     let status = panel.child(10, label, [15, 13, 182, 24])?;
     let button = panel.child(
@@ -734,6 +748,12 @@ fn progress_panel(no: bool, value: &AtomicU8, cancel: &AtomicBool) -> Option<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_stop_keeps_its_own_strip_during_previous_postprocessing() {
+        assert!(View::Recording.top() + 48 < View::Progress.top());
+        assert!(View::Progress.top() + 48 < View::Finished.top());
+    }
 
     #[test]
     fn progress_is_bounded_and_only_explicit_cancellation_stops_transcription() {
