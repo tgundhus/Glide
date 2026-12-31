@@ -25,7 +25,7 @@ fn bilingual_install_never_replaces_a_damaged_existing_model_without_repair() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn fixture() -> PathBuf {
+pub(super) fn fixture() -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)

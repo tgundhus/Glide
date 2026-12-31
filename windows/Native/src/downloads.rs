@@ -344,7 +344,9 @@ impl Job<'_> {
         let mut buffer = vec![0u8; max.clamp(1, 128 * 1024) as usize];
         loop {
             self.check()?;
-            let read = input.read(&mut buffer).map_err(|_| input_error)?;
+            let result = input.read(&mut buffer);
+            self.check()?;
+            let read = result.map_err(|_| input_error)?;
             if read == 0 {
                 break;
             }
@@ -385,7 +387,7 @@ impl Job<'_> {
     fn download(&mut self, asset: &Asset, path: &Path, progress: &mut Progress) -> Result<File> {
         self.check()?;
         let mut file = stage::create(path)?;
-        let remote = http::get(asset)?;
+        let remote = http::get(asset, self.cancel)?;
         let size = self.copy(
             remote,
             &mut file,

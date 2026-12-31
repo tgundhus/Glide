@@ -484,6 +484,53 @@ mod tests {
     }
 
     #[test]
+    fn stop_and_escape_skip_queued_packs_and_discard_stale_progress() {
+        for escape in [false, true] {
+            with_panel(&mut json!({}), Path::new("unused"), |ui| {
+                let mut state = pending();
+                state.queue = state.plan.packs.clone();
+                ui.page.set(DOWNLOADS);
+                ui.checked(state);
+                let (started, active) = mpsc::channel();
+                ui.start_job(Some(Multilingual), "", move |stop, tx| {
+                    for n in 1..=100 {
+                        tx.send(Ok(Event::Progress("stale".into(), Some(n))))
+                            .unwrap();
+                    }
+                    started.send(()).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !stop.load(Ordering::Acquire) {
+                        assert!(Instant::now() < deadline);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err("Installation cancelled.".to_owned())
+                });
+                ui.prepare_install(|pack| assert_eq!(pack, Multilingual));
+                active.recv_timeout(Duration::from_secs(3)).unwrap();
+                if escape {
+                    ui.cancel();
+                } else {
+                    ui.command(SETUP);
+                }
+                let until = Instant::now() + Duration::from_secs(1);
+                while ui.running_install() {
+                    assert!(Instant::now() < until);
+                    ui.poll();
+                    ui.prepare_install(|_| panic!("queued pack started after cancellation"));
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                assert_eq!(ui.exit.get(), escape.then_some(false));
+                if !escape {
+                    assert_eq!(*ui.status.borrow(), "Installation cancelled.");
+                    assert!(ui.setup.borrow().queue.is_empty());
+                }
+                Ok(false)
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn verify_complete_local_fixture_through_downloads() {
         let Some(dir) = std::env::var_os("GLIDE_TEST_ALL_PACKS_DIR") else {
             return;

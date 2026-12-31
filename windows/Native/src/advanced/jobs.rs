@@ -105,6 +105,11 @@ impl Panel<'_> {
         }
         // Coalesce fast checks (especially a clean PC) into one layout.
         let mut changed = false;
+        let stopping = self
+            .job
+            .borrow()
+            .as_ref()
+            .is_some_and(|j| j.cancel.load(Ordering::Acquire));
         let event = loop {
             match self
                 .job
@@ -116,6 +121,8 @@ impl Panel<'_> {
                     self.setup.borrow_mut().results.push((pack, status));
                     changed = true;
                 }
+                // Do not hold Esc or Stop behind one timer tick per stale update.
+                Some(Ok(Ok(Event::Progress(..)))) if stopping => continue,
                 Some(Ok(event)) => break event,
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
                     break Err("This task stopped unexpectedly.".to_owned());
@@ -129,13 +136,7 @@ impl Panel<'_> {
             }
         };
         if let Ok(Event::Progress(text, percent)) = event {
-            if !self.closing.get()
-                && !self
-                    .job
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|j| j.cancel.load(Ordering::Acquire))
-            {
+            if !self.closing.get() {
                 self.setup.borrow_mut().percent = percent;
                 self.note(&text);
                 // SAFETY: only repaint the client area of this settings panel.
@@ -146,10 +147,7 @@ impl Panel<'_> {
             return;
         }
         let installing = self.running_install();
-        let stopped = self
-            .job
-            .take()
-            .is_some_and(|j| j.cancel.load(Ordering::Acquire));
+        self.job.take();
         if self.closing.get() {
             self.exit.set(Some(false));
             return;
@@ -158,7 +156,7 @@ impl Panel<'_> {
             Ok(Event::Text(text)) | Err(text) => self.note(&text),
             Ok(Event::Checked(results)) => self.checked(results),
             Ok(Event::Installed) => {
-                self.continue_install(stopped);
+                self.continue_install(stopping);
                 return;
             }
             Ok(Event::Accounts(items)) => {
