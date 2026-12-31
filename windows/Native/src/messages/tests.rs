@@ -816,6 +816,80 @@ fn later_recipient_instructions_cannot_be_delivered_to_the_first_contact() {
 }
 
 #[test]
+fn spoken_recipient_edits_stop_before_opening_the_original_chat() {
+    for body in [
+        "Hi, change the recipient to Alex Smith",
+        "Hi, switch recipients to Alex Smith",
+        "Hi, correction: Alex Smith",
+        "Hi, correction, Alex Smith",
+        "Hi, correction Alex Smith",
+        "Hi correction Alex Smith",
+        "Hi, change it to Alex Smith",
+        "Hi, make that Alex Smith",
+        "Hei, bytt mottaker til Kari",
+        "Hei. Endre mottakeren til Kari.",
+        "Hei, rettelse: Kari Nordmann",
+        "Hei rettelse Kari Nordmann",
+        "Hei, endre det til Kari Nordmann",
+    ] {
+        let text = format!("Send to Johan Moen on Teams: {body}");
+        let (result, actions) = simulate_teams(&text, false);
+        assert!(result.is_err() && actions.is_empty(), "{text}");
+        assert!(intent::suggest(&text, Some(Channel::Teams), |_| panic!()).is_none());
+
+        let quoted = format!("Send to Johan Moen on Teams: «{body}»");
+        let (result, actions) = simulate_teams(&quoted, false);
+        assert!(result.is_ok(), "{quoted}");
+        assert_eq!(actions[1]["teams_send"]["body"], body);
+    }
+    for text in [
+        "Send a Teams message to Johan Moen, Hi, change the recipient to Alex Smith",
+        "Send en Teams-melding til Johan Moen, Hei, bytt mottaker til Kari",
+    ] {
+        let (result, actions) = simulate_teams(text, false);
+        assert!(result.is_err() && actions.is_empty(), "{text}");
+    }
+    for body in [
+        "We can make that meeting.",
+        "The correction looks good.",
+        "I can change it to green for you.",
+        "The recipient is here.",
+    ] {
+        let text = format!("Send to Johan Moen on Teams: {body}");
+        let (result, actions) = simulate_teams(&text, false);
+        assert!(result.is_ok(), "{text}");
+        assert_eq!(actions[1]["teams_send"]["body"], body);
+    }
+}
+
+#[test]
+fn norwegian_frequency_and_duration_are_not_extra_recipients() {
+    for body in [
+        "Vi møtes av og til.",
+        "Det tar en time og to minutter.",
+        "Av og til er det fint å gå en tur.",
+        "Vi er der om en time og to minutter.",
+    ] {
+        let text = format!("Send til Johan Moen på Teams: {body}");
+        let (result, actions) = simulate_teams(&text, false);
+        assert!(result.is_ok(), "{text}");
+        assert_eq!(actions[1]["teams_send"]["body"], body);
+    }
+    for body in [
+        "Hei, og til Kari",
+        "Hei, og to Alex",
+        "Hei, av og til Kari",
+        "Hei, av og til: Kari",
+        "Vi møtes av og til, og til Kari",
+        "Vi drar om en time og to minutter, også til Kari",
+    ] {
+        let text = format!("Send til Johan Moen på Teams: {body}");
+        let (result, actions) = simulate_teams(&text, false);
+        assert!(result.is_err() && actions.is_empty(), "{text}");
+    }
+}
+
+#[test]
 fn unquoted_send_corrections_cannot_become_message_text() {
     for text in [
         "Send to Johan Moen on Teams: Hi, disregard that.",

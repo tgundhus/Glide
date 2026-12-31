@@ -298,6 +298,21 @@ fn parts(text: &str) -> Result<(&str, &str, bool), &'static str> {
 // Treat the combination as a conflict regardless of order or punctuation.
 // Keep clear statements about an existing draft usable without quotes.
 fn withhold_send(body: &str) -> bool {
+    // Consume only complete Norwegian idioms and durations before checking
+    // each routing cue. “Av og til Kari” still leaves “og til Kari” ambiguous.
+    if pattern!(
+        r"\bav +og +til(?:$|[,;.!?]| +(?:er|har|kan|skal|vil|må|blir)\b)|",
+        r"\b(?:time|timer|minutt|minutter) +og +to +(?:minutter|sekunder)\b|",
+        r"(?P<extra>\b(?:also|and|actually|rather|også|og|egentlig|heller)[\p{P}\s]+(?:to|til|",
+        location!(),
+        app!(),
+        r")\b)"
+    )
+    .captures_iter(body)
+    .any(|cue| cue.name("extra").is_some())
+    {
+        return true;
+    }
     if pattern!(
         r"\b(?:un[\s-]?sent|usendte?|sending(?:en)?|avsendelse(?:n)?|avvent|utsett|postpone|defer)\b|",
         r"\b(?:schedule|delay|queue|planlegg|tidsinnstill|forsink)\s+(?:it|this|that|for|until|at|den|det|denne|til|klokka|klokken|",
@@ -307,7 +322,12 @@ fn withhold_send(body: &str) -> bool {
         r"\b(?:but|however|except|men|likevel|unntatt)\b|",
         // A second destination or correction can follow the literal in
         // speech. Do not send the routing instruction to the first person.
-        r"\b(?:also|and|actually|rather|også|og|egentlig|heller)[\p{P}\s]+(?:to|til|", location!(), app!(), r")\b|",
+        r"\b(?:change|switch|replace|correct|update)\s+(?:the\s+)?(?:recipients?|addressees?)\b|",
+        r"\b(?:bytt|endre|skift|erstatt)(?:\s+ut)?\s+motta[kg][ae]r(?:en|e|ne|ar|ane)?\b|",
+        r"\b(?:correction|rettelse|korrigering)\s*[:,–—-]|",
+        // Recognition can omit the pause between a greeting and an edit.
+        r"(?:^|[,;:.!?–—]\s*|\b(?:hi|hey|hello|hei|hallo)\s+)(?:correction|rettelse|korrigering|",
+        r"(?:change|switch)\s+(?:it|that)\s+to|(?:endre|bytt)\s+(?:den|det)\s+til)\b|",
         r"\b(?:cc|bcc|(?:blind)?kopi\s+til|copy\s+to)\b|",
         r"\b(?:copy|kopier)\s+[^,;:.!?]{1,80}\s+(?:as well|too|også)\b|",
         r"[,;:.!?]\s*(?:to|til)\s+[^,;:.!?]{1,80}\s+(?:as well|too|også)\b|",
