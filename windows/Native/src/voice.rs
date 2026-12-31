@@ -51,6 +51,10 @@ impl Pack {
     pub(crate) fn uses_hints(&self) -> bool {
         self.mode != "fast"
     }
+
+    pub(crate) fn is_turbo(&self) -> bool {
+        self.mode.starts_with("turbo-")
+    }
 }
 
 pub(crate) const TURBO: (&str, u64, &str) = (
@@ -832,11 +836,7 @@ impl Model {
             if !crate::downloads::recommend::whisper_supported() {
                 return Err("Whisper requires AVX2, FMA and F16C.");
             }
-            let (name, size, digest) = if pack.mode.starts_with("turbo-") {
-                TURBO
-            } else {
-                SMALL
-            };
+            let (name, size, digest) = if pack.is_turbo() { TURBO } else { SMALL };
             // A damaged same-size installer copy must not mask a verified repair
             // from Downloads. Keep the selected model locked during startup.
             let locked = verified(&model, digest).or_else(|_| {

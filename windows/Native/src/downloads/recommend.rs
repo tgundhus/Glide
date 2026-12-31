@@ -60,7 +60,7 @@ impl Device {
         &self,
         mode: &str,
         state: &impl Fn(Pack) -> State,
-        prefers_whisper: impl FnOnce() -> bool,
+        selected_whisper: impl FnOnce() -> Option<Pack>,
     ) -> Result<(Pack, State), &'static str> {
         let explicit = match mode {
             "fast" => return Ok((Vosk, state(Vosk))),
@@ -79,18 +79,40 @@ impl Device {
             return Ok((pack, state(pack)));
         }
         let turbo = state(WhisperTurbo);
-        if matches!(turbo, State::Ready | State::Repair) {
+        if turbo == State::Ready {
             return Ok((WhisperTurbo, turbo));
         }
         let small = state(WhisperSmall);
-        if matches!(small, State::Ready | State::Repair) {
+        if turbo == State::Repair || small == State::Repair {
+            // The audit reports both truncated and same-size damage as Repair.
+            // Only the latter can shadow another engine at microphone startup.
+            let vosk_ready = self.english_ui && state(Vosk) == State::Ready;
+            let small_candidate =
+                turbo == State::Repair && matches!(small, State::Ready | State::Repair);
+            if !matches!(turbo, State::Blocked(_))
+                && !matches!(small, State::Blocked(_))
+                && (small_candidate || vosk_ready)
+            {
+                match selected_whisper() {
+                    Some(WhisperSmall) => return Ok((WhisperSmall, small)),
+                    None if vosk_ready => return Ok((Vosk, State::Ready)),
+                    _ => {}
+                }
+            }
+            return if turbo == State::Repair {
+                Ok((WhisperTurbo, turbo))
+            } else {
+                Ok((WhisperSmall, small))
+            };
+        }
+        if small == State::Ready {
             return Ok((WhisperSmall, small));
         }
         if self.english_ui && state(Vosk) == State::Ready {
             // The audit skips both model files if the shared runtime fails.
             // Nonempty corrupt DLLs can still win the recognizer's initial
             // selection, in which case it won't retry with Vosk.
-            if turbo == State::Blocked(super::RUNTIME_REPAIR) && prefers_whisper() {
+            if turbo == State::Blocked(super::RUNTIME_REPAIR) && selected_whisper().is_some() {
                 return Err(super::RUNTIME_REPAIR);
             }
             return Ok((Vosk, State::Ready));
@@ -195,11 +217,11 @@ fn recommend(
     device: &Device,
     mode: &str,
     state: impl Fn(Pack) -> State,
-    prefers_whisper: impl FnOnce() -> bool,
+    selected_whisper: impl FnOnce() -> Option<Pack>,
 ) -> Plan {
     let mut plan = Plan::default();
     plan.add_veya(state(English), state(Multilingual));
-    match device.speech(mode, &state, prefers_whisper) {
+    match device.speech(mode, &state, selected_whisper) {
         Ok((_, State::Blocked(reason))) | Err(reason) => {
             plan.summary = "Typed commands available".into();
             plan.warn(reason);
@@ -240,7 +262,12 @@ pub fn plan(dir: &Path, voice_mode: &str, checked: &[(Pack, Status)]) -> Plan {
         .collect();
     let get = |p| components.iter().find(|(pack, _)| *pack == p).unwrap().1;
     let mut plan = recommend(&device, voice_mode, get, || {
-        super::models().is_ok_and(|models| crate::voice::whisper_pack(dir, &models, None).is_some())
+        let pack = crate::voice::whisper_pack(dir, &super::models().ok()?, None)?;
+        Some(if pack.is_turbo() {
+            WhisperTurbo
+        } else {
+            WhisperSmall
+        })
     });
     // Individual buttons must respect the same prerequisites as guided setup.
     for &(pack, state) in &components {
@@ -297,7 +324,7 @@ mod tests {
                 panic!("unexpected read")
             })
         };
-        let plan = super::recommend(&desktop(), "", state, || true);
+        let plan = super::recommend(&desktop(), "", state, || Some(WhisperTurbo));
         assert_eq!(plan.unavailable.as_deref(), Some(RUNTIME_REPAIR));
         assert!(!plan.summary.contains("installed"));
         assert!(plan.packs.is_empty());
@@ -306,7 +333,7 @@ mod tests {
         // Missing DLLs or no Whisper checkpoint let automatic mode use Vosk.
         // Explicit Vosk and unsupported CPUs must skip the Whisper probe.
         for fallback in [
-            super::recommend(&desktop(), "", state, || false),
+            super::recommend(&desktop(), "", state, || None),
             recommend(&desktop(), "fast", state),
             recommend(
                 &Device {
@@ -473,11 +500,63 @@ mod tests {
                 Ready
             }
         };
-        let plan = recommend(&desktop(), "", repair);
+        let plan = super::recommend(&desktop(), "", repair, || Some(WhisperTurbo));
         assert_eq!(plan.packs, [WhisperTurbo]);
         assert_eq!(plan.network_bytes, 874_188_075);
         assert!(recommend(&desktop(), "no", repair).packs.is_empty());
         assert!(recommend(&desktop(), "fast", repair).packs.is_empty());
+    }
+
+    #[test]
+    fn best_installed_skips_truncated_whisper_when_a_fallback_is_ready() {
+        let truncated_turbo = |pack| {
+            if pack == WhisperTurbo {
+                State::Repair
+            } else {
+                Ready
+            }
+        };
+        let plan = super::recommend(&desktop(), "", truncated_turbo, || Some(WhisperSmall));
+        assert_eq!(plan.summary, "Auto language · Whisper Small · installed");
+        assert!(plan.packs.is_empty());
+        assert_eq!(plan.network_bytes, 0);
+        assert_eq!(
+            recommend(&desktop(), "turbo-no", truncated_turbo).packs,
+            [WhisperTurbo]
+        );
+
+        for turbo in [Missing, State::Repair] {
+            let damaged = |pack| match pack {
+                WhisperTurbo => turbo,
+                WhisperSmall => State::Repair,
+                _ => Ready,
+            };
+            let fallback = super::recommend(&desktop(), "", damaged, || None);
+            assert_eq!(fallback.summary, "English · Vosk · installed");
+            assert!(fallback.packs.is_empty());
+            assert_eq!(fallback.network_bytes, 0);
+            let shadowed = super::recommend(&desktop(), "", damaged, || Some(WhisperSmall));
+            assert_eq!(shadowed.packs, [WhisperSmall]);
+        }
+    }
+
+    #[test]
+    fn repair_skips_the_probe_without_a_safe_fallback() {
+        let damaged = |pack| match pack {
+            WhisperTurbo => Missing,
+            WhisperSmall => State::Repair,
+            _ => Ready,
+        };
+        let norwegian = Device {
+            english_ui: false,
+            ..desktop()
+        };
+        assert_eq!(recommend(&norwegian, "", damaged).packs, [WhisperSmall]);
+        let unknown = recommend(&desktop(), "", |pack| match pack {
+            WhisperTurbo => Blocked("Check location"),
+            _ => damaged(pack),
+        });
+        assert_eq!(unknown.packs, [WhisperSmall]);
     }
 
     #[test]
