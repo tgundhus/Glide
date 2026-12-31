@@ -1,8 +1,8 @@
-# Glide for Windows · RC 4 release review
+# Glide for Windows · RC 5 release review
 
 **Scope** covers the Windows 11 x64 Rust application, isolated execution helper, local Veya worker, voice and meeting packs, optional providers and per-user installer.
 
-**Release status** is private RC 4 development. Record the source revisions, archive digest and hardware for each validation run. An earlier archive with the same version may contain different code. The criteria below are acceptance checks. Live workflows, speech quality, speaker attribution and performance still require evidence on the candidate being distributed. A comparison against [OpenAI’s Skydive demonstration](https://openai.com/index/meet-skydive/) requires a controlled head-to-head exercise on the same tasks and hardware.
+**Release status** is private RC 5 development. Record the source revisions, archive digest and hardware for each validation run. An earlier archive with the same version may contain different code. The criteria below are acceptance checks. Live workflows, speech quality, speaker attribution and performance still require evidence on the candidate being distributed. A comparison against [OpenAI’s Skydive demonstration](https://openai.com/index/meet-skydive/) requires a controlled head-to-head exercise on the same tasks and hardware.
 
 ## What to verify
 
