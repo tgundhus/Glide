@@ -108,6 +108,20 @@ impl Hints {
         }
     }
 
+    pub(super) fn words(&self) -> &str {
+        self.words.as_deref().unwrap_or_default()
+    }
+
+    pub(super) fn from_words(words: &str) -> Option<Self> {
+        if words.len() > 200 || words.chars().any(char::is_control) {
+            return None;
+        }
+        Some(Self {
+            words: (!words.is_empty()).then(|| Arc::from(words)),
+            ..Self::default()
+        })
+    }
+
     pub(super) fn prompt(&self, mode: &str) -> Option<CString> {
         let words = self.words.as_deref()?;
         match mode.trim_start_matches("turbo-") {

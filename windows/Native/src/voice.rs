@@ -1,4 +1,6 @@
 //! Local microphone sessions and offline speech recognition. Nothing here records to disk.
+mod accelerator;
+pub(crate) use accelerator::serve as serve_accelerator;
 mod continuous;
 mod hints;
 use crate::synth::Language;
@@ -77,6 +79,28 @@ pub(crate) const WHISPER_DLLS: &[(&str, &str)] = &[
     (
         "whisper.dll",
         "07EC2FAC4946005BA7380F2C2E9CCFA3AD23007592D074AA698ED5DF6BFB4938",
+    ),
+];
+pub(crate) const VULKAN_DLLS: &[(&str, &str)] = &[
+    (
+        "ggml-base-whisper.dll",
+        "0FAFF6AB28A1E10DFC7319DC92608259D1F68AACB897B8DBFF60323DCE46BCB8",
+    ),
+    (
+        "ggml-cpu-whisper.dll",
+        "98120D5EBB99BEB37A319D9DE624FFDB61BFE528A9829F9A6A1A55AF3DAB06C5",
+    ),
+    (
+        "ggml-vulkan-whisper.dll",
+        "E325725C18B88BED00443A2CA4AC3D6FDB7587FB055B52C623DF3B04E87FB039",
+    ),
+    (
+        "ggml-whisper.dll",
+        "4566056B3A710FFDF89C7627AA3AB7A73FB0F78374E14F13198628DCBF27CC2D",
+    ),
+    (
+        "whisper.dll",
+        "56FE7C2E626FC0C981E87638D3E8C8BEC39DE8877636AC885929212B81DDB9ED",
     ),
 ];
 pub(crate) const VOSK_DLLS: &[(&str, &str)] = &[
@@ -250,6 +274,17 @@ pub enum Progress {
     Transcribing,
 }
 
+// Abandon both the queued warm-up and the decode on every early return,
+// including a silent press or a microphone that failed to open.
+#[derive(Default)]
+struct DecodeGuard(Arc<AtomicBool>);
+
+impl Drop for DecodeGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 pub fn listen(
     pack: Pack,
     stop: &AtomicBool,
@@ -262,19 +297,20 @@ pub fn listen(
     }
     // Load alongside capture, so a cold model doesn't drop the first words.
     let tx = decoder();
-    tx.try_send(Job::Warm(pack.clone())).map_err(|_| BUSY)?;
+    let aborted = DecodeGuard::default();
+    tx.try_send(Job::Warm(pack.clone(), aborted.0.clone()))
+        .map_err(|_| BUSY)?;
     let pcm = capture(stop, cancel, &progress)?;
     if !speech(&pcm) {
         return Err(QUIET.into());
     }
     progress(Progress::Transcribing)?;
     let (reply, rx) = mpsc::channel();
-    let aborted = Arc::new(AtomicBool::new(false));
     tx.try_send(Job::Decode {
         pack,
         pcm,
         hints,
-        aborted: aborted.clone(),
+        aborted: aborted.0.clone(),
         reply,
     })
     .map_err(|_| BUSY)?;
@@ -282,7 +318,6 @@ pub fn listen(
     loop {
         let result = rx.recv_timeout(Duration::from_millis(15));
         if cancel.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(40) {
-            aborted.store(true, Ordering::Release);
             return Err(STOPPED.into());
         }
         match result {
@@ -294,7 +329,7 @@ pub fn listen(
 }
 
 enum Job {
-    Warm(Pack),
+    Warm(Pack, Arc<AtomicBool>),
     Decode {
         pack: Pack,
         pcm: Vec<i16>,
@@ -304,6 +339,26 @@ enum Job {
     },
 }
 
+type DecoderCache = Option<(Pack, Result<accelerator::Decoder, &'static str>)>;
+
+fn warm(
+    model: &mut DecoderCache,
+    pack: Pack,
+    aborted: &AtomicBool,
+    load: impl FnOnce(&Pack, &AtomicBool) -> Result<accelerator::Decoder, &'static str>,
+) {
+    if aborted.load(Ordering::Acquire)
+        || matches!(model.as_ref(), Some((current, Ok(engine))) if current == &pack && !matches!(engine, accelerator::Decoder::Reset))
+    {
+        return;
+    }
+    drop(model.take());
+    let loaded = load(&pack, aborted);
+    if !aborted.load(Ordering::Acquire) {
+        *model = Some((pack, loaded));
+    }
+}
+
 // Only this thread owns native recognition objects. No decoder context is
 // shared across threads. Retain model weights only briefly between commands.
 fn decoder() -> &'static mpsc::SyncSender<Job> {
@@ -311,15 +366,11 @@ fn decoder() -> &'static mpsc::SyncSender<Job> {
     QUEUE.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(continuous::CAPACITY);
         std::thread::spawn(move || {
-            let mut model: Option<(Pack, Result<Model, &'static str>)> = None;
+            let mut model = None;
             loop {
                 match rx.recv_timeout(Duration::from_secs(120)) {
-                    Ok(Job::Warm(pack)) => {
-                        if !matches!(&model, Some((current, Ok(_))) if current == &pack) {
-                            drop(model.take());
-                            let loaded = Model::load(&pack);
-                            model = Some((pack, loaded));
-                        }
+                    Ok(Job::Warm(pack, aborted)) => {
+                        warm(&mut model, pack, &aborted, accelerator::Decoder::load);
                     }
                     Ok(Job::Decode {
                         pack,
@@ -332,13 +383,18 @@ fn decoder() -> &'static mpsc::SyncSender<Job> {
                             continue;
                         }
                         if model.is_none() {
-                            model = Some((pack.clone(), Model::load(&pack)));
+                            warm(
+                                &mut model,
+                                pack.clone(),
+                                &aborted,
+                                accelerator::Decoder::load,
+                            );
                         }
                         let result = match &mut model {
                             Some((current, loaded)) if *current == pack => match loaded {
                                 Ok(engine) => {
                                     let hints = hints.for_decode(&aborted);
-                                    engine.recognize(&pack.mode, &pcm, &aborted, &hints)
+                                    engine.recognize(&pack, &pcm, &aborted, &hints)
                                 }
                                 Err(code) => Err(*code),
                             },
@@ -747,6 +803,10 @@ macro_rules! bind {
 mod meeting;
 impl Model {
     fn load(pack: &Pack) -> Result<Self, &'static str> {
+        Self::load_backend(pack, false)
+    }
+
+    fn load_backend(pack: &Pack, gpu: bool) -> Result<Self, &'static str> {
         let fast = pack.mode == "fast";
         let mut model = pack.model.clone();
         let _files = if fast {
@@ -780,7 +840,14 @@ impl Model {
             vec![locked]
         };
         let path = CString::new(model.to_str().ok_or(FAILED)?).map_err(|_| FAILED)?;
-        let lib = Library::open(&pack.library, if fast { VOSK_DLLS } else { WHISPER_DLLS })?;
+        let files = if fast {
+            VOSK_DLLS
+        } else if gpu {
+            VULKAN_DLLS
+        } else {
+            WHISPER_DLLS
+        };
+        let lib = Library::open(&pack.library, files)?;
         type Init = unsafe extern "C" fn(Text) -> Handle;
         let (init, free) = if fast {
             let level = bind!(lib, c"vosk_set_log_level", unsafe extern "C" fn(i32));
@@ -805,7 +872,7 @@ impl Model {
                 if v.is_null() || CStr::from_ptr(v) != c"1.8.5" {
                     return Err(VERIFY);
                 }
-                set(quiet, null_mut());
+                set(if gpu { accelerator::detect } else { quiet }, null_mut());
             }
             (
                 bind!(lib, c"whisper_init_from_file", Init),

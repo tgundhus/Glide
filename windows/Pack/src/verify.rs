@@ -55,6 +55,13 @@ const MODELS: &[&str] = &[
     "runtime/veya-multilingual-int8.zip",
     "runtime/VEYA-LANGUAGES-NOTICE.txt",
 ];
+const VULKAN_DIR: &str = "runtime/runtimes/vulkan-win-x64";
+
+fn vulkan_files() -> impl Iterator<Item = String> {
+    runtime::VULKAN
+        .iter()
+        .map(|file| format!("{VULKAN_DIR}/{file}"))
+}
 
 fn validate(names: &[String]) -> Result<()> {
     let mut files: BTreeSet<&str> = names.iter().map(String::as_str).collect();
@@ -66,6 +73,12 @@ fn validate(names: &[String]) -> Result<()> {
         if !files.remove(name) {
             return Err(format!("Missing native release file {name}").into());
         }
+    }
+    let found = vulkan_files()
+        .filter(|name| files.remove(name.as_str()))
+        .count();
+    if found != 0 && found != runtime::VULKAN.len() {
+        return Err("Incomplete Vulkan speech runtime".into());
     }
     let extras = files.len();
     if !matches!(extras, 0 | 2 | 4) || MODELS[..extras].iter().any(|name| !files.contains(name)) {
@@ -106,9 +119,16 @@ pub fn layout(folder: &Path) -> Result<Vec<String>> {
             if meta.is_dir()
                 && matches!(
                     name.as_str(),
-                    "runtime" | "runtime/Notices" | "runtime/runtimes" | "runtime/runtimes/win-x64"
+                    "runtime"
+                        | "runtime/Notices"
+                        | "runtime/runtimes"
+                        | "runtime/runtimes/win-x64"
+                        | VULKAN_DIR
                 )
             {
+                if name == VULKAN_DIR && fs::read_dir(&path)?.next().is_none() {
+                    return Err("Empty Vulkan speech runtime".into());
+                }
                 dirs.push(path);
             } else if meta.is_file() {
                 check_size(&name, meta.len())?;
@@ -258,6 +278,9 @@ impl Stage {
         let pin = name
             .strip_prefix("runtime/")
             .and_then(|key| self.pins.get(key));
+        if name.starts_with("runtime/") && name.ends_with(".dll") && pin.is_none() {
+            return Err(format!("Missing DLL pin for {name}").into());
+        }
         if name.ends_with(".zip") {
             return runtime::transfer(
                 input,
@@ -354,6 +377,12 @@ impl Stage {
         {
             return Err("Mismatched VC runtime".into());
         }
+        let packages = fs::read_to_string(runtime.join("Notices/Packages.txt"))?;
+        if app.join(VULKAN_DIR).is_dir()
+            != packages.lines().any(|line| line == runtime::VULKAN_PACKAGE)
+        {
+            return Err("Vulkan libraries and package notice disagree".into());
+        }
         let notices = fs::read_to_string(runtime.join("Notices/Rust-crates.txt"))?;
         for item in [
             "veya-core ",
@@ -398,7 +427,11 @@ impl Drop for Stage {
         {
             let _ = fs::remove_file(app.join(name));
         }
+        for name in vulkan_files() {
+            let _ = fs::remove_file(app.join(name));
+        }
         for dir in [
+            VULKAN_DIR,
             "runtime/runtimes/win-x64",
             "runtime/runtimes",
             "runtime/Notices",
@@ -456,7 +489,7 @@ pub fn release(
     file.rewind()?;
     let mut zip = ZipArchive::new(BufReader::new(file))?;
     if zip.has_duplicate_names()
-        || zip.len() > REQUIRED.len() + MODELS.len() + 1
+        || zip.len() > REQUIRED.len() + runtime::VULKAN.len() + MODELS.len() + 1
         || zip.has_overlapping_entries()?
     {
         return Err("Unexpected, duplicate or overlapping release entries".into());
@@ -507,6 +540,35 @@ mod tests {
         }
         files.drain(REQUIRED.len() + 1..REQUIRED.len() + 3);
         assert!(validate(&files).is_err());
+    }
+
+    #[test]
+    fn vulkan_must_be_complete_and_never_replaces_cpu() {
+        let mut files: Vec<_> = REQUIRED.iter().map(|s| s.to_string()).collect();
+        for (index, name) in vulkan_files().enumerate() {
+            files.push(name);
+            assert_eq!(validate(&files).is_ok(), index + 1 == runtime::VULKAN.len());
+        }
+        files.extend(MODELS.iter().map(|s| s.to_string()));
+        files.push(INSTALLER.into());
+        assert!(validate(&files).is_ok());
+        files.push(format!("{VULKAN_DIR}/unexpected.dll"));
+        assert!(validate(&files).is_err());
+        files.pop();
+        files.retain(|name| name != "runtime/runtimes/win-x64/whisper.dll");
+        assert!(validate(&files).is_err());
+    }
+
+    #[test]
+    fn stage_checks_vulkan_bytes_against_the_app_manifest() {
+        let stage = Stage::new().unwrap();
+        for name in vulkan_files() {
+            let err = stage.accept(&name, 3, &b"bad"[..], None).unwrap_err();
+            assert!(
+                err.to_string().contains("SHA-256 mismatch"),
+                "{name}: {err}"
+            );
+        }
     }
 
     #[test]

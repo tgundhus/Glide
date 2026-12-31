@@ -312,14 +312,14 @@ fn run(
     hints: &Hints,
     progress: impl Fn(super::Progress) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
+    let mut abort = gate.state().aborted.clone();
     decoder()
-        .try_send(Job::Warm(pack.clone()))
+        .try_send(Job::Warm(pack.clone(), abort.clone()))
         .map_err(|_| BUSY)?;
     let mut mic = super::start_capture(Recorder::open, || gate.state().stopped, &progress)?;
     let mut listening = Listening::default();
     let mut last = Instant::now();
     let mut samples = Vec::with_capacity(FRAME * super::BUFFERS);
-    let mut abort = gate.state().aborted.clone();
     loop {
         if abort.load(Ordering::Acquire) {
             // Reset returns every queued buffer, so no queued words or
@@ -343,6 +343,8 @@ fn run(
             abort = s.aborted.clone();
             s.muted = false;
             drop(s);
+            // Pausing can interrupt the last worker startup or decode.
+            let _ = decoder().try_send(Job::Warm(pack.clone(), abort.clone()));
             mic.next = 0;
             for &slot in &mic.buffers {
                 mic.submit(slot)?;

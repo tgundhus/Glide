@@ -50,6 +50,18 @@ SetupLogging=no
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
 #endif
 
+#if !FileExists(SourceFolder + "\runtime\runtimes\vulkan-win-x64\ggml-vulkan-whisper.dll")
+; An upgrade to the CPU-only package must not keep an earlier GPU runtime active.
+; Remove only the five files owned by Glide, leaving any other files untouched.
+[InstallDelete]
+Type: files; Name: "{app}\runtime\runtimes\vulkan-win-x64\ggml-vulkan-whisper.dll"
+Type: files; Name: "{app}\runtime\runtimes\vulkan-win-x64\ggml-base-whisper.dll"
+Type: files; Name: "{app}\runtime\runtimes\vulkan-win-x64\ggml-cpu-whisper.dll"
+Type: files; Name: "{app}\runtime\runtimes\vulkan-win-x64\ggml-whisper.dll"
+Type: files; Name: "{app}\runtime\runtimes\vulkan-win-x64\whisper.dll"
+Type: dirifempty; Name: "{app}\runtime\runtimes\vulkan-win-x64"
+#endif
+
 [Files]
 Source: "{#SourceFolder}\Glide.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceFolder}\Glide.ico"; DestDir: "{app}"; Flags: ignoreversion

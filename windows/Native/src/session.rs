@@ -1211,6 +1211,12 @@ pub fn start() -> ExitCode {
     if let [arg] = args.as_slice()
         && !install
     {
+        if arg == OsStr::new("--speech-engine") {
+            return match voice::serve_accelerator(&dir) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(()) => ExitCode::FAILURE,
+            };
+        }
         if arg == OsStr::new("--reply-engine") {
             return match crate::synth::run(&dir) {
                 Ok(()) => ExitCode::SUCCESS,

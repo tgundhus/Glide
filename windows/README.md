@@ -39,10 +39,21 @@ Type **Set up Glide** or **Sett opp Glide** in the bar, or choose **Settings →
 | Pack | What to choose |
 |---|---|
 | Veya English or Veya multilingual | Installs from the supplied archive. The bilingual release carries both. Choose **Veya multilingual** for Norwegian. This also installs or verifies the required English model. Glide supplies the possible choices to Veya and verifies the selected target locally. |
-| Whisper Large v3 Turbo or Whisper Small | Under **Voice**, choose **Automatic**, **English** or **Norwegian**. Pick a fixed language if short commands are being misidentified. These CPU models require AVX2, FMA and F16C. |
+| Whisper Large v3 Turbo or Whisper Small | Under **Voice**, choose **Automatic**, **English** or **Norwegian**. Pick a fixed language if short commands are being misidentified. Both require a CPU with AVX2, FMA and F16C. |
 | Vosk English | A smaller option for short English commands. |
 | Reply voices | Enable **Read answers aloud** to hear local English and Norwegian replies to voice questions. |
 | Meeting Assistant | Installs the local meeting components and Whisper Turbo if needed. |
+
+**Voice acceleration.** Packages with the optional Vulkan runtime try your GPU for Whisper commands. Glide loads the model while you speak. The first request can take several seconds, especially after a driver update. Glide releases the decoder after two minutes of inactivity. Meeting transcription and Vosk use the CPU.
+
+If GPU startup fails or the worker stops responding, Glide switches to the CPU for the rest of that session. Only speech recognition can retry. To use the CPU from the start, quit Glide, then run these commands in PowerShell from the folder containing `Glide.exe`.
+
+```powershell
+$env:GLIDE_SPEECH_CPU = '1'
+.\Glide.exe
+```
+
+To try the GPU again, quit Glide and launch it from File Explorer.
 
 ## Working across apps
 
@@ -129,6 +140,19 @@ cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -
 ```
 
 The seed ZIP is needed only for this import. Subsequent builds use the verified cache. See [notices and dependency inputs](Notices/README.txt). The bilingual cache supplies both optional Veya archives. Speech packs install through Glide.
+
+### Optional GPU support for voice commands
+
+The packager imports the Vulkan files if the seed ZIP contains them. A CPU-only cache works as is. To add GPU support to that cache, use the five DLLs from `build/win-x64` in [Whisper.net.Runtime.Vulkan 1.9.1](https://www.nuget.org/packages/Whisper.net.Runtime.Vulkan/1.9.1). With this version in the default NuGet package cache, run the following once.
+
+```powershell
+$vk = Join-Path $HOME '.nuget\packages\whisper.net.runtime.vulkan\1.9.1\build\win-x64'
+$dest = Join-Path $deps 'runtimes\vulkan-win-x64'
+if (Test-Path -LiteralPath $dest) { throw 'Check the existing Vulkan runtime before copying.' }
+Copy-Item -LiteralPath $vk -Destination $dest -Recurse -ErrorAction Stop
+```
+
+Leave `runtimes\win-x64` intact for CPU fallback. The packager checks both sets of files against the pinned hashes. An incomplete GPU directory fails the build. Omit that directory for CPU-only distribution.
 
 ### Package and verify RC 5 for private testing
 
