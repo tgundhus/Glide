@@ -110,6 +110,35 @@ fn rejects_incomplete_streams_actions_and_tools() {
 }
 
 #[test]
+fn streamed_choices_never_merge_alternates_or_publish_error_text() {
+    let first = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"First\"}}]}\n\n";
+    for tail in [
+        r#"data: {"choices":[{"index":1,"delta":{"content":"Other answer"}}]}"#,
+        r#"data: {"choices":[{"index":0,"delta":{},"error":{"message":"failed"}}]}"#,
+        r#"data: {"choices":[{"delta":{"error":{"message":"failed"}}}]}"#,
+        "event: error\ndata: [DONE]",
+    ] {
+        let wire = format!("{first}{tail}\n\ndata: [DONE]\n\n");
+        let mut stream = wire::Stream::default();
+        let mut result = Ok(false);
+        for chunk in wire.as_bytes().chunks(3) {
+            result = stream.feed(chunk);
+            if result != Ok(false) {
+                break;
+            }
+        }
+        assert_eq!(result, Err(INVALID), "{tail}");
+    }
+    let mut stream = wire::Stream::default();
+    assert!(!stream.feed(first.as_bytes()).unwrap());
+    assert!(stream.feed(b"data: [DONE]\n\n").unwrap());
+    assert_eq!(stream.finish().unwrap(), "First");
+    assert!(
+        wire::json_answer(br#"{"choices":[{"index":1,"message":{"content":"Other"}}]}"#).is_err()
+    );
+}
+
+#[test]
 fn streams_accept_split_utf8_and_require_a_complete_terminal_event() {
     let first = "\u{feff}: keepalive\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"På 🦀\"}}]}\r\n\r\n";
     for terminal in [

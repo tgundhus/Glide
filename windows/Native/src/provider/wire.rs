@@ -124,7 +124,7 @@ struct Reply {
 impl Reply {
     fn append(&mut self, json: &str, field: &str) -> Option<()> {
         let value: Value = serde_json::from_str(json).ok()?;
-        if value.get("error").is_some() {
+        if !value["error"].is_null() {
             return None;
         }
         let choices = value["choices"].as_array()?;
@@ -135,9 +135,14 @@ impl Reply {
         let [choice] = choices.as_slice() else {
             return None;
         };
+        // The request asks for a single answer. Some servers omit its
+        // index, but an explicit alternate must never continue choice zero.
         let msg = &choice[field];
         if self.stopped
+            || choice.get("index").is_some_and(|n| n.as_u64() != Some(0))
+            || !choice["error"].is_null()
             || !msg.is_object()
+            || !msg["error"].is_null()
             || (!msg["role"].is_null() && msg["role"] != "assistant")
             || !msg["function_call"].is_null()
             || !msg["refusal"].is_null()
@@ -212,6 +217,12 @@ impl Stream {
             if !self.started {
                 line = line.strip_prefix('\u{feff}').unwrap_or(line);
                 self.started = true;
+            }
+            if line
+                .strip_prefix("event:")
+                .is_some_and(|kind| kind.trim() == "error")
+            {
+                return Err(INVALID);
             }
             if let Some(value) = line.strip_prefix("data:") {
                 if !self.data.is_empty() {
