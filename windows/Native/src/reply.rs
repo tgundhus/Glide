@@ -133,25 +133,94 @@ fn reply_language(question: &str, answer: &str, detected: Option<Language>) -> O
         .or_else(|| language(question, detected))
 }
 
+// A destination may contain balanced parentheses. The first unmatched
+// close ends the link, even when another parenthetical immediately follows.
+fn spoken_labels(text: &str) -> std::borrow::Cow<'_, str> {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\[([^\[\]\r\n]*)\]\(\s*(<)?(?:https?://|www\.)").unwrap()
+    });
+    static TITLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^(?:[ \t]+(?:"[^"\r\n]*"[ \t]*)?)?\)"#).unwrap());
+    let mut spoken = String::new();
+    let mut start = 0;
+    for link in LINK.captures_iter(text) {
+        let prefix = link.get(0).unwrap();
+        if prefix.start() < start {
+            continue;
+        }
+        let tail = &text[prefix.end()..];
+        let angle = link.get(2).is_some();
+        let mut depth = 0;
+        let mut escaped = false;
+        let mut end = None;
+        for (i, ch) in tail.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                // Inside <...> even unpaired parentheses belong to the URL.
+                '>' if angle => {
+                    end = TITLE.find(&tail[i + 1..]).map(|m| i + 1 + m.end());
+                    break;
+                }
+                '<' | '\r' | '\n' if angle => break,
+                _ if angle => {}
+                '(' => depth += 1,
+                ')' if depth == 0 => {
+                    end = Some(i + 1);
+                    break;
+                }
+                ')' => depth -= 1,
+                _ if ch.is_whitespace() => {
+                    end = TITLE.find(&tail[i..]).map(|m| i + m.end());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { continue };
+        spoken.push_str(&text[start..prefix.start()]);
+        if spoken.ends_with(char::is_alphanumeric) {
+            spoken.push(' ');
+        }
+        spoken.push_str(&link[1]);
+        start = prefix.end() + end;
+        if text[start..].starts_with(['(', '[']) {
+            spoken.push(' ');
+        }
+    }
+    if start == 0 {
+        return text.into();
+    }
+    spoken.push_str(&text[start..]);
+    spoken.into()
+}
+
 // The worker accepts at most 240 UTF-16 code units per phrase. Prefer a
 // sentence boundary, then a space, and never cut a surrogate pair.
 fn phrases(text: &str) -> Vec<String> {
     static PLAIN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[\p{Cc}\p{Cf}<>\[\]*_\x60]").unwrap());
-    // Only change the spoken copy. Prefer a readable citation label.
-    // A bare link is useful as a site name, not as a path or query string.
-    static LINK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?i)\[([^\[\]\r\n]*)\]\(\s*<?(?:https?://|www\.)[^\s\[\]]+(?:\s+"[^"\r\n]*")?\)"#,
-        )
-        .unwrap()
-    });
+    // Square brackets can be part of a query, including repeated filters.
     static URL: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)(?:https?://|www\.)[^\s\[\]<>]+").unwrap());
-    let labels = LINK.replace_all(text, "$1");
+        LazyLock::new(|| Regex::new(r"(?i)(?:https?://|www\.)[^\s<>]+").unwrap());
+    let labels = spoken_labels(text);
     let spoken = URL.replace_all(&labels, |link: &regex::Captures<'_>| {
         let url = &link[0];
-        let core = url.trim_end_matches(['.', '!', '?', ';', ':', ',', ')']);
+        let mut depth = 0;
+        let mut end = 0;
+        for (index, ch) in url.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                '.' | '!' | '?' | ';' | ':' | ',' | ')' => continue,
+                _ => {}
+            }
+            end = index + ch.len_utf8();
+        }
+        let core = &url[..end];
         let site = core
             .strip_prefix("www.")
             .or_else(|| core.split_once("://").map(|(_, host)| host))
@@ -815,6 +884,40 @@ mod tests {
         assert_eq!(
             phrases("Open [https://example.com/a?x=42](https://example.com/b)."),
             ["Open example.com."]
+        );
+    }
+
+    #[test]
+    fn spoken_links_preserve_neighboring_words_and_hide_bracketed_queries() {
+        assert_eq!(
+            phrases("Read [Guide](https://example.org/a)(optional)."),
+            ["Read Guide (optional)."]
+        );
+        assert_eq!(
+            phrases("See https://example.org/items?filters[]=red. Then continue."),
+            ["See example.org.", "Then continue."]
+        );
+        assert_eq!(
+            phrases(
+                "Se [én](https://example.org/a_(b_(c)))[to](https://example.org/?key[]=value)."
+            ),
+            ["Se én to."]
+        );
+        assert_eq!(
+            phrases(r#"Les [her](<https://example.org/?q[]=v> "Tittel (mer)") nå."#),
+            ["Les her nå."]
+        );
+        assert_eq!(
+            phrases("Read [Guide](<https://example.org/a)b?filters=red>)(optional)."),
+            ["Read Guide (optional)."]
+        );
+        assert_eq!(
+            phrases(r#"Les [her](<https://example.org/a(b?q[]=red> "Mer") og fortsett."#),
+            ["Les her og fortsett."]
+        );
+        assert_eq!(
+            phrases("Read (https://example.org/doc_(part)). Then see www.example.org/a?x[]=42!"),
+            ["Read (example.org).", "Then see example.org!"]
         );
     }
 
