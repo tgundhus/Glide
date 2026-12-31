@@ -56,10 +56,27 @@ pub(crate) fn dictation_intro(text: &str) -> bool {
     let phrase = text
         .trim()
         .trim_end_matches([' ', '.', '!', '?', ',', '…', ':']);
+    dictation_verb(control_phrase(phrase)).is_some()
+}
+
+fn dictation_verb(phrase: &str) -> Option<&'static str> {
     re!(
-        r"^(?:(?:write(?: down)?|type|dictate|paste)(?: (?:this|the following)(?: text| message| note)?)?|",
+        r"^(?:(write(?: down)?|type|dictate|paste)(?: (?:this|the following)(?: text| message| note)?)?|",
         r"(?:skriv(?: ned)?|dikter|lim inn)(?: (?:dette|følgende|følgjande|denne (?:teksten|meldingen)|følgende (?:tekst|melding)))?)$"
-    ).is_match(control_phrase(phrase))
+    ).captures(phrase).map(|m| if m.get(1).is_some() { "Type" } else { "Skriv" })
+}
+
+// Only strip affirmative lead-ins here. A stop or correction that happens
+// to end with a dictation verb must not authorize writing into a field.
+pub(crate) fn split_dictation(intro: &str, body: &str) -> Option<String> {
+    let intro = intro.trim_end_matches([' ', ':']);
+    let wake = re!(r"^(?:(?:hey|hei|hello)[ ,.:!…–—-]+)?glide[ ,.:!…–—-]+");
+    let request = wake.find(intro).map_or(intro, |m| &intro[m.end()..]);
+    let verb = dictation_verb(courtesy(request))?;
+    // The note and list planners run before field insertion. Quoting is
+    // required even if the field parser would also accept the raw words.
+    let quoted = format!("{verb} «{body}»");
+    crate::navigation::Request::writes_literal(&quoted, body).then_some(quoted)
 }
 
 // Used only while listening for another fragment. A short complete command,

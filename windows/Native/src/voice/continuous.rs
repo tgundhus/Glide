@@ -523,6 +523,26 @@ impl Endpoint {
     }
 }
 
+// Split dictation adds quotes to protect the literal from earlier planners.
+// An echo may omit them. Never equate a list, note or named field with
+// direct insertion merely because its words match the quoted payload.
+fn same_dictation(first: &str, second: &str) -> bool {
+    fn equivalent(quoted: &str, other: &str) -> bool {
+        let Some(body) = quoted
+            .strip_prefix("type «")
+            .or_else(|| quoted.strip_prefix("skriv «"))
+            .and_then(|rest| rest.strip_suffix('»'))
+        else {
+            return false;
+        };
+        crate::navigation::Request::writes_literal(other, body)
+            && !crate::messages::matches(other)
+            && crate::natural::normalize(other) == other
+            && crate::plan::parse(other).is_none()
+    }
+    equivalent(first, second) || equivalent(second, first)
+}
+
 #[derive(Default)]
 struct Utterances {
     previous: Option<(String, Instant, Scope)>,
@@ -631,7 +651,9 @@ impl Utterances {
             if scope.is_none() || prior != scope {
                 // Don't reinterpret a continuation in a different window.
                 scope = None;
-            } else if fragment.text.to_lowercase() == normalized {
+            } else if fragment.text.to_lowercase() == normalized
+                && !crate::natural::dictation_intro(&fragment.text)
+            {
                 self.fragment = Some((fragment, since, prior));
                 return false;
             } else if NAVIGATION.is_match(&fragment.text)
@@ -642,15 +664,24 @@ impl Utterances {
                 joined = rest[1].trim().to_owned();
                 split = true;
             } else {
-                if crate::natural::dictation_intro(&fragment.text)
-                    && crate::messages::matches(&joined)
-                {
-                    // An apparent send belongs to the dictated text. Keep
-                    // the prefix and require review before routing it.
-                    scope = None;
-                }
                 language = fragment.language.or(language);
-                joined = format!("{} {joined}", fragment.text);
+                let original = format!("{} {joined}", fragment.text);
+                joined = if crate::natural::dictation_intro(&fragment.text) {
+                    // Never turn an apparent send into an affirmative write.
+                    // Preserve the original request for review if uncertain.
+                    if !crate::messages::matches(&joined)
+                        && !crate::messages::matches(&original)
+                        && let Some(literal) =
+                            crate::natural::split_dictation(&fragment.text, &joined)
+                    {
+                        literal
+                    } else {
+                        scope = None;
+                        original
+                    }
+                } else {
+                    original
+                };
                 split = true;
             }
         }
@@ -691,8 +722,8 @@ impl Utterances {
             || !corrected
                 && self.previous.as_ref().is_some_and(|(last, time, prior)| {
                     *prior == scope
-                        && *last == key
                         && at.saturating_duration_since(*time) < Duration::from_secs(3)
+                        && (*last == key || same_dictation(last, &key))
                 })
         {
             return false;
@@ -1033,6 +1064,56 @@ mod tests {
     }
 
     #[test]
+    fn split_dictation_only_writes_the_second_utterance() {
+        // These complete, single-utterance commands still request a list.
+        for request in [
+            "Write shopping list: bread and milk",
+            "Skriv handleliste: melk",
+        ] {
+            assert!(matches!(
+                crate::plan::parse(request).as_deref(),
+                Some([crate::plan::Step::Launch(_), crate::plan::Step::Note(_)])
+            ));
+        }
+        let t = Instant::now();
+        for (intro, payload) in [
+            ("Type the following:", "See you at five."),
+            ("Skriv følgende:", "Vi ses!"),
+            ("Type this", "This is important."),
+            ("Dikter", "Hyggelig å se deg."),
+            ("Write down", "I am in the search box"),
+            ("Skriv ned", "Vi ses i morgen."),
+            ("Write", "shopping list: bread and milk"),
+            ("Skriv", "handleliste: melk"),
+            ("Type", "in Notepad: text"),
+            ("Write", "an email about tomorrow"),
+            (
+                "Hey, Glide: type the following",
+                "A note in the title field",
+            ),
+            ("Skriv dette", "Takk"),
+            ("Type", "Type"),
+        ] {
+            let mut u = Utterances::default();
+            let mut state = State::default();
+            u.accept(&mut state, line(intro), t, APP);
+            u.accept(&mut state, line(payload), t + Duration::from_secs(1), APP);
+            assert_eq!(state.commands.len(), 1, "{intro}");
+            let cmd = &state.commands[0];
+            assert!(cmd.joined && cmd.scope == APP, "{intro}");
+            let text = crate::natural::normalize(&cmd.line.text);
+            assert_eq!(text, cmd.line.text);
+            assert!(!crate::messages::matches(&text), "{text}");
+            assert!(!crate::mail::matches(&text), "{text}");
+            assert!(crate::plan::parse(&text).is_none(), "{text}");
+            assert!(
+                crate::navigation::Request::writes_literal(&text, payload),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn split_dictation_uses_the_pause_before_speech_and_preserves_review() {
         let t = Instant::now();
         let end = t + Duration::from_secs(15);
@@ -1203,7 +1284,11 @@ mod tests {
     #[test]
     fn short_dictation_consumes_its_fragment_and_stop_still_cancels() {
         let t = Instant::now();
-        for (prefix, literal) in [("Skriv", "Takk"), ("Type", "Thanks"), ("Write", "Okay")] {
+        for (prefix, literal, verb) in [
+            ("Skriv", "Takk", "Skriv"),
+            ("Type", "Thanks", "Type"),
+            ("Write", "Okay", "Type"),
+        ] {
             let mut u = Utterances::default();
             let mut s = State::default();
             for text in [prefix, literal, "Åpne Teams"] {
@@ -1212,7 +1297,7 @@ mod tests {
             assert_eq!(
                 s.commands,
                 [
-                    command(&format!("{prefix} {literal}"), true),
+                    command(&format!("{verb} «{literal}»"), true),
                     command("Åpne Teams", false)
                 ]
             );
@@ -1241,10 +1326,43 @@ mod tests {
         }
         assert_eq!(
             s.commands,
-            [command("Åpne Teams.", true), command("Skriv Teams", true)]
+            [command("Åpne Teams.", true), command("Skriv «Teams»", true)]
         );
+        u.accept(&mut s, line("Skriv Teams"), t + Duration::from_secs(1), APP);
+        assert_eq!(s.commands.len(), 2);
         u.accept(&mut s, line("Skriv Teams"), t + Duration::from_secs(4), APP);
         assert_eq!(s.commands.len(), 3);
+    }
+
+    #[test]
+    fn quoted_split_writes_deduplicate_only_equivalent_field_echoes() {
+        let t = Instant::now();
+        for (intro, payload, echo, duplicate) in [
+            ("Skriv", "Teams", "Skriv Teams", true),
+            ("Write", "Hello", "Write Hello", true),
+            (
+                "Skriv",
+                "handleliste: melk",
+                "Skriv handleliste: melk",
+                false,
+            ),
+            (
+                "Write",
+                "shopping list: bread",
+                "Write shopping list: bread",
+                false,
+            ),
+            ("Type", "Hello", "Type Hello in the search box", false),
+            ("Type", "Hello", "Append Hello", false),
+        ] {
+            let mut u = Utterances::default();
+            let mut s = State::default();
+            u.accept(&mut s, line(intro), t, APP);
+            u.accept(&mut s, line(payload), t, APP);
+            assert_eq!(s.commands.len(), 1);
+            u.accept(&mut s, line(echo), t + Duration::from_secs(1), APP);
+            assert_eq!(s.commands.len(), if duplicate { 1 } else { 2 }, "{echo}");
+        }
     }
 
     #[test]
@@ -1266,7 +1384,7 @@ mod tests {
             [
                 command("Vis kalenderen", false),
                 command("åpne Teams.", true),
-                command("Skriv Nei, jeg kan ikke.", true)
+                command("Skriv «Nei, jeg kan ikke.»", true)
             ]
         );
     }

@@ -59,6 +59,15 @@ fn field(input: &str) -> Option<Intent> {
     })
 }
 
+impl super::Request {
+    // A split dictation may never turn a suffix in the text into a
+    // destination field or an append instruction.
+    pub(crate) fn writes_literal(command: &str, expected: &str) -> bool {
+        matches!(parse(command), Some(Intent::Write { label, text, append: false })
+            if label.is_empty() && text == expected)
+    }
+}
+
 fn goal(text: &str, explicit: bool) -> Option<Goal> {
     if re!(r"^expand on\b").is_match(text) {
         return None;
