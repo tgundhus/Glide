@@ -25,8 +25,12 @@ For the paths and SHA-256 digests, run this command from windows.
 
   cargo run --offline --locked --release --manifest-path Pack/Cargo.toml -- pins --models Bilingual
 
-To seed a fresh directory from the native beta 43 ZIP, use the same Cargo
-command with import --import <archive> --deps <new-directory>. Later builds
-need only the verified files, the Rust toolchain with rust-docs and the locked
-Cargo dependencies available offline. Packaging checks each copied file and
-the four model files inside each requested ZIP, then builds current notices.
+Use a trusted Windows package with these files under Glide/runtime/.
+The GitHub source archive does not include the runtime. To populate a new
+cache directory once, run this command from windows.
+
+  cargo run --offline --locked --release --manifest-path Pack/Cargo.toml -- import --import <archive> --deps <new-directory> --models Bilingual
+
+See ../README.md for full build prerequisites. Packaging checks each copied
+file and the four model files inside each requested ZIP, then builds current
+notices.

@@ -41,7 +41,7 @@ For speech evaluation, collect 200 consented English and Norwegian utterances ac
 
 ### Repeatable local checks
 
-The [Rust workflow](../.github/workflows/glide-rust.yml) runs the default Cargo suites. The real-model routing check is opt-in. Use the verified candidate’s `runtime` directory as `GLIDE_TEST_VEYA_DIR` and its trusted worker SHA-256 as `GLIDE_TEST_VEYA_HASH`. Install both checkpoints or point `CLICKY_VEYA_MODEL` and `CLICKY_VEYA_MULTILINGUAL` at their extracted directories. From the Clicky root, run only the synthetic desktop fixture.
+The [Rust workflow](../.github/workflows/glide-rust.yml) runs the default Cargo suites. The real-model routing check is opt-in. Use the verified candidate’s `runtime` directory as `GLIDE_TEST_VEYA_DIR` and its trusted worker SHA-256 as `GLIDE_TEST_VEYA_HASH`. Install both checkpoints or point `CLICKY_VEYA_MODEL` and `CLICKY_VEYA_MULTILINGUAL` at their extracted directories. From the Glide repository root, run only the synthetic desktop fixture.
 
 ```powershell
 cargo test --offline --locked --release --manifest-path windows/Native/Cargo.toml catalog::tests::real_bilingual_desktop_routes -- --ignored --nocapture
