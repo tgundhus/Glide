@@ -284,10 +284,13 @@ impl Listening {
             self.speech.fragment = None;
         }
         let mut s = gate.state();
+        // The driver can wake us between complete frames. A focus change
+        // observed then must also invalidate the phrase still being recorded.
         let mut targets = self
-            .pending
+            .onset
             .iter_mut()
-            .map(|p| &mut p.onset.scope)
+            .map(|onset| &mut onset.scope)
+            .chain(self.pending.iter_mut().map(|p| &mut p.onset.scope))
             .chain(self.speech.fragment.iter_mut().map(|(_, _, scope)| scope))
             .chain(s.commands.iter_mut().map(|command| &mut command.scope))
             .filter(|scope| scope.is_some())
@@ -439,13 +442,15 @@ fn run(
         }
         mic.collect(&mut samples, false)?;
         let n = samples.len() / FRAME * FRAME;
+        let target = std::cell::OnceCell::new();
+        let current = || *target.get_or_init(foreground);
         for frame in samples[..n].as_chunks::<FRAME>().0 {
-            if let Some((pcm, onset)) = listening.frame(frame, foreground) {
+            if let Some((pcm, onset)) = listening.frame(frame, current) {
                 listening.submit(&pack, gate, &abort, pcm, onset, hints)?;
             }
         }
         samples.drain(..n);
-        listening.check_targets(gate, foreground);
+        listening.check_targets(gate, current);
         listening.drain(gate, &abort, &mut last)?;
         if listening.expired(last.elapsed()) {
             return Ok(());
@@ -541,26 +546,24 @@ impl Utterances {
         }
         let Onset { started, mut scope } = onset;
         let Transcript { text, mut language } = line;
-        static STOP: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(concat!(
-                r"^(?:(?:um+|uh+|oh|no|wait|okay|ok|actually|nei|vent)[, ]+)*",
-                r"(?:cancel|stop|never ?mind|forget it|forget that|avbryt|stopp|glem det|dropp det|",
-                r"la (?:det |den )?være|gjør det ikke|gjer det ikkje)",
-                r"(?: that| it| this| det)?(?:,? (?:please|takk))?$"
-            )).unwrap()
-        });
         // A pause after “don't” can make the next recording look like a
         // complete, affirmative command. Stop before fragment expiry, focus
         // checks or correction handling can separate it from the negation.
-        static NEGATED: LazyLock<Regex> = LazyLock::new(|| {
+        // A repeated stop can precede another stop or a negation. Require
+        // a complete control after it so "stop listening" stays distinct.
+        static CANCEL: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(concat!(
                 r"^(?:(?:glide|um+|uh+|oh|no|wait|okay|ok|actually|sorry|i mean|i meant|scratch that|make that|",
                 r"please|can you|could you|would you|nei|vent|eller nei|unnskyld|jeg mente|jeg mener|",
-                r"vennligst|vær så snill|kan du|vil du|du må|du skal)[ ,.:!…–—-]+)*",
-                r"(?:do +not|do *n['’ ]?t|not|never|ikke|ikkje|aldri)",
-                r"(?:[ ,.:;!…–—-]*$|[ ,.:;!…–—-]+(?:please|takk|send(?:e)?|write|type|paste|reply|tell|ask|",
+                r"vennligst|vær så snill|kan du|vil du|du må|du skal|",
+                r"(?:stopp?|cancel|avbryt)(?: that| it| this| det| den| dette)?)[ ,.:;!?…–—-]+)*",
+                r"(?:(?:cancel|stop|never ?mind|forget it|forget that|avbryt|stopp|glem det|dropp det|",
+                r"la (?:det |den )?være|gjør det ikke|gjer det ikkje)",
+                r"(?: that| it| this| det| den| dette)?(?:[ ,.:;!?…–—-]+(?:please|takk))?$",
+                r"|(?:do +not|do *n['’ ]?t|not|never|ikke|ikkje|aldri)",
+                r"(?:[ ,.:;!?…–—-]*$|[ ,.:;!?…–—-]+(?:please|takk|send(?:e)?|write|type|paste|reply|tell|ask|",
                 r"message|text|share|post|open|click|press|go|do (?:it|that|this)|",
-                r"skriv|lim|svar|spør|del|åpne|klikk|trykk|gå|gjør|gjer)\b)"
+                r"skriv|lim|svar|spør|del|åpne|klikk|trykk|gå|gjør|gjer)\b))"
             )).unwrap()
         });
         static CORRECTION: LazyLock<Regex> = LazyLock::new(|| {
@@ -584,8 +587,9 @@ impl Utterances {
         // Apply the same wake words and polite lead-ins as command routing,
         // only for recognizing controls. Keep the original transcript intact.
         let control = crate::natural::control_phrase(&normalized);
-        let cancels = |phrase: &str| STOP.is_match(phrase) || NEGATED.is_match(phrase);
-        if cancels(&normalized) || (control.len() < normalized.len() && cancels(control)) {
+        if CANCEL.is_match(&normalized)
+            || (control.len() < normalized.len() && CANCEL.is_match(control))
+        {
             s.cancel_action.store(true, Ordering::Release);
             s.stop(None);
             return false;
@@ -847,6 +851,66 @@ mod tests {
             let (_, onset) = recording.unwrap();
             assert_eq!(onset.scope, if change.is_some() { None } else { APP });
             assert!(listening.onset.is_none());
+        }
+    }
+
+    #[test]
+    fn a_focus_change_between_frames_invalidates_the_active_phrase() {
+        let gate = Gate::default();
+        let mut listening = Listening::default();
+        for level in [5200, 1800, 1200, 1900, 1400, 2200, 1700, 1100] {
+            assert!(listening.frame(&[level; FRAME], || APP).is_none());
+        }
+        listening.check_targets(&gate, || Some((2, 3)));
+        listening.check_targets(&gate, || APP);
+        let (pcm, onset) = (0..40)
+            .find_map(|_| listening.frame(&[0; FRAME], || APP))
+            .unwrap();
+        assert!(speech(&pcm));
+        assert!(onset.scope.is_none());
+        listening.speech.accept_recording(
+            &mut gate.state(),
+            line("Open Teams"),
+            Instant::now(),
+            onset,
+        );
+        assert!(gate.state().commands[0].scope.is_none());
+    }
+
+    #[test]
+    fn spoken_cancellation_survives_transcriber_punctuation() {
+        for phrase in [
+            "Wait. Cancel that!",
+            "No — stop. Please.",
+            "Hei Glide, nei! Stopp!",
+            "Vent… avbryt den, takk.",
+            "Stop! Stop!",
+            "Stopp, stopp!",
+            "Stop! Don't send it.",
+            "Stopp! Ikke send.",
+            "Stop it! Stop! Please don't send it.",
+            "Hei Glide, avbryt! Stopp! Ikkje send.",
+            "Wait. Cancel! Never mind.",
+        ] {
+            let mut state = State::default();
+            let mut speech = Utterances::default();
+            let now = Instant::now();
+            speech.accept(&mut state, line("Send it"), now, APP);
+            speech.accept(&mut state, line(phrase), now, APP);
+            assert!(state.cancel_action.load(Ordering::Acquire), "{phrase}");
+            assert!(state.stopped && state.commands.is_empty(), "{phrase}");
+        }
+        for phrase in [
+            "Type Wait. Cancel that!",
+            "Skriv til Kari: Nei! Stopp!",
+            "Type Stop! Don't send it.",
+            "Skriv Stopp! Ikke send.",
+            "Stopwatch",
+        ] {
+            let mut state = State::default();
+            Utterances::default().accept(&mut state, line(phrase), Instant::now(), APP);
+            assert_eq!(state.commands, [command(phrase, false)]);
+            assert!(!state.cancel_action.load(Ordering::Acquire));
         }
     }
 
