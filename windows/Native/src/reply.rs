@@ -50,7 +50,13 @@ fn command_prefix(first: &str) -> Option<Language> {
 }
 
 pub(crate) fn spoken_locale(text: &str, detected: Option<Language>) -> Option<Language> {
-    let mut words = text.split_whitespace();
+    let mut words = crate::natural::without_wake(text.trim_start())
+        .split_whitespace()
+        .peekable();
+    words.next_if(|word| {
+        let lead = word.trim_end_matches(',');
+        lead.eq_ignore_ascii_case("please") || lead.eq_ignore_ascii_case("vennligst")
+    });
     let first = words.next().unwrap_or_default().to_lowercase();
     let Some(second) = words.next() else {
         return command_prefix(&first).or(detected);
@@ -738,6 +744,26 @@ mod tests {
             language("Good morning!", language("Hva er svaret?", None)),
             Some(English)
         );
+    }
+
+    #[test]
+    fn wake_words_leave_the_command_in_charge_of_the_voice() {
+        for (text, expected, wrong) in [
+            ("Hei Glide, vis meg New Tab in Edge", Norwegian, English),
+            ("Glide, hva er klokka?", Norwegian, English),
+            ("Hey, Glide: show me Neste fane og Søk", English, Norwegian),
+            ("Glide, please open Kalenderen", English, Norwegian),
+            ("Hei Glide, kan du vise meg Open with?", Norwegian, English),
+        ] {
+            assert_eq!(spoken_locale(text, Some(wrong)), Some(expected), "{text}");
+            assert_eq!(
+                reply_language(text, "42.", Some(wrong)),
+                Some(expected),
+                "{text}"
+            );
+        }
+        assert_eq!(spoken_locale("Glide, Will Smith", None), None);
+        assert_eq!(spoken_locale("Hi, what a day", None), None);
     }
 
     #[test]

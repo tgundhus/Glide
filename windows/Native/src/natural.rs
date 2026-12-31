@@ -66,12 +66,15 @@ fn dictation_verb(phrase: &str) -> Option<&'static str> {
     ).captures(phrase).map(|m| if m.get(1).is_some() { "Type" } else { "Skriv" })
 }
 
+pub(crate) fn without_wake(text: &str) -> &str {
+    let wake = re!(r"^(?:(?:hey|hei|hello)[ ,.:!…–—-]+)?glide[ ,.:!…–—-]+");
+    wake.find(text).map_or(text, |m| &text[m.end()..])
+}
+
 // Only strip affirmative lead-ins here. A stop or correction that happens
 // to end with a dictation verb must not authorize writing into a field.
 pub(crate) fn split_dictation(intro: &str, body: &str) -> Option<String> {
-    let intro = intro.trim_end_matches([' ', ':']);
-    let wake = re!(r"^(?:(?:hey|hei|hello)[ ,.:!…–—-]+)?glide[ ,.:!…–—-]+");
-    let request = wake.find(intro).map_or(intro, |m| &intro[m.end()..]);
+    let request = without_wake(intro.trim_end_matches([' ', ':']));
     let verb = dictation_verb(courtesy(request))?;
     // The note and list planners run before field insertion. Quoting is
     // required even if the field parser would also accept the raw words.
