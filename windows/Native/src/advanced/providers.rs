@@ -214,16 +214,11 @@ impl Panel<'_> {
                     512,
                     "Your Clicky Worker URL ending in /v1/chat/completions. Keep vendor keys on the Worker.",
                 );
-                let model = self.value("Model");
                 field(
                     MODEL,
                     166,
                     "Model ID",
-                    if model.is_empty() && !vendor.is_empty() {
-                        "auto-fast"
-                    } else {
-                        &model
-                    },
+                    &self.gateway_model(vendor),
                     128,
                     "Use a model ID supported by the gateway.",
                 );
@@ -325,6 +320,43 @@ impl Panel<'_> {
         }
     }
 
+    fn gateway_model(&self, vendor: &str) -> String {
+        if let Some(model) = self.gateway_models.borrow().get(vendor) {
+            return model.clone();
+        }
+        let saved = self.value("Model");
+        if self.value("Provider") == vendor && !saved.is_empty() {
+            saved
+        } else if vendor.is_empty() {
+            String::new()
+        } else {
+            "auto-fast".into()
+        }
+    }
+
+    fn switch_provider(&self, selected: Source) {
+        if selected == self.provider.get() {
+            return;
+        }
+        // The gateway vendors share an edit control, but their model IDs
+        // are unrelated. Keep drafts in this panel only, never the token.
+        self.stop_background();
+        if let Source::Gateway(previous) = self.provider.get() {
+            self.gateway_models
+                .borrow_mut()
+                .insert(previous, self.text(MODEL));
+        }
+        self.set_text(TOKEN, "");
+        self.edited.set(true);
+        self.provider.set(selected);
+        self.note("");
+        self.refresh();
+        if let Source::Gateway(vendor) = selected {
+            self.set_text(MODEL, &self.gateway_model(vendor));
+        }
+        self.check_provider(false);
+    }
+
     pub(super) fn provider_command(&self, id: usize) {
         match id {
             SOURCE => {
@@ -332,26 +364,7 @@ impl Panel<'_> {
                 let Some(index) = self.select(SOURCE, &labels) else {
                     return;
                 };
-                let selected = PROVIDERS[index].0;
-                if selected == self.provider.get() {
-                    return;
-                }
-                self.stop_background();
-                self.set_text(TOKEN, "");
-                self.edited.set(true);
-                self.provider.set(selected);
-                self.note("");
-                self.refresh();
-                if let Source::Gateway(vendor) = selected {
-                    let model = self.text(MODEL);
-                    if !vendor.is_empty() && model.is_empty() {
-                        self.set_text(MODEL, "auto-fast");
-                    }
-                    if vendor.is_empty() && model == "auto-fast" {
-                        self.set_text(MODEL, "");
-                    }
-                }
-                self.check_provider(false);
+                self.switch_provider(PROVIDERS[index].0);
             }
             REFRESH => self.check_provider(true),
             SIGN_IN | UPDATE => {
@@ -378,6 +391,7 @@ impl Panel<'_> {
                 self.check_provider(true);
             }
             FORGET => {
+                self.gateway_models.borrow_mut().clear();
                 self.set_text(TOKEN, "");
                 self.set_text(URL, "");
                 self.set_text(MODEL, "");
@@ -506,6 +520,43 @@ fn protect(hwnd: HWND, endpoint: &str) -> Result<Option<String>, String> {
         ));
         LocalFree(output.pbData.cast());
         Ok(Some(encoded))
+    }
+}
+
+#[test]
+fn gateway_model_edits_follow_the_selected_vendor_until_save_or_cancel() {
+    let original = json!({
+        "Endpoint":"https://gateway.example.com/v1/chat/completions",
+        "Model":"saved-openai","Provider":"openai","EncryptedToken":"saved"
+    });
+    for save in [false, true] {
+        let mut profile = original.clone();
+        with_panel(&mut profile, Path::new(""), |ui| {
+            assert_eq!(ui.text(MODEL), "saved-openai");
+            ui.set_text(MODEL, "edited-openai");
+            ui.switch_provider(Source::Gateway("gemini"));
+            assert_eq!(ui.text(MODEL), "auto-fast");
+            ui.set_text(MODEL, "edited-gemini");
+            ui.switch_provider(Source::Gateway(""));
+            assert!(ui.text(MODEL).is_empty());
+            ui.switch_provider(Source::Off);
+            ui.switch_provider(Source::Gateway("openai"));
+            assert_eq!(ui.text(MODEL), "edited-openai");
+            ui.switch_provider(Source::Gateway("gemini"));
+            assert_eq!(ui.text(MODEL), "edited-gemini");
+            ui.command(if save { SAVE } else { CANCEL });
+            assert_eq!(ui.exit.get(), Some(save));
+            Ok(save)
+        })
+        .unwrap();
+        if save {
+            assert_eq!(profile["Provider"], "gemini");
+            assert_eq!(profile["Model"], "edited-gemini");
+            assert_eq!(profile["EncryptedToken"], "saved");
+            assert!(!profile.to_string().contains("edited-openai"));
+        } else {
+            assert_eq!(profile, original);
+        }
     }
 }
 
