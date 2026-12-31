@@ -203,9 +203,11 @@ fn execute(
 ) -> Result<String, String> {
     let mut result = String::new();
     let mut expected: Option<screen::Control> = None;
+    let mut page = None;
     let mut plan = plan.into_iter().peekable();
     while let Some(action) = plan.next() {
         cancelled(stop)?;
+        let previous_page = page.take();
         let mut send = |action: Value| executor.execute(action, stop);
         match action {
             Action::Answer(text) => result = text,
@@ -251,10 +253,16 @@ fn execute(
             }
             Action::Browser(key) => {
                 let t = live(current)?;
-                result = browser::run(&t, &key, plan.peek(), stop, || {
+                page = browser::run(&t, &key, plan.peek(), previous_page, stop, || {
                     send(json!({"shortcut":{"window":t.window,"pid":t.pid,"action":key}})).map(drop)
                 })?;
                 live(current)?;
+                result = if page.is_some() {
+                    "Browser change verified."
+                } else {
+                    "Shortcut sent."
+                }
+                .into();
             }
             Action::Point(label) => {
                 let t = live(current)?;
@@ -265,7 +273,8 @@ fn execute(
                     screen::find(t.window, t.pid, &label)?
                 };
                 live(current)?;
-                cancelled(stop)?;
+                browser::recheck(previous_page, &t, stop)?;
+                page = previous_page;
                 let [left, top, right, bottom] = located.bounds;
                 pointer::point(left.midpoint(right), top.midpoint(bottom));
                 crate::navigation::located(&t, located);
@@ -273,6 +282,7 @@ fn execute(
             }
             Action::Click(label) => {
                 let t = live(current)?;
+                let previous_page = browser::click_origin(previous_page, &t, plan.peek())?;
                 let (name, bounds) = match &expected {
                     Some(proof) => (proof.name.clone(), proof.bounds),
                     None => screen::find_control(t.window, t.pid, &label)?,
@@ -290,10 +300,14 @@ fn execute(
                         control::recheck(&t, &label, true, proof)?;
                     }
                     live(current)?;
-                    cancelled(stop)?;
+                    browser::recheck(previous_page, &t, stop)?;
                     send(json!({"click":{"window":t.window,"pid":t.pid,"preview":preview}}))
                         .map(drop)
                 })?;
+                if expected.is_some() {
+                    cancelled(stop)?;
+                    page = browser::after_click(previous_page, &t)?;
+                }
                 result = format!("Pressed {label}.");
             }
         }

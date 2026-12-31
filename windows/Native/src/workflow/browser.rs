@@ -81,6 +81,13 @@ impl Snapshot {
         Some(digest.finalize().into())
     }
 
+    fn page(&self) -> Option<Page> {
+        Some(Page {
+            tab: Sha256::digest(self.active_tab()?.as_bytes()).into(),
+            identity: self.identity()?,
+        })
+    }
+
     fn confirms(&self, effect: Effect, after: &Self) -> bool {
         if self.document.is_none() || after.document.is_none() {
             return false;
@@ -246,14 +253,90 @@ fn read_tabs(view: &screen::View, effect: Option<Effect>) -> Read<Snapshot> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Page {
+    tab: [u8; 32],
+    identity: [u8; 32],
+}
+
+fn current_page(target: &Target) -> Option<Page> {
+    if !catalog::browser(target) {
+        return None;
+    }
+    let page = screen::observe(target.window, target.pid, 700, |view| {
+        inspect(view, Effect::Document)?
+            .page()
+            .ok_or_else(|| E_FAIL.into())
+    })
+    .ok()?;
+    catalog::browser(target).then_some(page)
+}
+
+pub(super) fn click_origin(
+    previous: Option<Page>,
+    target: &Target,
+    next: Option<&Action>,
+) -> Result<Option<Page>, String> {
+    if previous.is_none()
+        && matches!(next, Some(Action::Click(_) | Action::Point(_)))
+        && crate::visual::reviewed_browser(&target.process)
+    {
+        return current_page(target).map(Some).ok_or_else(|| BEFORE.into());
+    }
+    Ok(previous)
+}
+
+// A click can legitimately replace the document in the original tab.
+// Only carry a new page forward after verifying both it and the next control.
+fn continued_page(
+    previous: Option<Page>,
+    read: impl FnOnce() -> Option<Page>,
+) -> Result<Option<Page>, String> {
+    let Some(origin) = previous else {
+        return Ok(None);
+    };
+    read()
+        .filter(|page| page.tab == origin.tab)
+        .map(Some)
+        .ok_or_else(|| CHANGED.into())
+}
+
+pub(super) fn after_click(previous: Option<Page>, target: &Target) -> Result<Option<Page>, String> {
+    continued_page(previous, || current_page(target))
+}
+
+fn check_page(expected: Option<Page>, read: impl FnOnce() -> Option<Page>) -> Result<(), String> {
+    if let Some(page) = expected
+        && read() != Some(page)
+    {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
+// The HWND can remain unchanged when a user switches tabs or a page navigates
+// during a lookup. Recheck at dispatch, not just when the previous step ends.
+pub(super) fn recheck(
+    expected: Option<Page>,
+    target: &Target,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    cancelled(stop)?;
+    check_page(expected, || current_page(target))?;
+    cancelled(stop)
+}
+
 fn verified(
+    expected: Option<Page>,
     effect: Effect,
     stop: &AtomicBool,
     mut observe: impl FnMut(u64) -> Result<Option<Snapshot>, String>,
     send: impl FnOnce() -> Result<(), String>,
-) -> Result<String, String> {
+) -> Result<Page, String> {
     cancelled(stop)?;
     let before = observe(700)?.ok_or(BEFORE)?;
+    // Reuse the next shortcut's baseline to avoid a second UIA scan.
+    check_page(expected, || before.page())?;
     cancelled(stop)?;
     if matches!(effect, Effect::Next | Effect::Previous) && before.tabs.len() < 2 {
         return Err("I couldn’t verify another tab. No shortcut was sent.".into());
@@ -279,7 +362,7 @@ fn verified(
         if let Some(after) = current.as_ref() {
             if before.confirms(effect, after) {
                 if previous.as_ref() == Some(after) {
-                    return Ok("Browser change verified.".into());
+                    return after.page().ok_or_else(|| AFTER.into());
                 }
             } else if before.tabs[before.selected] != after.tabs[after.selected]
                 && before.document != after.document
@@ -298,16 +381,18 @@ pub(super) fn run(
     target: &Target,
     key: &str,
     next: Option<&Action>,
+    expected: Option<Page>,
     stop: &AtomicBool,
     send: impl FnOnce() -> Result<(), String>,
-) -> Result<String, String> {
+) -> Result<Option<Page>, String> {
     cancelled(stop)?;
     if !matches!(
         next,
         Some(Action::Browser(_) | Action::Click(_) | Action::Point(_) | Action::Note(_))
     ) {
+        recheck(expected, target, stop)?;
         send()?;
-        return Ok("Shortcut sent.".into());
+        return Ok(None);
     }
     let effect = Effect::for_key(key)
         .ok_or("Use this shortcut on its own. I can’t verify it in a sequence.")?;
@@ -323,7 +408,7 @@ pub(super) fn run(
         }
         Ok(snapshot.ok())
     };
-    verified(effect, stop, observe, send)
+    verified(expected, effect, stop, observe, send).map(Some)
 }
 
 #[cfg(test)]
@@ -418,6 +503,7 @@ mod tests {
         .into_iter();
         let mut sends = 0;
         verified(
+            None,
             Effect::Next,
             &AtomicBool::new(false),
             |_| Ok(observations.next().unwrap()),
@@ -435,9 +521,10 @@ mod tests {
     fn insufficient_evidence_or_cancellation_prevents_dispatch_or_handoff() {
         let stop = AtomicBool::new(false);
         let never_send = || -> Result<(), String> { panic!("unexpected input") };
-        assert!(verified(Effect::Document, &stop, |_| Ok(None), never_send).is_err());
+        assert!(verified(None, Effect::Document, &stop, |_| Ok(None), never_send).is_err());
         assert!(
             verified(
+                None,
                 Effect::Next,
                 &stop,
                 |_| Ok(Some(snapshot("a", 0, "one"))),
@@ -447,11 +534,12 @@ mod tests {
         );
         let mut wrong = [snapshot("abc", 0, "one"), snapshot("abc", 2, "three")].into_iter();
         assert_eq!(
-            verified(Effect::Next, &stop, |_| Ok(wrong.next()), || Ok(())).unwrap_err(),
+            verified(None, Effect::Next, &stop, |_| Ok(wrong.next()), || Ok(())).unwrap_err(),
             AFTER
         );
         let mut reads = 0;
         let status = verified(
+            None,
             Effect::Document,
             &stop,
             |_| {
@@ -468,6 +556,61 @@ mod tests {
     }
 
     #[test]
+    fn a_dependent_click_can_change_document_but_cannot_jump_to_another_tab() {
+        let origin = snapshot("abc", 1, "one").page();
+        let next = snapshot("bca", 0, "two").page();
+        let other = snapshot("abc", 2, "two").page();
+        assert_eq!(continued_page(origin, || next).unwrap(), next);
+        assert_eq!(continued_page(origin, || other).unwrap_err(), CHANGED);
+        assert!(continued_page(origin, || None).is_err());
+        assert_eq!(
+            continued_page(None, || panic!("non-browser")).unwrap(),
+            None
+        );
+        assert!(check_page(next, || origin).is_err());
+    }
+
+    #[test]
+    fn verified_destination_survives_until_dependent_dispatch() {
+        let stop = AtomicBool::new(false);
+        let mut transitions = [
+            snapshot("abc", 0, "one"),
+            snapshot("abc", 1, "two"),
+            snapshot("abc", 1, "two"),
+        ]
+        .into_iter();
+        let page = verified(
+            None,
+            Effect::Next,
+            &stop,
+            |_| Ok(transitions.next()),
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(Some(page), snapshot("abc", 1, "two").page());
+        for current in [snapshot("abc", 2, "two"), snapshot("abc", 1, "other")] {
+            let current = current.page();
+            assert_eq!(check_page(Some(page), || current).unwrap_err(), CHANGED);
+        }
+        assert!(check_page(Some(page), || None).is_err());
+        assert!(check_page(Some(page), || Some(page)).is_ok());
+        assert!(check_page(None, || panic!("unexpected page scan")).is_ok());
+        let mut sends = 0;
+        let change = verified(
+            Some(page),
+            Effect::Next,
+            &stop,
+            |_| Ok(Some(snapshot("abc", 0, "one"))),
+            || {
+                sends += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(change.unwrap_err(), CHANGED);
+        assert_eq!(sends, 0);
+    }
+
+    #[test]
     fn isolated_input_uses_only_the_executor_receipt() {
         let target = Target {
             window: 0,
@@ -476,12 +619,12 @@ mod tests {
         };
         let stop = AtomicBool::new(false);
         assert_eq!(
-            run(&target, "next_tab", None, &stop, || Ok(())).unwrap(),
-            "Shortcut sent."
+            run(&target, "next_tab", None, None, &stop, || Ok(())).unwrap(),
+            None
         );
         let dependent = Action::Click("Help".into());
         assert!(
-            run(&target, "find", Some(&dependent), &stop, || panic!(
+            run(&target, "find", Some(&dependent), None, &stop, || panic!(
                 "unexpected input"
             ))
             .is_err()
