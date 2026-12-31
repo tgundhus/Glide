@@ -321,6 +321,64 @@ mod tests {
     }
 
     #[test]
+    fn visual_followups_refresh_evidence_without_replaying_old_frames_or_links() {
+        let mut chat = Chat::default();
+        let target = game();
+        let stop = AtomicBool::new(false);
+        let turn = |text| Turn {
+            text,
+            target: &target,
+            identity: "cli",
+            image: true,
+            remember: true,
+            stop: &stop,
+        };
+        let first = "How do I finish this quest?";
+        let cited = "See https://example.org. Find the bridge.";
+        let shown = chat
+            .exchange(
+                turn(first),
+                || true,
+                || Ok(("Earlier window".into(), vec![1, 2, 3])),
+                |_| Ok(cited.into()),
+            )
+            .unwrap();
+        assert_eq!(shown, cited);
+        for follow in [
+            "What's next?",
+            "And now?",
+            "Hva nå?",
+            "Hva er neste steg?",
+            "Og nå?",
+        ] {
+            chat.exchange(
+                turn(follow),
+                || true,
+                || Ok(("New window frame".into(), vec![4, 5, 6])),
+                |messages| {
+                    assert_eq!(messages[1]["content"], first);
+                    assert!(
+                        messages[2]["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains("Find the bridge.")
+                    );
+                    let prompt = format!("{messages:?}");
+                    assert!(!prompt.contains("example.org"));
+                    assert!(!prompt.contains("Earlier window"));
+                    assert_eq!(prompt.matches("base64,").count(), 1);
+                    assert_eq!(
+                        messages.last().unwrap()["content"][1]["text"],
+                        "New window frame"
+                    );
+                    Ok("Keep going.".into())
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn approved_text_only_question_preserves_clarification_without_a_frame() {
         let mut chat = Chat::default();
         let target = game();
