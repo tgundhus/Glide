@@ -4,6 +4,7 @@ use crate::{questions, visual};
 use std::time::{Duration, Instant};
 use windows::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
 
+#[derive(Debug, PartialEq, Eq)]
 enum Fact {
     Clock,
     Date,
@@ -13,6 +14,14 @@ enum Fact {
 }
 
 fn request(phrase: &str) -> Option<(Fact, bool)> {
+    // Typed text and speech can use different apostrophes in the same question.
+    let normalized;
+    let phrase = if phrase.contains('’') {
+        normalized = phrase.replace('’', "'");
+        &normalized
+    } else {
+        phrase
+    };
     let words = phrase
         .strip_prefix("can you tell me ")
         .or_else(|| phrase.strip_prefix("could you tell me "))
@@ -24,13 +33,15 @@ fn request(phrase: &str) -> Option<(Fact, bool)> {
     Some(match words {
         "what time is it"
         | "what's the time"
-        | "what’s the time"
+        | "what time it is"
         | "what is the time"
         | "what time is it now"
         | "the time" => (Fact::Clock, false),
         "hva er klokken"
         | "hva er klokka"
         | "hva er klokka nå"
+        | "hva klokka er"
+        | "hva klokken er"
         | "hvor mye er klokken"
         | "hvor mye er klokka"
         | "hva er klokken nå"
@@ -39,7 +50,8 @@ fn request(phrase: &str) -> Option<(Fact, bool)> {
         | "what day is it today"
         | "what's today's date"
         | "what is today's date"
-        | "what’s today’s date"
+        | "what is the date"
+        | "what the date is"
         | "what date is it"
         | "what is the date today"
         | "what's the date"
@@ -48,6 +60,8 @@ fn request(phrase: &str) -> Option<(Fact, bool)> {
         | "hva er datoen i dag"
         | "hvilken dag er det"
         | "hvilken dag er det i dag"
+        | "hvilken dato er det"
+        | "hvilken dato det er"
         | "hvilken dato er det i dag"
         | "dagens dato" => (Fact::Date, true),
         "which app am i in"
@@ -67,7 +81,6 @@ fn request(phrase: &str) -> Option<(Fact, bool)> {
         | "what is the active app"
         | "what is the active application"
         | "what's the active application"
-        | "what’s the active app"
         | "what's the active app" => (Fact::App, false),
         "hvilken app bruker jeg"
         | "hvilken app jeg bruker"
@@ -78,6 +91,8 @@ fn request(phrase: &str) -> Option<(Fact, bool)> {
         | "hvilket program bruker jeg"
         | "hvilket program jeg bruker"
         | "hvilket program er aktivt"
+        | "hvilket program er i bruk"
+        | "hvilken app er i bruk"
         | "hvilken app er aktiv" => (Fact::App, true),
         "what version of this app am i using"
         | "which version of this app am i using"
@@ -314,6 +329,27 @@ fn app_name(apps: &catalog::Catalog, target: &catalog::Target, no: bool) -> Stri
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn everyday_local_questions_do_not_fall_through_to_a_provider() {
+        for (text, fact, norwegian) in [
+            ("what is the date", Fact::Date, false),
+            ("what's today’s date", Fact::Date, false),
+            ("can you tell me what time it is", Fact::Clock, false),
+            ("hvilken dato er det", Fact::Date, true),
+            ("kan du si meg hva klokken er", Fact::Clock, true),
+            ("hvilket program er i bruk", Fact::App, true),
+        ] {
+            assert_eq!(request(text), Some((fact, norwegian)), "{text}");
+        }
+        for text in [
+            "what is the date of my next appointment",
+            "hvilken dato er det i tokyo",
+            "hvilket program er i bruk og lukk det",
+        ] {
+            assert!(request(text).is_none(), "{text}");
+        }
+    }
 
     #[test]
     fn local_app_phrases_are_exact_and_leave_game_questions_to_chat() {
