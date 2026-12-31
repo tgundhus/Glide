@@ -449,13 +449,12 @@ impl Role {
             }
             DefaultApp::None => {}
         }
-        // The index removes ambiguous names. Without this check a second
-        // copy of one candidate would make a different app look unique.
-        if !catalog.duplicates.is_empty()
-            && self
-                .apps
-                .iter()
-                .any(|name| catalog.duplicates.contains(&name.to_lowercase()))
+        // A filtered or unreadable candidate cannot make another app unique.
+        if (!catalog.duplicates.is_empty() || !catalog.unavailable.is_empty())
+            && self.apps.iter().any(|name| {
+                let key = name.to_lowercase();
+                catalog.duplicates.contains(&key) || catalog.unavailable.contains(&key)
+            })
         {
             return None;
         }

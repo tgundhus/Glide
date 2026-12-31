@@ -277,7 +277,9 @@ fn unverified_default_does_not_make_the_only_other_browser_the_default() {
     let edge = desktop("Microsoft Edge", r"C:\Apps\msedge.exe");
     for handler in [Err(()), Ok(Some(r"C:\Other\firefox.exe".to_owned()))] {
         let catalog =
-            Catalog::index_snapshot(vec![edge.clone()], HashSet::new(), |_| handler.clone());
+            Catalog::index_snapshot(vec![edge.clone()], HashSet::new(), HashSet::new(), |_| {
+                handler.clone()
+            });
         assert!(catalog.resolve("my browser").is_none());
         assert!(catalog.resolve("nettleseren").is_none());
         assert!(
@@ -348,10 +350,55 @@ fn duplicate_aliases_and_role_candidates_do_not_disappear_into_fallbacks() {
     let catalog = Catalog::index_snapshot(
         vec![package("Microsoft Teams", TEAMS)],
         HashSet::from(["teams".into()]),
+        HashSet::new(),
         |_| Ok(None),
     );
     assert!(catalog.resolve("Teams").is_none());
     assert!(catalog.resolve("Microsoft Teams").is_some());
+}
+
+#[test]
+fn blocked_start_labels_cannot_redirect_aliases_or_make_other_apps_unique() {
+    let mut blocked = desktop("Chrome", r"C:\Apps\chrome.exe");
+    blocked.arguments = "--profile-directory=Work".into();
+    let chrome = desktop("Google Chrome", r"C:\Browser\chrome.exe");
+    let catalog = Catalog::index_snapshot(
+        vec![
+            blocked,
+            chrome.clone(),
+            package("Microsoft Teams", TEAMS),
+            desktop("Spotify", r"C:\Apps\spotify.exe"),
+        ],
+        HashSet::new(),
+        HashSet::from(["slack".into(), "music".into(), "calculator".into()]),
+        |_| Ok(None),
+    );
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    for request in [
+        "Open Chrome",
+        "Åpne nettleseren",
+        "Open a program to browse the web",
+        "Open chat",
+        "Åpne musikk",
+        "Open Calculator then open Chrome",
+    ] {
+        assert!(
+            crate::workflow::compile(request, &catalog, &prefs).is_none(),
+            "{request}"
+        );
+    }
+    assert!(
+        !catalog
+            .role_options
+            .iter()
+            .any(|(id, _)| matches!(id.as_str(), "browser" | "chat" | "music"))
+    );
+    assert!(catalog.resolve("Calculator").is_some());
+    assert_eq!(
+        catalog.resolve("Google Chrome").unwrap().installed_entry(),
+        Some(&chrome)
+    );
+    assert_eq!(catalog.resolve("Teams").unwrap().name, "Microsoft Teams");
 }
 
 #[test]

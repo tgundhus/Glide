@@ -146,9 +146,12 @@ pub fn load() -> Option<Catalog> {
             unavailable.insert(name);
         }
     }
-    let mut catalog = Catalog::index_snapshot(entries, duplicates, roles::default_handler);
-    catalog.unavailable.extend(unavailable);
-    Some(catalog)
+    Some(Catalog::index_snapshot(
+        entries,
+        duplicates,
+        unavailable,
+        roles::default_handler,
+    ))
 }
 
 pub fn favorite(path: &str) -> Result<Value, String> {
@@ -203,12 +206,15 @@ impl Catalog {
     }
 
     fn index(entries: Vec<Entry>, handler: impl Fn(&str) -> Option<String>) -> Self {
-        Self::index_snapshot(entries, HashSet::new(), |key| Ok(handler(key)))
+        Self::index_snapshot(entries, HashSet::new(), HashSet::new(), |key| {
+            Ok(handler(key))
+        })
     }
 
     fn index_snapshot(
         entries: Vec<Entry>,
         mut duplicates: HashSet<String>,
+        mut unavailable: HashSet<String>,
         handler: impl Fn(&str) -> Result<Option<String>, ()>,
     ) -> Self {
         let mut apps = HashMap::new();
@@ -218,7 +224,6 @@ impl Catalog {
                 duplicates.insert(key);
             }
         }
-        let mut unavailable = HashSet::new();
         apps.retain(|key, entry| {
             if duplicates.contains(key) {
                 return false;
@@ -274,6 +279,9 @@ impl Catalog {
 
     fn conflicts(&self, key: &str, resolved: &App) -> bool {
         self.duplicates.contains(key)
+            || (self.unavailable.contains(key)
+                && !(matches!(resolved.source, Source::Builtin(_))
+                    && resolved.name.eq_ignore_ascii_case(key)))
             || self.duplicate_favorites.contains(key)
             || self.favorites.contains_key(key)
             || self
@@ -477,10 +485,12 @@ impl Catalog {
             .then(|| resolved.clone());
         }
         let alias = alias(&query);
-        // A duplicate Start name is ambiguous, not missing. Do not silently
-        // substitute a similarly named shortcut, package or user favorite.
+        // A blocked or duplicate Start label must not silently resolve to
+        // a different shortcut, package or user favorite.
         if self.duplicates.contains(&query)
             || self.duplicates.contains(alias)
+            || self.unavailable.contains(&query)
+            || self.unavailable.contains(alias)
             || self.duplicate_favorites.contains(&query)
             || self.duplicate_favorites.contains(alias)
         {
