@@ -276,6 +276,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spelled_operands_disambiguate_grouped_amounts_without_confusing_prepositions() {
+        for mixed in [
+            "Calculate 1,200 + fem",
+            "Regn ut 1,200 + five",
+            "Compute 1,200 + to",
+        ] {
+            assert!(request(mixed).is_none(), "{mixed}");
+        }
+        assert_eq!(
+            request("Calculate add 1,200 to five").unwrap().keys(),
+            "1200+5="
+        );
+        assert_eq!(request("Regn ut 1,200 + to").unwrap().keys(), "1.2+2=");
+        for (query, expected) in [
+            ("1,200 minus five", "1200 − 5 = 1195"),
+            ("1,200 minus fem", "1.2 − 5 = -3.8"),
+        ] {
+            assert_eq!(
+                crate::plan::parse(query),
+                Some(vec![crate::plan::Step::Answer(expected.into())])
+            );
+        }
+        assert!(crate::plan::parse("1,200 minus 5").is_none());
+    }
+
+    #[test]
     fn grouped_amounts_keep_the_same_magnitude_in_local_answers_and_calculator_keys() {
         for (spoken, question, keys, answer) in [
             (

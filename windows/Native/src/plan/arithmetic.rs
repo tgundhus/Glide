@@ -2,36 +2,45 @@
 //! Calculator stay with the route that verifies the application's display.
 use super::{LazyLock, Regex};
 
+// Keep the number and its language together. In "add 1,200 to five"
+// the preposition is English, while "to" as an operand means two.
+fn named_number(text: &str) -> Option<(i128, bool)> {
+    const NAMES: &[(&str, &str, i128)] = &[
+        ("zero", "null", 0),
+        ("one", "en", 1),
+        ("two", "to", 2),
+        ("three", "tre", 3),
+        ("four", "fire", 4),
+        ("five", "fem", 5),
+        ("six", "seks", 6),
+        ("seven", "sju", 7),
+        ("seven", "syv", 7),
+        ("eight", "åtte", 8),
+        ("nine", "ni", 9),
+        ("ten", "ti", 10),
+        ("eleven", "elleve", 11),
+        ("twelve", "tolv", 12),
+        ("twenty", "tjue", 20),
+        ("fifty", "femti", 50),
+        ("hundred", "hundre", 100),
+    ];
+    NAMES
+        .iter()
+        .find_map(|&(en, no, value)| (text == en || text == no).then_some((value, text == en)))
+}
+
 fn number(text: &str) -> Option<(i128, i128)> {
-    let named = match text {
-        "zero" | "null" => 0,
-        "one" | "en" => 1,
-        "two" | "to" => 2,
-        "three" | "tre" => 3,
-        "four" | "fire" => 4,
-        "five" | "fem" => 5,
-        "six" | "seks" => 6,
-        "seven" | "sju" | "syv" => 7,
-        "eight" | "åtte" => 8,
-        "nine" | "ni" => 9,
-        "ten" | "ti" => 10,
-        "eleven" | "elleve" => 11,
-        "twelve" | "tolv" => 12,
-        "twenty" | "tjue" => 20,
-        "fifty" | "femti" => 50,
-        "hundred" | "hundre" => 100,
-        _ => {
-            if !re!(r"^[0-9]{1,12}(?:[.,][0-9]{1,6})?$").is_match(text) {
-                return None;
-            }
-            let places = text
-                .split_once(['.', ','])
-                .map_or(0, |(_, fraction)| fraction.len());
-            let value = text.replace(['.', ','], "").parse().ok()?;
-            return Some((value, 10_i128.pow(places as u32)));
-        }
-    };
-    Some((named, 1))
+    if !text.as_bytes().first()?.is_ascii_digit() {
+        return Some((named_number(text)?.0, 1));
+    }
+    if !re!(r"^[0-9]{1,12}(?:[.,][0-9]{1,6})?$").is_match(text) {
+        return None;
+    }
+    let places = text
+        .split_once(['.', ','])
+        .map_or(0, |(_, fraction)| fraction.len());
+    let value = text.replace(['.', ','], "").parse().ok()?;
+    Some((value, 10_i128.pow(places as u32)))
 }
 
 // “1,200” can mean 1200 in English or 1.2 in Norwegian. Require language
@@ -47,10 +56,13 @@ fn operands(
     };
     if grouped(left) || grouped(right) {
         let words = [lead.unwrap_or_default(), expression];
-        let english = words.iter().any(|s| re!(
+        let language = named_number(left)
+            .or_else(|| named_number(right))
+            .map(|(_, english)| english);
+        let english = language == Some(true) || words.iter().any(|s| re!(
             r"\b(?:calculator|calculate|compute|work out|what|whats|how|plus|times|by|of|add|sum|subtract|multiply|divide)\b"
         ).is_match(s));
-        let norwegian = words.iter().any(|s| re!(
+        let norwegian = language == Some(false) || words.iter().any(|s| re!(
             r"\b(?:kalkulator(?:en)?|regne? ut|beregn|kalkuler|hva|hvor|pluss|ganger?|delt|dividert|av|legg|trekk|gang|del)\b"
         ).is_match(s));
         if english == norwegian {
