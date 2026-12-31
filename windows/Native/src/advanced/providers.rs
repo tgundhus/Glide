@@ -284,38 +284,24 @@ impl Panel<'_> {
                 Ok(jobs::Event::Text(client::readiness(&selected, cancel)))
             });
         } else if explicit && source == Source::Server {
-            let endpoint = self.text(LOCAL_URL);
-            let profile = json!({"Client":"server","LocalEndpoint":&endpoint,"LocalModel":"check"});
-            if provider::label(&profile).is_none() {
+            let Some((port, addresses)) = provider::local_probe(&self.text(LOCAL_URL)) else {
                 self.note("Use a localhost /v1/chat/completions URL.");
                 return;
-            }
-            let Some((scheme, rest)) = endpoint.split_once("://") else {
-                return;
             };
-            let host = rest.split('/').next().unwrap_or_default();
-            let ipv6 = host.starts_with('[');
-            let port = host
-                .rsplit_once(':')
-                .and_then(|(_, port)| port.parse::<u16>().ok())
-                .unwrap_or(if scheme == "https" { 443 } else { 80 });
-            self.start_job(None, "Checking local server…", move |_, _| {
-                use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
-                let ip = if ipv6 {
-                    IpAddr::V6(Ipv6Addr::LOCALHOST)
-                } else {
-                    IpAddr::V4(Ipv4Addr::LOCALHOST)
-                };
-                TcpStream::connect_timeout(
-                    &(ip, port).into(),
-                    std::time::Duration::from_millis(800),
-                )
-                .map(|_| {
-                    jobs::Event::Text(format!(
-                        "Port {port} is open. Check the model ID in your server."
-                    ))
-                })
-                .map_err(|_| format!("No local server answered on port {port}."))
+            self.start_job(None, "Checking local server…", move |cancel, _| {
+                use std::{net::TcpStream, time::Duration};
+                let timeout = Duration::from_millis(800) / addresses.len() as u32;
+                for &ip in addresses {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Check stopped.".into());
+                    }
+                    if TcpStream::connect_timeout(&(ip, port).into(), timeout).is_ok() {
+                        return Ok(jobs::Event::Text(format!(
+                            "Port {port} is open. Check the model ID in your server."
+                        )));
+                    }
+                }
+                Err(format!("No local server answered on port {port}."))
             });
         }
     }

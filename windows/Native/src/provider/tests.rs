@@ -32,6 +32,25 @@ fn visual() -> [Value; 2] {
 }
 
 #[test]
+fn localhost_probes_both_families_without_redirecting_literal_addresses() {
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    for (url, port, expected) in [
+        ("https://LOCALHOST", 443, vec![v4, v6]),
+        ("http://localhost:1234", 1234, vec![v4, v6]),
+        ("http://127.0.0.1", 80, vec![v4]),
+        ("http://[::1]:11434", 11434, vec![v6]),
+    ] {
+        assert_eq!(
+            local_probe(&format!("{url}/v1/chat/completions")),
+            Some((port, expected.as_slice()))
+        );
+    }
+    assert!(local_probe("https://worker.example/v1/chat/completions").is_none());
+    assert!(local_probe("http://localhost:0/v1/chat/completions").is_none());
+}
+
+#[test]
 fn selected_server_never_falls_back_to_a_saved_gateway() {
     let mut p = profile(11434);
     assert_eq!(label(&p).as_deref(), Some("Ollama"));
