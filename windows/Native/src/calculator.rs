@@ -276,6 +276,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grouped_amounts_require_the_connectors_and_percent_units_to_agree() {
+        for (lead, expression) in [
+            ("Calculate", "Add 1,200 og 5"),
+            ("Regn ut", "Trekk 5 from 1,200"),
+            ("Regn ut", "Legg sammen to to 1,200"),
+            ("Calculate", "Divide 1,200 på 5"),
+            ("Regn ut", "Gang 1,200 with 5"),
+            ("Calculate", "What is 5 prosent of 1,200?"),
+            ("Regn ut", "Hva er 5 percent av 1,200?"),
+            ("Regn ut", "Hva er 5 per cent av 1,200?"),
+        ] {
+            assert!(crate::plan::parse(expression).is_none(), "{expression}");
+            assert!(
+                request(&format!("{lead} {expression}")).is_none(),
+                "{expression}"
+            );
+        }
+        for (lead, expression, keys) in [
+            ("Calculate", "Add 1,200 to five", "1200+5="),
+            ("Regn ut", "Legg sammen 1,200 og to", "1.2+2="),
+            ("Regn ut", "5 prosent av 1,200", "1.2*0.05="),
+            ("Calculate", "5 per cent of 1,200", "1200*0.05="),
+            ("Calculate", "Add 12 og 5", "12+5="),
+        ] {
+            let calculation = request(&format!("{lead} {expression}")).unwrap();
+            assert_eq!(calculation.keys(), keys, "{expression}");
+            assert_eq!(
+                crate::plan::parse(expression),
+                Some(vec![crate::plan::Step::Answer(calculation.to_string())]),
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
     fn spelled_operands_disambiguate_grouped_amounts_without_confusing_prepositions() {
         for mixed in [
             "Calculate 1,200 + fem",

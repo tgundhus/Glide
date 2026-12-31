@@ -45,25 +45,21 @@ fn number(text: &str) -> Option<(i128, i128)> {
 
 // “1,200” can mean 1200 in English or 1.2 in Norwegian. Require language
 // evidence from the complete request before accepting a grouped amount.
-fn operands(
-    left: &str,
-    right: &str,
-    lead: Option<&str>,
-    expression: &str,
-) -> Option<[(i128, i128); 2]> {
+fn operands(left: &str, right: &str, cues: &[&str]) -> Option<[(i128, i128); 2]> {
     let grouped = |s: &str| {
         s.contains(',') && re!(r"^[1-9][0-9]{0,2}(?:,[0-9]{3})+(?:\.[0-9]{1,6})?$").is_match(s)
     };
     if grouped(left) || grouped(right) {
-        let words = [lead.unwrap_or_default(), expression];
+        // Scan only the non-operand parts so "to" as a number cannot
+        // be mistaken for the English connector in "add ... to ...".
         let language = named_number(left)
             .or_else(|| named_number(right))
             .map(|(_, english)| english);
-        let english = language == Some(true) || words.iter().any(|s| re!(
-            r"\b(?:calculator|calculate|compute|work out|what|whats|how|plus|times|by|of|add|sum|subtract|multiply|divide)\b"
+        let english = language == Some(true) || cues.iter().any(|s| re!(
+            r"\b(?:calculator|calculate|compute|work out|what|whats|how|plus|times|by|of|per ?cent|add|sum|subtract|multiply|divide|and|to|from|with)\b"
         ).is_match(s));
-        let norwegian = language == Some(false) || words.iter().any(|s| re!(
-            r"\b(?:kalkulator(?:en)?|regne? ut|beregn|kalkuler|hva|hvor|pluss|ganger?|delt|dividert|av|legg|trekk|gang|del)\b"
+        let norwegian = language == Some(false) || cues.iter().any(|s| re!(
+            r"\b(?:kalkulator(?:en)?|regne? ut|beregn|kalkuler|hva|hvor|pluss|ganger?|delt|dividert|av|prosent|legg|trekk|gang|del|og|fra|med|på)\b"
         ).is_match(s));
         if english == norwegian {
             return None;
@@ -158,7 +154,8 @@ pub(crate) fn calculate(text: &str, lead: Option<&str>) -> Option<Calculation> {
         if lead.is_none() && ask.is_empty() && matches!(&m[2], "-" | "/" | "x") {
             return None;
         }
-        let [left, right] = operands(&m[1], &m[3], lead, &lower)?;
+        let cues = [lead.unwrap_or_default(), ask.as_str(), &m[2]];
+        let [left, right] = operands(&m[1], &m[3], &cues)?;
         match &m[2] {
             "plus" | "+" | "pluss" => (left, '+', right),
             "minus" | "-" | "−" => (left, '-', right),
@@ -170,7 +167,8 @@ pub(crate) fn calculate(text: &str, lead: Option<&str>) -> Option<Calculation> {
         let m = re!(
             r"^(add|sum|subtract|multiply|divide|legg sammen|trekk|gang|del) ([a-zå]+|[0-9.,]+) (and|to|plus|from|by|with|og|fra|med|på) ([a-zå]+|[0-9.,]+)$"
         ).captures(body)?;
-        let [left, right] = operands(&m[2], &m[4], lead, &lower)?;
+        let cues = [lead.unwrap_or_default(), ask.as_str(), &m[1], &m[3]];
+        let [left, right] = operands(&m[2], &m[4], &cues)?;
         match (&m[1], &m[3]) {
             ("add" | "sum" | "legg sammen", "and" | "to" | "plus" | "og") => (left, '+', right),
             ("subtract" | "trekk", "from" | "fra") => (right, '-', left),
