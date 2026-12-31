@@ -1,7 +1,7 @@
 //! Recognition only. Never bind an app, person, or external action from history.
 use super::{
     Arc, CACHE, GENERATION, Item, Memory, Ordering, Profile, Rules, Session, catalog, people,
-    stamp, store,
+    refresh, stamp, store,
 };
 
 #[derive(Clone)]
@@ -23,35 +23,50 @@ impl Memory {
             version: GENERATION.load(Ordering::Acquire),
             profile_key: profile.key(),
         };
-        // Warm encrypted history alongside capture. Never wait for this read
-        // on the recording thread or hold the cache lock while doing I/O.
-        if let Ok(cache) = CACHE.try_lock()
-            && [false, true]
-                .into_iter()
-                .any(|apps| self.rules.allowed(apps) && cache[usize::from(apps)].is_none())
+        // Do not wait for a read on the recording thread. Plan only the
+        // opted-in categories that need loading or retention cleanup.
+        let now = stamp::now();
+        let pending = CACHE.try_lock().map(|cache| {
+            [false, true].map(|apps| {
+                self.rules.allowed(apps) && needs_refresh(&cache[usize::from(apps)], now)
+            })
+        });
+        if let Ok(pending) = pending
+            && pending.contains(&true)
         {
             let warm = context.clone();
             let _ = std::thread::Builder::new()
                 .name("Glide vocabulary".into())
                 .spawn(move || {
-                    for apps in [false, true] {
-                        if warm.rules.allowed(apps)
+                    for (slot, needed) in pending.into_iter().enumerate() {
+                        let apps = slot == 1;
+                        if needed
                             && warm.current()
-                            && let Ok(mut items) = store::read(apps)
+                            && let Ok(items) = store::read(apps)
+                            && warm.current()
+                            && let Ok(mut cache) = CACHE.lock()
+                            && warm.version == GENERATION.load(Ordering::Acquire)
                         {
-                            items.sort_by_key(|i| std::cmp::Reverse(i.seen));
-                            if warm.current()
-                                && let Ok(mut cache) = CACHE.lock()
-                                && warm.version == GENERATION.load(Ordering::Acquire)
-                            {
-                                cache[usize::from(apps)].get_or_insert(items);
-                            }
+                            let _ = refresh(
+                                &mut cache[slot],
+                                stamp::now(),
+                                || Ok(items),
+                                |list| store::write(apps, list, || warm.current()),
+                            );
                         }
                     }
                 });
         }
         Some(context)
     }
+}
+
+fn needs_refresh(slot: &Option<Vec<Item>>, now: u64) -> bool {
+    // Every snapshot is sorted newest first. A clock rollback invalidates
+    // the head, and ordinary expiry starts at the tail.
+    slot.as_ref().is_none_or(|items| {
+        items.first().is_some_and(|i| !i.fresh(now)) || items.last().is_some_and(|i| !i.fresh(now))
+    })
 }
 
 impl SpeechContext {
@@ -160,6 +175,45 @@ fn ranked(
 mod tests {
     use super::*;
     use crate::memory::{DAY, LIFETIME};
+
+    #[test]
+    fn warmed_history_expires_old_rows_without_replacing_a_new_observation() {
+        let now = 40 * DAY;
+        let old = || Item::new("app", "", "Old", now - LIFETIME);
+        let future = || Item::new("app", "", "Future", now + 1);
+        let new = || Item::new("app", "", "Current", now);
+        let mut cache = None;
+        assert!(needs_refresh(&cache, now));
+        let mut writes = 0;
+        let snapshot = refresh(
+            &mut cache,
+            now,
+            || Ok(vec![old(), new(), future()]),
+            |items| {
+                writes += 1;
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].name, "Current");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(writes, 1);
+        assert!(!needs_refresh(&cache, now));
+        assert!(needs_refresh(&cache, now + LIFETIME));
+        assert!(needs_refresh(&cache, now - 1));
+
+        let kept = refresh(
+            &mut cache,
+            now,
+            || panic!("stale read"),
+            |_| panic!("overwrite"),
+        )
+        .unwrap();
+        assert_eq!(kept[0].name, "Current");
+        assert!(refresh(&mut cache, now + LIFETIME, || panic!("cached"), |_| Err(())).is_err());
+        assert!(cache.is_none());
+    }
 
     #[test]
     fn spelling_candidates_require_live_scope_freshness_and_supported_names() {
