@@ -85,7 +85,7 @@ pub struct Assistant {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     Starting,
-    Recording,
+    Recording(&'static str),
     Saving { text: bool },
     Queued,
     Transcribing,
@@ -95,7 +95,7 @@ enum Phase {
 
 impl Phase {
     fn owns_capture(self) -> bool {
-        matches!(self, Self::Starting | Self::Recording)
+        matches!(self, Self::Starting | Self::Recording(_))
     }
 
     fn pending_text(self) -> bool {
@@ -204,11 +204,11 @@ pub fn matches(text: &str) -> bool {
 }
 
 impl Assistant {
-    fn recording(&self) -> Option<&Job> {
-        self.jobs
-            .iter()
-            .map(Arc::as_ref)
-            .find(|j| j.phase() == Phase::Recording)
+    fn recording(&self) -> Option<(&Job, &'static str)> {
+        self.jobs.iter().find_map(|job| match job.phase() {
+            Phase::Recording(app) => Some((job.as_ref(), app)),
+            _ => None,
+        })
     }
 
     pub fn active(&self) -> bool {
@@ -247,6 +247,7 @@ impl Assistant {
 
     fn status(&self) -> Option<String> {
         self.recording()
+            .map(|(job, _)| job)
             .or_else(|| {
                 self.jobs
                     .iter()
@@ -276,16 +277,34 @@ impl Assistant {
                 "Ingen møteopptak pågår.",
             )
         };
-        Some(match action {
-            Action::Stop => Ok(if let Some(job) = self.recording() {
-                job.stop.store(true, Ordering::Release);
+        let still_recording = |app: &str| {
+            format!(
+                "{app} {}",
                 tr(
                     no,
-                    "Stopping and saving locally…",
-                    "Stopper og lagrer lokalt…",
+                    "is still recording. Say “Stop recording” to stop it.",
+                    "tas fortsatt opp. Si «Stopp opptaket» for å avslutte.",
                 )
-            } else {
-                none()
+            )
+        };
+        Some(match action {
+            Action::Stop(scope) => Ok(match self.recording() {
+                None => none(),
+                Some((_, app))
+                    if scope
+                        .as_deref()
+                        .is_some_and(|s| !app.eq_ignore_ascii_case(s)) =>
+                {
+                    still_recording(app)
+                }
+                Some((job, _)) => {
+                    job.stop.store(true, Ordering::Release);
+                    tr(
+                        no,
+                        "Stopping and saving locally…",
+                        "Stopper og lagrer lokalt…",
+                    )
+                }
             }),
             Action::Status => Ok(self.status().unwrap_or_else(none)),
             Action::CancelText => Ok(if self.jobs.iter().any(|job| job.cancel_transcription()) {
@@ -297,11 +316,14 @@ impl Assistant {
                     "Ingen transkribering pågår.",
                 )
             }),
-            Action::Help => Ok(tr(
-                no,
-                "Say “Record my meeting” or “Stop recording”.",
-                "Si «Ta opp møtet» eller «Stopp opptaket».",
-            )),
+            Action::Help => Ok(match self.recording() {
+                Some((_, app)) => still_recording(app),
+                None => tr(
+                    no,
+                    "Say “Record my meeting” or “Stop recording”.",
+                    "Si «Ta opp møtet» eller «Stopp opptaket».",
+                ),
+            }),
             Action::Start(app) => self.start(app, origin, dir, prefs, stop, no),
         })
     }
@@ -410,8 +432,10 @@ impl Assistant {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !is_set(stop) && Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(()) => return Ok(job.message()),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                // Esc can arrive while the ready notification is in flight.
+                // Do not detach a new recording after the user cancelled it.
+                Ok(()) if !is_set(stop) && Instant::now() < deadline => return Ok(job.message()),
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
             }
         }
@@ -536,7 +560,7 @@ fn record(
     let started = streams.start(&job.stop)?;
     panel.started(started);
     job.update(
-        Phase::Recording,
+        Phase::Recording(app),
         format!("{} {app}", if no { "Tar opp" } else { "Recording" }),
     );
     ready.send(()).map_err(|_| ())?;
@@ -735,6 +759,54 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_between_start_and_ready_does_not_leave_capture_running() {
+        let mut assistant = Assistant::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let result = assistant.launch(false, false, &cancel, move |job, _, ready| {
+            job.update(Phase::Recording("Teams"), "Recording".into());
+            signal.store(true, Ordering::Release);
+            let _ = ready.send(());
+            Ok(())
+        });
+        assert_eq!(result, Err("Recording cancelled.".into()));
+        assert!(is_set(&assistant.jobs[0].stop));
+        assert!(is_set(&assistant.jobs[0].quit));
+    }
+
+    #[test]
+    fn scoped_stop_checks_the_bound_app_even_after_a_foreground_switch() {
+        let job = Arc::new(Job::new(false, false));
+        job.update(Phase::Recording("Teams"), String::new());
+        let mut assistant = Assistant {
+            jobs: vec![job.clone()],
+        };
+        let prefs = Prefs::from_settings(Some(&serde_json::json!({})));
+        let mut ask = |text: &str| {
+            assistant
+                .handle(text, (0, 0), Path::new(""), &prefs, &AtomicBool::new(false))
+                .unwrap()
+                .unwrap()
+        };
+        assert!(ask("Stop recording on Slack").contains("Teams"));
+        assert!(
+            ask("Stop the recording of my Teams meeting in Zoom")
+                .contains("Teams is still recording")
+        );
+        assert!(
+            ask("Don't stop the recording of my Teams meeting")
+                .contains("Teams is still recording")
+        );
+        assert!(ask("Ikke stopp opptaket av Teams").contains("Teams tas fortsatt opp"));
+        assert!(ask("Stop the other recording").contains("Teams is still recording"));
+        assert!(!is_set(&job.stop));
+        assert!(ask("Stopp Teams-opptaket").contains("Stopper"));
+        assert!(is_set(&job.stop));
+        assert!(!is_set(&job.cancel_text));
+        drop(Done(job));
+    }
+
+    #[test]
     fn two_calls_have_distinct_stops_while_the_first_awaits_review() {
         let mut assistant = Assistant::default();
         let cancel = AtomicBool::new(false);
@@ -742,7 +814,7 @@ mod tests {
         assistant
             .launch(false, false, &cancel, move |job, prior, ready| {
                 assert!(prior.is_empty());
-                job.update(Phase::Recording, "Recording A".into());
+                job.update(Phase::Recording("Teams"), "Recording A".into());
                 job.stop.store(true, Ordering::Release);
                 job.update(Phase::Reviewing, "Review A".into());
                 ready.send(()).unwrap();
@@ -759,7 +831,7 @@ mod tests {
                 assert_eq!(earlier.len(), 1);
                 assert!(job.wait_behind(earlier, Phase::pending_text, &job.cancel_text));
                 indicator.send(job.stop.clone()).unwrap();
-                job.update(Phase::Recording, "Recording B".into());
+                job.update(Phase::Recording("Slack"), "Recording B".into());
                 ready.send(()).unwrap();
                 let _ = finish.recv_timeout(Duration::from_secs(5));
                 Ok(())
@@ -858,7 +930,7 @@ mod tests {
         let mut assistant = Assistant {
             jobs: vec![job.clone()],
         };
-        job.update(Phase::Recording, String::new());
+        job.update(Phase::Recording("Teams"), String::new());
         assistant.anonymous();
         assert!(assistant.active());
         assert!(is_set(&job.anonymous));

@@ -200,12 +200,12 @@ impl Tracks {
         Ok(Self { input, writer })
     }
 
-    pub(super) fn packet(&self, mic: bool, position: i64, bytes: &[u8]) -> Result<(), ()> {
+    pub(super) fn packet(&self, mic: bool, position: i64, bytes: Vec<u8>) -> Result<(), ()> {
         if bytes.is_empty() || bytes.len() > SILENCE.len() || !bytes.len().is_multiple_of(2) {
             return Err(());
         }
         self.input
-            .try_send(Packet::Audio(mic, position, bytes.to_vec()))
+            .try_send(Packet::Audio(mic, position, bytes))
             .map_err(|_| ())
     }
 

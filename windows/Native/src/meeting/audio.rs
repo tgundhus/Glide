@@ -153,6 +153,8 @@ impl Stream {
 
     fn drain(&self, clock: &Clock, mic: bool, tracks: &Tracks) -> Result<bool, ()> {
         let mut received = false;
+        let mut unstamped = Vec::new();
+        let send = |at, bytes| tracks.packet(mic, at, bytes);
         // Bound each pass so one source cannot starve stop checks or the other source.
         for _ in 0..64 {
             let mut ptr = std::ptr::null_mut();
@@ -181,13 +183,21 @@ impl Stream {
                     // SAFETY: This is a non-silent locked mono 16-bit packet of the stated frame count.
                     unsafe { std::slice::from_raw_parts(ptr, length) }
                 };
-                let position = position(clock.origin, clock.now()?, stamp, flags, frames);
-                tracks.packet(mic, position, bytes)
+                Ok(bytes.to_vec())
             })();
-            // SAFETY: End the current lock even if validation or enqueue failed.
+            // SAFETY: Release the packet before timestamp handling or enqueue.
             unsafe { self.capture.ReleaseBuffer(frames) }.map_err(|_| ())?;
-            result?;
+            let bytes = result?;
+            if let Some(at) = position(clock.origin, clock.now()?, stamp, flags) {
+                backfill(&mut unstamped, at, send)?;
+                send(at, bytes)?;
+            } else {
+                unstamped.push(bytes);
+            }
             received = true;
+        }
+        if !unstamped.is_empty() {
+            backfill(&mut unstamped, (clock.now()? - clock.origin) / TICKS, send)?;
         }
         Ok(received)
     }
@@ -284,33 +294,81 @@ impl Clock {
 }
 
 // WASAPI stamps each packet's first frame in 100 ns units of the performance counter.
-fn position(origin: i64, now: i64, stamp: u64, flags: u32, frames: u32) -> i64 {
-    const TICKS: i64 = 10_000_000 / RATE;
+const TICKS: i64 = 10_000_000 / RATE;
+
+fn position(origin: i64, now: i64, stamp: u64, flags: u32) -> Option<i64> {
     let stamp = stamp as i64;
-    let first = if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0
+    if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0
         || stamp <= 0
         || stamp > now
         || stamp < now - 20_000_000
     {
-        now - frames as i64 * TICKS
+        None
     } else {
-        stamp
-    };
-    (first - origin) / TICKS
+        Some((stamp - origin) / TICKS)
+    }
+}
+
+// A single drain can receive several packets at the same instant. Place a
+// consecutive run of missing timestamps immediately before the next reliable
+// packet, or before arrival at the end of this drain. Dating each packet by
+// arrival alone would make the WAV writer discard later packets as overlaps.
+fn backfill(
+    packets: &mut Vec<Vec<u8>>,
+    end: i64,
+    mut send: impl FnMut(i64, Vec<u8>) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let mut at = end - packets.iter().map(|p| (p.len() / 2) as i64).sum::<i64>();
+    for bytes in packets.drain(..) {
+        let frames = (bytes.len() / 2) as i64;
+        send(at, bytes)?;
+        at += frames;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn aligns_packets_and_uses_arrival_for_faulty_timestamps() {
+    fn aligns_packets_and_marks_faulty_timestamps_for_backfill() {
         let origin = 50_000_000;
         let now = origin + 1_000_000;
-        assert_eq!(position(origin, now, origin as u64 + 625, 0, 160), 1);
-        assert_eq!(position(origin, now, origin as u64 - 625, 0, 160), -1);
+        assert_eq!(position(origin, now, origin as u64 + 625, 0), Some(1));
+        assert_eq!(position(origin, now, origin as u64 - 625, 0), Some(-1));
         for stamp in [0, 1, now as u64 + 1, u64::MAX] {
-            assert_eq!(position(origin, now, stamp, 0, 160), 1440);
+            assert_eq!(position(origin, now, stamp, 0), None);
         }
-        assert_eq!(position(origin, now, origin as u64, 4, 160), 1440);
+        assert_eq!(position(origin, now, origin as u64, 4), None);
+    }
+
+    #[test]
+    fn unstamped_backlog_preserves_every_frame_in_capture_order() {
+        let mut pending = vec![
+            vec![1; 320],
+            vec![2; 160],
+            vec![3; 320],
+            vec![4; 480],
+            vec![5; 320],
+        ];
+        let mut sent = Vec::new();
+        backfill(&mut pending, 1600, |at, bytes| {
+            sent.push((at, bytes.len() / 2, bytes[0]));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            sent,
+            [
+                (800, 160, 1),
+                (960, 80, 2),
+                (1040, 160, 3),
+                (1200, 240, 4),
+                (1440, 160, 5),
+            ]
+        );
+        assert!(pending.is_empty());
+        pending.push(vec![6; 320]);
+        assert!(backfill(&mut pending, 1760, |_, _| Err(())).is_err());
     }
 }

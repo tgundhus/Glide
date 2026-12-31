@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 #[derive(Debug, PartialEq)]
 pub(super) enum Action {
     Start(Option<String>),
-    Stop,
+    Stop(Option<String>),
     Status,
     CancelText,
     Help,
@@ -30,11 +30,18 @@ pub(super) fn parse(text: &str) -> Option<(Action, bool)> {
         .unwrap()
     });
     static STOP: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"^(?:stop (?:the |my |this )?(?:(?:meeting|call|huddle) )?recording(?: (?:this |the |my )?(?:meeting|call|huddle))?",
-            r"|(?:stopp|avslutt)e? (?:møte)?opptak(?:et)?(?: av (?:møtet|samtalen))?",
-            r"|(?:stoppe? å|slutte? å|slutte? med å) ta opp(?: møtet| samtalen)?)$",
-        )).unwrap()
+        // Capture only app qualifiers. Conflicting qualifiers must not stop
+        // whichever call happens to own the microphone.
+        let app = "(teams|zoom|slack|discord|webex)";
+        Regex::new(&format!(concat!(
+            r"^(?:stop (?:the |my |this |our )?(?:{app} )?(?:(?:meeting|call|huddle) )?recording",
+            r"(?: (?:of )?(?:this |the |my |our )?(?:(?:current|ongoing) )?(?:{app} )?(?:meeting|call|huddle))?",
+            r"|(?:stopp|avslutt)e? (?:{app}[- ])?(?:møte)?opptak(?:et)?",
+            r"(?: (?:av |i |på )?(?:(?:dette|denne|mitt|min|vårt|vår) )?(?:{app}[- ])?(?:møte(?:t)?|samtale(?:n)?)(?: mitt| min| vårt)?)?",
+            r"|(?:stoppe? å|slutte? å|slutte? med å) ta opp",
+            r"(?: (?:(?:dette|denne|mitt|min|vårt|vår) )?(?:{app}[- ])?(?:møte(?:t)?|samtale(?:n)?)(?: mitt| min| vårt)?)?)",
+            r"(?: (?:(?:on|in|på|i|av|of) )?{app})?$",
+        ), app = app)).unwrap()
     });
     static STATUS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:(?:are you|is glide) (?:still )?recording(?: (?:my |the |this )?(?:meeting|call))?|tar (?:du|glide) (?:fortsatt )?opp(?: møtet| samtalen)?(?: fortsatt)?|opptaksstatus|recording status)$").unwrap()
@@ -51,6 +58,7 @@ pub(super) fn parse(text: &str) -> Option<(Action, bool)> {
         Regex::new(concat!(
             r"^(?:do |don't |don’t |do not |ikke )?(?:starte? |stop |stoppe? |avslutte? )?",
             r"(?:record(?:ing)?|transcri\w*|ta opp|(?:møte)?opptak\w*|transkri\w*)\b",
+            r"|^(?:do not |don't |don’t |ikke )?(?:stop|stoppe?|avslutte?|slutte?)\b.*\b(?:recording|(?:møte)?opptak\w*|ta opp)\b",
             r"|^(?:(?:show|open|summari[sz]e|read|vis|åpne|oppsummer|les)\b.*\b",
             r"|(?:send|share|del) (?:the |my |this )?(?:meeting |call |huddle )?)",
             r"(?:recordings?|transcripts?|transcription|(?:møte)?opptak\w*|transkri\w*)\b",
@@ -73,8 +81,15 @@ pub(super) fn parse(text: &str) -> Option<(Action, bool)> {
     let phrase = PREFIX.replace(text.trim_end_matches(['?', '.', '!']), "");
     let phrase = SUFFIX.replace(&phrase, "");
     let no = NO.is_match(&phrase);
-    let action = if STOP.is_match(&phrase) {
-        Action::Stop
+    let action = if let Some(m) = STOP.captures(&phrase) {
+        let mut scope = phrase.contains("huddle").then_some("slack");
+        for app in m.iter().skip(1).flatten() {
+            if scope.is_some_and(|s| s != app.as_str()) {
+                return Some((Action::Help, no));
+            }
+            scope = Some(app.as_str());
+        }
+        Action::Stop(scope.map(str::to_owned))
     } else if STATUS.is_match(&phrase) {
         Action::Status
     } else if CANCEL_TEXT.is_match(&phrase) {
@@ -112,7 +127,7 @@ mod tests {
             "Avslutt opptaket av samtalen",
             "Stopp møteopptak",
         ] {
-            assert_eq!(parse(stop), Some((Action::Stop, true)), "{stop}");
+            assert_eq!(parse(stop), Some((Action::Stop(None), true)), "{stop}");
         }
         assert_eq!(
             parse("Tar du   fortsatt opp?"),
@@ -142,6 +157,48 @@ mod tests {
     }
 
     #[test]
+    fn stopping_preserves_the_call_scope_in_both_languages() {
+        for (phrase, app, no) in [
+            ("Stop recording my Teams meeting.", "teams", false),
+            ("Stop recording Teams", "teams", false),
+            ("Stop the recording of my Teams meeting", "teams", false),
+            ("Stop the recording of the Slack huddle", "slack", false),
+            ("Stopp opptaket Teams", "teams", true),
+            ("Stopp opptaket av Teams", "teams", true),
+            ("Slutt å ta opp Teams", "teams", true),
+            ("Avslutt opptaket av mitt Teams-møte", "teams", true),
+            ("Stopp opptaket i Teams-møtet", "teams", true),
+            ("Stop the Zoom call recording", "zoom", false),
+            ("Stop recording in Discord", "discord", false),
+            ("Stop recording this huddle", "slack", false),
+            ("Stopp Teams-opptaket", "teams", true),
+            ("Kan du slutte å ta opp Teams-møtet mitt?", "teams", true),
+            ("Avslutt opptaket av samtalen i Webex", "webex", true),
+        ] {
+            assert_eq!(
+                parse(phrase),
+                Some((Action::Stop(Some(app.into())), no)),
+                "{phrase}"
+            );
+        }
+        for phrase in [
+            "Stop recording the Slack huddle on Teams",
+            "Stop the recording of my Teams meeting on Zoom",
+            "Ikke stopp opptaket av Teams",
+            "Don't stop the recording of my Teams meeting",
+            "Stopp opptaket av Teams-møtet på Zoom",
+            "Don't stop recording in Slack",
+            "Stop recording and send the transcript",
+            "Write to Ida: stop recording my Teams meeting",
+        ] {
+            assert!(
+                !matches!(parse(phrase), Some((Action::Stop(_), _))),
+                "{phrase}"
+            );
+        }
+    }
+
+    #[test]
     fn only_explicit_single_call_requests_can_start() {
         assert_eq!(
             parse("Kan du ta opp Teams-møtet mitt?"),
@@ -155,7 +212,7 @@ mod tests {
             parse("Record the Slack huddle"),
             Some((Action::Start(Some("slack".into())), false))
         );
-        assert_eq!(parse("Stopp opptaket"), Some((Action::Stop, true)));
+        assert_eq!(parse("Stopp opptaket"), Some((Action::Stop(None), true)));
         assert_eq!(parse("Are you recording?"), Some((Action::Status, false)));
         for text in [
             "Don't record this call",
@@ -194,7 +251,7 @@ mod tests {
             "Kan du stoppe opptaket?",
             "Kan du avslutte opptaket?",
         ] {
-            assert_eq!(parse(text), Some((Action::Stop, true)));
+            assert_eq!(parse(text), Some((Action::Stop(None), true)));
         }
         for text in [
             "Open my email",
