@@ -52,15 +52,22 @@ fn command_prefix(first: &str) -> Option<Language> {
 pub(crate) fn spoken_locale(text: &str, detected: Option<Language>) -> Option<Language> {
     let mut words = text.split_whitespace();
     let first = words.next().unwrap_or_default().to_lowercase();
+    let Some(second) = words.next() else {
+        return command_prefix(&first).or(detected);
+    };
+    // Only the lead-in is a reliable cue. The target may be an English
+    // control in a Norwegian request, a person's name or quoted text.
     match first.as_str() {
-        "can" | "could" | "will" | "would"
-            if words.next().is_some_and(|w| w.eq_ignore_ascii_case("you")) =>
-        {
+        "can" | "could" | "will" | "would" if second.eq_ignore_ascii_case("you") => {
             Some(Language::English)
         }
-        "kan" | "kunne" | "vil" if words.next().is_some_and(|w| w.eq_ignore_ascii_case("du")) => {
+        "kan" | "kunne" | "vil" if second.eq_ignore_ascii_case("du") => Some(Language::Norwegian),
+        "hva" | "hvem" | "hvor" | "hvordan" | "hvilken" | "hvilket" | "hvilke" | "hvorfor"
+        | "når" | "kva" | "kven" | "korleis" | "søk" | "skriv" | "sjekk" | "vis" | "rull" => {
             Some(Language::Norwegian)
         }
+        "what" | "who" | "where" | "how" | "which" | "why" | "when" | "search" | "write"
+        | "check" | "show" | "scroll" => Some(Language::English),
         _ => command_prefix(&first).or(detected),
     }
 }
@@ -120,7 +127,9 @@ fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
 // and short replies often have no language signal. A clear command in the
 // transcript outranks a conflicting language guess on a short recording.
 fn reply_language(question: &str, answer: &str, detected: Option<Language>) -> Option<Language> {
-    language(answer, None).or_else(|| language(question, detected))
+    language(answer, None)
+        .or_else(|| spoken_locale(question, None))
+        .or_else(|| language(question, detected))
 }
 
 // The worker accepts at most 240 UTF-16 code units per phrase. Prefer a
@@ -128,8 +137,30 @@ fn reply_language(question: &str, answer: &str, detected: Option<Language>) -> O
 fn phrases(text: &str) -> Vec<String> {
     static PLAIN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[\p{Cc}\p{Cf}<>\[\]*_\x60]").unwrap());
+    // Only change the spoken copy. Prefer a readable citation label.
+    // A bare link is useful as a site name, not as a path or query string.
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)\[([^\[\]\r\n]*)\]\(\s*<?(?:https?://|www\.)[^\s\[\]]+(?:\s+"[^"\r\n]*")?\)"#,
+        )
+        .unwrap()
+    });
+    static URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(?:https?://|www\.)[^\s\[\]<>]+").unwrap());
+    let labels = LINK.replace_all(text, "$1");
+    let spoken = URL.replace_all(&labels, |link: &regex::Captures<'_>| {
+        let url = &link[0];
+        let core = url.trim_end_matches(['.', '!', '?', ';', ':', ',', ')']);
+        let site = core
+            .strip_prefix("www.")
+            .or_else(|| core.split_once("://").map(|(_, host)| host))
+            .unwrap_or(core);
+        let host = site.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = host.rsplit('@').next().unwrap_or_default();
+        format!("{host}{}", &url[core.len()..])
+    });
     let cleaned = PLAIN
-        .replace_all(text, " ")
+        .replace_all(&spoken, " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -640,6 +671,36 @@ mod tests {
     }
 
     #[test]
+    fn a_spoken_request_outranks_a_wrong_audio_guess_and_foreign_control_labels() {
+        for (question, expected, wrong) in [
+            ("Vis meg kalenderen", Norwegian, English),
+            ("Hva er klokka?", Norwegian, English),
+            ("Vis meg New Tab in Microsoft Edge", Norwegian, English),
+            ("Skriv Open the next page", Norwegian, English),
+            ("Show me Neste fane og Søk", English, Norwegian),
+            ("What does Åpne en ny fane mean?", English, Norwegian),
+            ("Write Hei og takk for hjelpen", English, Norwegian),
+        ] {
+            assert_eq!(
+                spoken_locale(question, Some(wrong)),
+                Some(expected),
+                "{question}"
+            );
+            assert_eq!(
+                reply_language(question, "42.", Some(wrong)),
+                Some(expected),
+                "{question}"
+            );
+        }
+        assert_eq!(spoken_locale("Will Smith", None), None);
+        assert_eq!(spoken_locale("Finn Hansen", None), None);
+        assert_eq!(
+            reply_language("Hva betyr det?", "The answer is yes.", None),
+            Some(English)
+        );
+    }
+
+    #[test]
     fn short_answers_use_this_utterances_recognized_language() {
         assert_eq!(
             reply_language("Microsoft Teams?", "42.", Some(Norwegian)),
@@ -715,6 +776,31 @@ mod tests {
         assert_eq!(
             reply_language("Hva betyr «meeting»?", "42.", Some(English)),
             Some(Norwegian)
+        );
+    }
+
+    #[test]
+    fn spoken_citations_keep_labels_and_skip_paths_and_queries_in_both_languages() {
+        let link = format!("https://example.org/guide?reference={}", "a".repeat(800));
+        assert_eq!(
+            phrases(&format!("Se [veiledningen]({link}). Fortsett til høyre.")),
+            ["Se veiledningen.", "Fortsett til høyre."]
+        );
+        assert_eq!(
+            phrases(&format!("See {link}. Then go left.")),
+            ["See example.org.", "Then go left."]
+        );
+        assert_eq!(
+            phrases("Les [først](https://example.org/a_(b)) og [så](https://example.org/b)."),
+            ["Les først og så."]
+        );
+        assert_eq!(
+            phrases("See www.example.com/docs?q=query, then continue."),
+            ["See example.com, then continue."]
+        );
+        assert_eq!(
+            phrases("Open [https://example.com/a?x=42](https://example.com/b)."),
+            ["Open example.com."]
         );
     }
 
