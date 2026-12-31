@@ -54,7 +54,7 @@ fn request(text: &str) -> Option<Calculation> {
     )).unwrap()
     });
     let start = LEAD.find(text)?.end();
-    arithmetic::calculate(&text[start..], true)
+    arithmetic::calculate(&text[start..], Some(&text[..start]))
 }
 
 pub fn matches(text: &str) -> bool {
@@ -274,6 +274,52 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_amounts_keep_the_same_magnitude_in_local_answers_and_calculator_keys() {
+        for (spoken, question, keys, answer) in [
+            (
+                "Calculate 1,200 + 5.",
+                "What is 1,200 + 5?",
+                "1200+5=",
+                "1200 + 5 = 1205",
+            ),
+            (
+                "Regn ut 1,200 + 5.",
+                "Hva er 1,200 + 5?",
+                "1.2+5=",
+                "1.2 + 5 = 6.2",
+            ),
+            (
+                "Calculate 5 percent of 1,234.50.",
+                "What is 5 percent of 1,234.50?",
+                "1234.5*0.05=",
+                "1234.5 × 0.05 = 61.725",
+            ),
+            (
+                "Calculate subtract 50 from 1,500.",
+                "Subtract 50 from 1,500.",
+                "1500-50=",
+                "1500 − 50 = 1450",
+            ),
+        ] {
+            let calculation = request(spoken).unwrap_or_else(|| panic!("{spoken}"));
+            assert_eq!(calculation.keys(), keys);
+            assert_eq!(calculation.to_string(), answer);
+            assert_eq!(
+                crate::plan::parse(question),
+                Some(vec![crate::plan::Step::Answer(answer.into())])
+            );
+        }
+        for ambiguous in [
+            "Calculate 1,200 pluss 5",
+            "Calculate 1,200 + 2,5",
+            "Calculate 1,23,456 + 2",
+        ] {
+            assert!(request(ambiguous).is_none(), "{ambiguous}");
+        }
+        assert!(crate::plan::parse("1,200 + 5").is_none());
+    }
 
     #[test]
     fn calculator_canonicalizes_explicit_requests_only() {

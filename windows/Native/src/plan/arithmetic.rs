@@ -34,6 +34,44 @@ fn number(text: &str) -> Option<(i128, i128)> {
     Some((named, 1))
 }
 
+// “1,200” can mean 1200 in English or 1.2 in Norwegian. Require language
+// evidence from the complete request before accepting a grouped amount.
+fn operands(
+    left: &str,
+    right: &str,
+    lead: Option<&str>,
+    expression: &str,
+) -> Option<[(i128, i128); 2]> {
+    let grouped = |s: &str| {
+        s.contains(',') && re!(r"^[1-9][0-9]{0,2}(?:,[0-9]{3})+(?:\.[0-9]{1,6})?$").is_match(s)
+    };
+    if grouped(left) || grouped(right) {
+        let words = [lead.unwrap_or_default(), expression];
+        let english = words.iter().any(|s| re!(
+            r"\b(?:calculator|calculate|compute|work out|what|whats|how|plus|times|by|of|add|sum|subtract|multiply|divide)\b"
+        ).is_match(s));
+        let norwegian = words.iter().any(|s| re!(
+            r"\b(?:kalkulator(?:en)?|regne? ut|beregn|kalkuler|hva|hvor|pluss|ganger?|delt|dividert|av|legg|trekk|gang|del)\b"
+        ).is_match(s));
+        if english == norwegian {
+            return None;
+        }
+        if english {
+            let parse = |s: &str| {
+                if !s.contains(',') {
+                    number(s)
+                } else if grouped(s) {
+                    number(&s.replace(',', ""))
+                } else {
+                    None
+                }
+            };
+            return Some([parse(left)?, parse(right)?]);
+        }
+    }
+    Some([number(left)?, number(right)?])
+}
+
 // Generate at most ten decimals without scaling the entire numerator.
 fn decimal(value: i128, unit: i128) -> String {
     let mut whole = value.abs() / unit;
@@ -88,10 +126,10 @@ impl std::fmt::Display for Calculation {
 }
 
 pub(super) fn answer(text: &str) -> Option<String> {
-    Some(calculate(text, false)?.to_string())
+    Some(calculate(text, None)?.to_string())
 }
 
-pub(crate) fn calculate(text: &str, explicit: bool) -> Option<Calculation> {
+pub(crate) fn calculate(text: &str, lead: Option<&str>) -> Option<Calculation> {
     if text.len() > 160 {
         return None;
     }
@@ -105,11 +143,10 @@ pub(crate) fn calculate(text: &str, explicit: bool) -> Option<Calculation> {
         r"^([a-zå]+|[0-9.,]+) *(plus|\+|pluss|minus|-|−|times|multiplied by|x|\*|×|ganger|gange|divided by|over|/|÷|delt på|dividert med|(?:%|percent|per cent|prosent) (?:of|av)) *([a-zå]+|[0-9.,]+)$"
     ).captures(body) {
         // A bare ratio, score or dimension isn't an instruction to calculate.
-        if !explicit && ask.is_empty() && matches!(&m[2], "-" | "/" | "x") {
+        if lead.is_none() && ask.is_empty() && matches!(&m[2], "-" | "/" | "x") {
             return None;
         }
-        let left = number(&m[1])?;
-        let right = number(&m[3])?;
+        let [left, right] = operands(&m[1], &m[3], lead, &lower)?;
         match &m[2] {
             "plus" | "+" | "pluss" => (left, '+', right),
             "minus" | "-" | "−" => (left, '-', right),
@@ -121,8 +158,7 @@ pub(crate) fn calculate(text: &str, explicit: bool) -> Option<Calculation> {
         let m = re!(
             r"^(add|sum|subtract|multiply|divide|legg sammen|trekk|gang|del) ([a-zå]+|[0-9.,]+) (and|to|plus|from|by|with|og|fra|med|på) ([a-zå]+|[0-9.,]+)$"
         ).captures(body)?;
-        let left = number(&m[2])?;
-        let right = number(&m[4])?;
+        let [left, right] = operands(&m[2], &m[4], lead, &lower)?;
         match (&m[1], &m[3]) {
             ("add" | "sum" | "legg sammen", "and" | "to" | "plus" | "og") => (left, '+', right),
             ("subtract" | "trekk", "from" | "fra") => (right, '-', left),
