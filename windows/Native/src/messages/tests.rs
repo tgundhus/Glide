@@ -558,6 +558,159 @@ fn spoken_surnames_and_service_suffixes_cannot_target_a_shorter_chat() {
 }
 
 #[test]
+fn single_quoted_service_mentions_stay_in_the_bound_message() {
+    for (text, body) in [
+        (
+            "Send to Johan Moen on Teams say 'Are you on Teams?'",
+            "Are you on Teams?",
+        ),
+        (
+            "Send til Johan Moen på Teams si 'Er du på Slack?'",
+            "Er du på Slack?",
+        ),
+    ] {
+        let (result, actions) = simulate_teams(text, false);
+        assert!(result.is_ok(), "{text}");
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["teams_draft"]["body"], body);
+        assert_eq!(actions[0]["teams_draft"], actions[1]["teams_send"]);
+    }
+    for name in ["Alex How O'Connor", "Alex How O’Connor"] {
+        let text = format!("Send to {name} on Teams: Hello");
+        let request = intent::parse(&text).unwrap();
+        assert_eq!(request.recipient, name);
+        assert_eq!(request.app, Some(Channel::Teams));
+    }
+    for text in [
+        "Send to Johan Moen on Teams say 'Are you on Slack?",
+        "Send to Johan Moen on Teams say 'Hello' on Slack",
+        "Send to Johan Moen How 'Hello'",
+    ] {
+        let (result, actions) = simulate_teams(text, false);
+        assert!(result.is_err() && actions.is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn an_explicit_greeting_boundary_keeps_later_speech_cues_literal() {
+    for (text, body) in [
+        (
+            "Send a Teams message to Johan Moen, Hi, please say hello to everyone.",
+            "Hi, please say hello to everyone.",
+        ),
+        (
+            "Send en Teams-melding til Johan Moen, Hei, si hei til alle.",
+            "Hei, si hei til alle.",
+        ),
+    ] {
+        let (result, actions) = simulate_teams(text, false);
+        assert!(result.is_ok(), "{text}");
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[1]["teams_send"]["body"], body);
+    }
+    for text in [
+        "Send a Teams message to Johan Moen How saying Hello",
+        "Send a Teams message to Johan Moen, Hi, please say hello, also to Alex Smith",
+        "Send en Teams-melding til Johan Moen, Hei, si hei, også til Kari Nordmann",
+    ] {
+        let (result, actions) = simulate_teams(text, false);
+        assert!(result.is_err() && actions.is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn a_spoken_correction_after_a_greeting_or_contraction_stops_dispatch() {
+    for (address, body) in [
+        (
+            "Send a Teams message to Johan Moen, ",
+            "Hi, actually ask Alex Smith to join now.",
+        ),
+        (
+            "Send a Teams message to Johan Moen. ",
+            "Hi, actually say goodbye.",
+        ),
+        (
+            "Send a Teams message to Johan Moen, ",
+            "Hi, say goodbye, actually.",
+        ),
+        (
+            "Send a Teams message to Johan Moen ",
+            "How’s 3 pm, actually make it 4 pm?",
+        ),
+        (
+            "Send to Johan Moen on Teams: ",
+            "Hi, actually, make it 4 pm.",
+        ),
+        (
+            "Send to Johan Moen on Teams: ",
+            "Hi, make it 4 pm, actually.",
+        ),
+        (
+            "Send to Johan Moen on Teams: ",
+            "I can make it at 3. Actually, make it 4.",
+        ),
+        (
+            "Send to Johan Moen on Teams: ",
+            "See you at 3, make that 4.",
+        ),
+        (
+            "Send en Teams-melding til Johan Moen, ",
+            "Hei, spør heller Kari Nordmann om hun kommer.",
+        ),
+        (
+            "Send en Teams-melding til Johan Moen. ",
+            "Hei, egentlig, si at jeg blir hjemme.",
+        ),
+        (
+            "Send en Teams-melding til Johan Moen, ",
+            "Hei, si heller ha det.",
+        ),
+    ] {
+        let text = format!("{address}{body}");
+        let (result, actions) = simulate_teams(&text, false);
+        assert!(result.is_err() && actions.is_empty(), "{text}");
+        assert!(intent::suggest(&text, Some(Channel::Teams), |_| panic!()).is_none());
+        let quoted = format!("Send to Johan Moen on Teams: «{body}»");
+        let (result, actions) = simulate_teams(&quoted, false);
+        assert!(result.is_ok(), "{quoted}");
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[1]["teams_send"]["body"], body);
+    }
+    for body in [
+        "I can actually make it after all.",
+        "Actually I can make it today.",
+        "We can actually make that meeting.",
+    ] {
+        let text = format!("Send to Johan Moen on Teams: {body}");
+        let (result, actions) = simulate_teams(&text, false);
+        assert!(result.is_ok(), "{text}");
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[1]["teams_send"]["body"], body);
+    }
+}
+
+#[test]
+fn contracted_questions_do_not_split_at_the_apostrophe() {
+    for body in ["How's it going?", "What’s up?"] {
+        let text = format!("Send a Teams message to Johan Moen {body}");
+        let (result, actions) = simulate_teams(&text, false);
+        assert!(result.is_ok(), "{text}");
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[1]["teams_send"]["body"], body);
+    }
+    for tail in [
+        "How, meet me outside",
+        "How 'Hello'",
+        "How’s",
+        "What’s, hello?",
+    ] {
+        let text = format!("Send a Teams message to Johan Moen {tail}");
+        let (result, actions) = simulate_teams(&text, false);
+        assert!(result.is_err() && actions.is_empty(), "{text}");
+    }
+}
+
+#[test]
 fn a_lone_spoken_surname_cannot_be_sent_to_a_shorter_contact() {
     for text in [
         "Send a Teams message to Johan Moen How",

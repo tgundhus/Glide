@@ -210,8 +210,15 @@ fn parts(text: &str) -> Result<(&str, &str, bool), &'static str> {
         // Do not constrain the intervening name here. The address validator
         // must see all of it, including invalid punctuation and extra names.
         let tail = &text[hint.start()..];
-        let bound = pattern!(destination!(), r"$").is_match(&text[..found.get(0).unwrap().start()]);
-        let address = tail.split(['«', '“', '"', '‘']).next().unwrap_or_default();
+        let boundary = found.get(0).unwrap();
+        let bound = pattern!(destination!(), r"$").is_match(&text[..boundary.start()]);
+        // Only a quote at the start of the literal ends the address scan.
+        // An apostrophe inside O'Connor must not hide a service suffix.
+        let address = if found.name("cue").is_some() && text[boundary.end()..].starts_with('\'') {
+            hint.as_str()
+        } else {
+            tail.split(['«', '“', '"', '‘']).next().unwrap_or_default()
+        };
         if let Some(suffix) = pattern!(destination!(), r"\b").find(address) {
             if bound {
                 return Err(UNCLEAR);
@@ -233,7 +240,9 @@ fn parts(text: &str) -> Result<(&str, &str, bool), &'static str> {
             {
                 return Err(UNCLEAR);
             }
-            if found.name("word").is_some() {
+            // After "Johan, Hi" the greeting is explicitly in the body.
+            // A later "say" or "si" belongs to the message itself.
+            if found.name("word").is_some() && !boundary.as_str().starts_with([',', '.']) {
                 let next = split.captures_at(text, hint.end());
                 if next.as_ref().is_some_and(|c| c.name("cue").is_some()) {
                     return Err(UNCLEAR);
@@ -248,8 +257,8 @@ fn parts(text: &str) -> Result<(&str, &str, bool), &'static str> {
                             && word.as_str().contains(' '))
                 });
                 if !hint.as_str().contains(' ')
-                    && !found.get(0).unwrap().as_str().starts_with([',', '.'])
                     && (rest.is_empty() || pattern!(r"^\p{P}").is_match(rest) || second)
+                    && !pattern!(r"^(?:how|what)['’]s +[\pL\pN].*\?$").is_match(tail)
                     && valid_name(
                         &text[..hint.end()]
                             .split_whitespace()
@@ -315,6 +324,34 @@ fn withhold_send(body: &str) -> bool {
     ).is_match(body) {
         return true;
     }
+    // Spoken edits can put the correction before or after the new cue,
+    // with a pause or a name in between. Neither word alone is an edit.
+    let correction =
+        pattern!(r"\b(?:actually|rather|correction|egentlig|heller|rettelse)\b").is_match(body);
+    if correction
+        && pattern!(
+            r"\b(?:ask(?:ing)?|say(?:ing)?|tell|write|reply|change|replace|",
+            r"spør(?:re)?|høre?|si|sier|fortell(?:e)?|skriv(?:e)?|svar(?:e)?|endre|bytt|rett)\b"
+        )
+        .is_match(body)
+    {
+        return true;
+    }
+    // “I can actually make it” describes availability. A separate “make
+    // it 4 pm” in the same message must still stop the send.
+    if pattern!(r"\bmake\s+(it|that)\b")
+        .captures_iter(body)
+        .any(|cue| {
+            (correction || cue[1].eq_ignore_ascii_case("that"))
+                && !pattern!(
+                    r"\b(?:i|we|can|could|will|would|should|might|may|must|i['’]ll|we['’]ll)",
+                    r"(?:\s+(?:actually|still|really|probably|just|also|finally))*\s+$"
+                )
+                .is_match(&body[..cue.get(0).unwrap().start()])
+        })
+    {
+        return true;
+    }
     // Approval can be implied by a request to see or read the text first.
     // A statement such as "The draft is ready for review" has no such cue.
     if pattern!(
@@ -374,7 +411,7 @@ fn literal(body: &str, send: bool) -> Result<&str, &'static str> {
                 r"(?:forget|disregard|scratch|ignore|withdraw|retract|undo|drop)\s+(?:it|that|this)|changed\s+my\s+mind|",
                 r"ombestem(?:te|t|mer)\s+meg|(?:trekk|ta)\s+(?:det|den|dette|denne)\s+tilbake|",
                 r"ikke|ikkje|nei|aldri|vent|avbryt|stopp|angre|(?:glem|dropp|stryk)\s+(?:det|den)|la\s+(?:det\s+)?være|i stedet|isteden|bare hvis|hvis han|hvis hun|hvis de|",
-                r"make\s+that|i\s+meant?|actually\s+to|wrong\s+(?:person|recipient|contact|chat)|",
+                r"i\s+meant?|actually\s+to|wrong\s+(?:person|recipient|contact|chat)|",
                 r"jeg\s+(?:mente|mener)|eg\s+(?:meinte|meiner)|feil\s+(?:person|mottaker|kontakt|chat)|",
                 r"sende?|message|dm|forward|submit|videresend)\b|\b(?:and|then|og|så|deretter),? +(?:open|click|delete|press|share|write|tell|ask|text|reply|call|skriv|åpne|klikk|slett|trykk|del|spør(?:re)?|svar|ring)\b|",
                 r"[ ,]+", location!(),app!(),r"[.!?]*$"
