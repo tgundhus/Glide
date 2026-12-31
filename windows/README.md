@@ -26,7 +26,7 @@ If you have the previous Windows edition, keep the default **Glide Native** fold
 | Keep listening | Turn on **Toggle recording** in **Shortcuts**. Press once to start, pause between commands and press again to stop. A request that needs review can interrupt the session. |
 | Stop | Press **Esc**. Completed steps stay in place. If an action is uncertain, check the target app before repeating it. |
 | Check local setup | Choose **Glide status** in the tray, or type **Vis Glide-status**. It shows the running version, loaded Veya languages, action helper, app count, speech installation and provider setting. It makes no vendor connection. |
-| Clear or exit | Type **Clear session** to clear the current conversation. Right-click the tray icon and choose **Quit** to exit. |
+| Clear or exit | Say or type **Clear session** or **Tøm økten** to clear the conversation and end continuous listening. Right-click the tray icon and choose **Quit** to exit. |
 
 ### Local models
 
@@ -58,6 +58,8 @@ To try the GPU again, quit Glide and launch it from File Explorer.
 ## Working across apps
 
 **Apps** indexes Start menu entries. Use **Add app** to approve a local executable outside Start. Glide verifies its fingerprint before launch. If an update changes that file, remove the saved shortcut and add the updated app.
+
+For an app with a name like Paint.NET, try “Launch Paint dot net”. To open its website, say “Visit paint.net”. If Glide sees a matching Start entry it can’t launch, it leaves the browser closed unless you ask for the website.
 
 Exact commands work while Veya loads. Try “Next tab then zoom in” or “Open my email and check my calendar for today”. The latter opens the mail and calendar views. It doesn't read out your appointments. You can also ask “Hva er klokka?” or “Which app am I in?” locally. App identification requires active window recognition.
 
@@ -115,7 +117,7 @@ In **Provider**, choose **No provider** to keep questions local. To handle eligi
 
 With a provider connected, **Ask automatically** allows eligible unanswered questions to go to that provider. This setting, window sharing and recent chat default to on. You can turn them off independently. If you name a specific provider in a question, Glide checks the selection first. A mismatch stops the request. With window recognition and sharing enabled, a visual question can include one fresh image of the active window, app metadata and an available game build. Verified game windows can qualify for automatic sharing. Other eligible windows require review. Glide stops if it cannot verify the original window. It does not share a whole monitor or retain images in chat history.
 
-**Include recent chat in follow-ups** keeps up to ten text exchanges and 4,000 UTF-16 code units in memory for five minutes after the latest answer. History is scoped to the same window and profile. For reviewed screenshots outside games, Glide also checks the window title. In supported browsers it checks the selected tab and document. For tabbed windows such as Notepad, Glide needs evidence of the selected tab. If it can’t verify a required tab or document, it stops before sharing. Content can still change inside a live page. Glide keeps eligible text from cited answers without the link destinations. Short follow-ups such as “What now?” or “Hva nå?” can request a fresh view of the same visual topic under the usual sharing settings. **Anonymous mode** pauses personal memory, saved inboxes and chat context. It preserves prior records and choices. Provider sharing, recorded audio and transcripts have separate controls.
+**Include recent chat in follow-ups** keeps up to ten text exchanges and 4,000 UTF-16 code units in memory for five minutes after the latest answer. Glide shortens older exchanges first to keep more of the latest answer. History is scoped to the same window and profile. For reviewed screenshots outside games, Glide also checks the window title. In supported browsers it checks the selected tab and document. For tabbed windows such as Notepad, Glide needs evidence of the selected tab. If it can’t verify a required tab or document, it stops before sharing. Content can still change inside a live page. Glide keeps eligible text from cited answers without the link destinations. Short follow-ups such as “What now?” or “Hva nå?” can request a fresh view of the same visual topic under the usual sharing settings. **Anonymous mode** pauses personal memory, saved inboxes and chat context. It preserves prior records and choices. Provider sharing, recorded audio and transcripts have separate controls.
 
 Both local history options require opt-in and window recognition. **Remember apps I use** can observe app changes while Glide is hidden. **Remember people and sites** records names and domains during Glide interactions. These histories are encrypted locally and retained for 30 days. Use **Clear local history** or **Clear confirmed speaker names** for the corresponding records.
 
@@ -123,7 +125,7 @@ Whisper uses saved spellings first. With the matching history options enabled, i
 
 ## Meeting Assistant
 
-Get the participants’ consent. Bring a single supported desktop call into view with its controls visible, say **Record my meeting** and check the detected app. Glide captures audio from the selected call process and the microphone separately. Use the recording indicator or say **Stop recording** to finish.
+Get the participants’ consent. Bring a single supported desktop call into view with its controls visible, say **Record my meeting** and check the detected app. Glide captures audio from the selected call process and the microphone separately. Use the recording indicator or say **Stop recording** to finish. You can name the app, as in “Stop recording Teams” or “Stopp Teams-opptaket”. If you name another app, Glide warns that the recording is still running.
 
 Once recording stops, the next meeting can start while the previous transcript finishes. Glide supports one active recording and up to three meetings in progress, including pending speaker reviews.
 
