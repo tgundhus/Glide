@@ -2,6 +2,7 @@
 //! input receipt alone cannot establish which tab or document is now active.
 use super::{Action, CHANGED, Target, cancelled, catalog, screen};
 use crate::navigation::runtime_id;
+use sha2::{Digest, Sha256};
 use std::{
     sync::atomic::AtomicBool,
     thread,
@@ -63,6 +64,18 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    fn identity(&self) -> Option<[u8; 32]> {
+        let mut digest = Sha256::new();
+        for id in [self.tabs.get(self.selected)?, &self.document] {
+            if id.is_empty() {
+                return None;
+            }
+            digest.update((id.len() as u64).to_le_bytes());
+            digest.update(id.as_bytes());
+        }
+        Some(digest.finalize().into())
+    }
+
     fn confirms(&self, effect: Effect, after: &Self) -> bool {
         let count = self.tabs.len();
         let changed_page = self.document != after.document;
@@ -94,6 +107,21 @@ impl Snapshot {
             }
         }
     }
+}
+
+// Keep runtime IDs inside the observation. Only the active tab and document
+// identify the current context, regardless of other tabs opening or closing.
+pub(crate) fn browser_identity(target: &Target) -> Option<[u8; 32]> {
+    if !catalog::browser(target) {
+        return None;
+    }
+    let digest = screen::observe(target.window, target.pid, 200, |view| {
+        inspect(view, Effect::Document)?
+            .identity()
+            .ok_or_else(|| E_FAIL.into())
+    })
+    .ok()?;
+    catalog::browser(target).then_some(digest)
 }
 
 fn inspect(view: &screen::View, effect: Effect) -> Read<Snapshot> {
@@ -292,6 +320,25 @@ mod tests {
             document: page.into(),
             metric: None,
         }
+    }
+
+    #[test]
+    fn identity_follows_the_active_tab_and_document_only() {
+        let active = snapshot("abc", 1, "one").identity().unwrap();
+        assert_eq!(snapshot("bx", 0, "one").identity(), Some(active));
+        assert_ne!(snapshot("abc", 0, "one").identity().unwrap(), active);
+        assert_ne!(snapshot("abc", 1, "two").identity().unwrap(), active);
+        assert!(snapshot("a", 1, "one").identity().is_none());
+        assert!(snapshot("a", 0, "").identity().is_none());
+    }
+
+    #[test]
+    fn identity_delimits_the_two_runtime_ids() {
+        let mut first = snapshot("1", 0, "23");
+        let initial = first.identity().unwrap();
+        first.tabs[0] = "12".into();
+        first.document = "3".into();
+        assert_ne!(first.identity().unwrap(), initial);
     }
 
     #[test]

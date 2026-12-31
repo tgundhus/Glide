@@ -175,6 +175,12 @@ pub(crate) fn parse(text: &str) -> Option<Request> {
     intent::parse(text).map(Request)
 }
 
+pub(crate) fn scoped_point(text: &str) -> bool {
+    matches!(intent::parse(text), Some(Intent::Navigate(goals))
+        if goals.len() == 1 && goals.front().is_some_and(|goal|
+            goal.effect == Some(Effect::Point) && choice::scoped_search(goal)))
+}
+
 pub(crate) fn run<'a>(
     request: Request,
     origin: (isize, u32),

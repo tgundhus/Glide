@@ -208,6 +208,7 @@ impl Worker {
         if self.requests.take().is_none() {
             return;
         }
+        super::READY.store(false, Ordering::Release);
         // Closing the job interrupts both directions of pipe I/O and covers
         // children of the decoder. A failed assignment left it suspended.
         if self.job.take().is_none() {

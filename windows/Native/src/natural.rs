@@ -212,6 +212,11 @@ fn calendar(text: &str) -> Option<String> {
 }
 
 fn alias(phrase: &str) -> Option<String> {
+    // A misheard search field would otherwise be treated as an app name.
+    // Keep the correction within a complete focus request.
+    if re!(r"^(?:sett fokus på|fokuser(?: på)?) søkefølget$").is_match(phrase) {
+        return Some("Sett fokus på søkefeltet".into());
+    }
     if let Some(view) = calendar(phrase) {
         return Some(view);
     }
@@ -327,6 +332,21 @@ pub fn news(text: &str) -> Option<&'static [&'static str]> {
 mod tests {
     use super::*;
     use crate::plan::{Step, parse};
+
+    #[test]
+    fn a_misheard_search_field_is_never_an_app_or_a_message_edit() {
+        let phrase = normalize("Sett fokus på søkefølget.");
+        assert!(parse(&phrase).is_none());
+        assert!(crate::navigation::parse(&phrase).is_some());
+        for text in [
+            "Ikke sett fokus på søkefølget.",
+            "Skriv til Ada: Sett fokus på søkefølget.",
+            "Sett fokus på søkefølget og slett.",
+            "Åpne søkefølget",
+        ] {
+            assert_eq!(normalize(text), text);
+        }
+    }
 
     #[test]
     fn asides_and_mid_sentence_pauses_are_distinct() {

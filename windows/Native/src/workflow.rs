@@ -17,6 +17,8 @@ mod browser;
 mod control;
 mod report;
 
+pub(crate) use browser::browser_identity;
+
 const CHANGED: &str = "The active window changed. I stopped here.";
 const CANCELLED: &str = "Stopped.";
 

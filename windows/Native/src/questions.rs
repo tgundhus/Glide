@@ -170,6 +170,8 @@ struct Thread {
     updated: Instant,
     // Describes the topic only. Attaching an image requires a fresh decision.
     visual_topic: bool,
+    // Only the digest of an explicitly reviewed surface, never its title or pixels.
+    surface: Option<[u8; 32]>,
     clarification: Clarification,
     turns: Vec<(String, String)>,
 }
@@ -405,6 +407,37 @@ impl History {
         (route, follow)
     }
 
+    /// A tab or document can change without changing the top-level HWND.
+    /// Check only when a follow-up would actually reuse reviewed material.
+    pub fn scoped_route(
+        &mut self,
+        text: &str,
+        target: &Target,
+        provider: &str,
+        allow_history: bool,
+        current: impl FnOnce() -> Option<[u8; 32]>,
+    ) -> Option<(Route, Option<[u8; 32]>)> {
+        let (route, follows) = self.classify(text, target, provider, allow_history);
+        let scope = self
+            .0
+            .get_mut()
+            .as_ref()
+            .filter(|_| follows)
+            .and_then(|t| t.surface);
+        if scope.is_some() && current() != scope {
+            self.clear();
+            return None;
+        }
+        Some((route, scope))
+    }
+
+    pub fn bind_review(&mut self, surface: [u8; 32]) {
+        if let Some(thread) = self.0.get_mut() {
+            thread.surface = Some(surface);
+        }
+    }
+
+    #[cfg(test)]
     pub fn route(&self, text: &str, target: &Target, provider: &str, allow_history: bool) -> Route {
         self.classify(text, target, provider, allow_history).0
     }
@@ -460,6 +493,7 @@ impl History {
         let previous = self.0.get_mut().take();
         let visual_topic =
             route == Route::Visual || previous.as_ref().is_some_and(|thread| thread.visual_topic);
+        let surface = previous.as_ref().and_then(|t| t.surface);
         let mut turns = previous.map(|thread| thread.turns).unwrap_or_default();
         if turns.len() == 10 {
             turns.remove(0);
@@ -473,6 +507,7 @@ impl History {
             target: target.clone(),
             provider: provider.to_owned(),
             visual_topic,
+            surface,
             clarification: clarification(&answer),
             updated: Instant::now(),
             turns,
@@ -528,6 +563,56 @@ mod tests {
             window: 11,
             pid: 22,
             process: process.into(),
+        }
+    }
+
+    #[test]
+    fn reviewed_turns_never_cross_document_changes_or_missing_identity() {
+        let browser = target("brave");
+        for changed in [Some([2; 32]), None] {
+            let mut h = History::default();
+            h.remember(
+                "Summarize this article",
+                "The first article.",
+                &browser,
+                MODEL,
+                true,
+            );
+            h.bind_review([1; 32]);
+            assert_eq!(
+                h.scoped_route("Why?", &browser, MODEL, true, || Some([1; 32])),
+                Some((Route::Text, Some([1; 32])))
+            );
+            h.remember("Why?", "It describes a study.", &browser, MODEL, false);
+            assert!(
+                h.scoped_route("What about now?", &browser, MODEL, true, || changed)
+                    .is_none()
+            );
+            assert!(h.expires_in().is_none());
+            assert_eq!(h.messages("Why?", &browser, MODEL, true, false).len(), 2);
+        }
+    }
+
+    #[test]
+    fn fresh_questions_and_private_sessions_do_not_read_a_window_caption() {
+        let browser = target("brave");
+        for (text, enabled) in [("Who invented the telephone?", true), ("Why?", false)] {
+            let mut h = History::default();
+            h.remember(
+                "Summarize this article",
+                "First article.",
+                &browser,
+                MODEL,
+                true,
+            );
+            h.bind_review([1; 32]);
+            assert_eq!(
+                h.scoped_route(text, &browser, MODEL, enabled, || panic!(
+                    "unrelated surface"
+                )),
+                Some((Route::Text, None))
+            );
+            assert_eq!(h.messages(text, &browser, MODEL, enabled, false).len(), 2);
         }
     }
 

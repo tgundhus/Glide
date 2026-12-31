@@ -12,6 +12,11 @@ fn target() -> Target {
 fn a_misheard_active_app_can_only_offer_a_draft_for_review() {
     for (text, process, expected) in [
         (
+            "Skriv en melding til Kari Nilsen på Tiams «Passer det på torsdag?»",
+            "ms-teams",
+            "Skriv en melding til Kari Nilsen på Teams «Passer det på torsdag?»",
+        ),
+        (
             "Skriv en melding til Åse Lindvik på T-Ams. Kommer du i kveld?",
             "ms-teams",
             "Skriv en melding til Åse Lindvik på Teams. Kommer du i kveld?",
@@ -29,6 +34,19 @@ fn a_misheard_active_app_can_only_offer_a_draft_for_review() {
     }
     for text in [
         "Send til Åse Lindvik på T-Ams: Hei",
+        "Send til Åse Lindvik på T-hams: Hei",
+        "Send til Emil Solvik på T-Oms: Kommer du inn?",
+        "Skriv til Emil Solvik på Toms: Hei",
+        "Send a message to Alex on T hams: Hi",
+        "Do not write to Alex on T hams: Hi",
+        "Write to Alex and Bob on T-eams: Hi",
+        "Write to Alex on T-eams: My password is private",
+        "Write to Alex on T-eams and ask if he is free",
+        "Write to Alex on Slack via T-eams: Hi",
+        "Write to Alex on T-eams via Slack: Hi",
+        "Write to Alex on T-hams: «Hi» and send",
+        "Write to Alex on T-hams: /quit",
+        "Write to Alex on Homes: Hi",
         "Write to Johan on Teams: Hi",
         "Write to Johan: Are you on Teans?",
         "Write to Johan on Slack: Hi",
@@ -36,6 +54,120 @@ fn a_misheard_active_app_can_only_offer_a_draft_for_review() {
         "Tell Johan on Teans to do it",
     ] {
         assert!(review_spoken_app(text, "ms-teams").is_none(), "{text}");
+    }
+}
+
+#[test]
+fn spoken_product_repairs_are_bound_to_the_active_app_and_leave_literal_text_intact() {
+    for (text, app, process, expected, person, body) in [
+        (
+            "Skriv til Emil Solvik på T-Oms «Kommer du inn?»",
+            Channel::Teams,
+            "ms-teams",
+            "Skriv til Emil Solvik på Teams «Kommer du inn?»",
+            "Emil Solvik",
+            "Kommer du inn?",
+        ),
+        (
+            "Skriv en melding til Åse Lindvik på T-hams «Kommer du i kveld?»",
+            Channel::Teams,
+            "ms-teams",
+            "Skriv en melding til Åse Lindvik på Teams «Kommer du i kveld?»",
+            "Åse Lindvik",
+            "Kommer du i kveld?",
+        ),
+        (
+            "Skriv til Åse Lindvik på Microsoft T hams: «Møtes vi  i T-hams?»",
+            Channel::Teams,
+            "ms-teams",
+            "Skriv til Åse Lindvik på Microsoft Teams: «Møtes vi  i T-hams?»",
+            "Åse Lindvik",
+            "Møtes vi  i T-hams?",
+        ),
+        (
+            "Please write to Zoë Marlen on T‑eams: “Can you meet on T‑eams?”",
+            Channel::Teams,
+            "ms-teams",
+            "Please write to Zoë Marlen on Teams: “Can you meet on T‑eams?”",
+            "Zoë Marlen",
+            "Can you meet on T‑eams?",
+        ),
+        (
+            "Kan du lage et utkast til en melding til Åse på T - hams: Hei!",
+            Channel::Teams,
+            "ms-teams",
+            "Kan du lage et utkast til en melding til Åse på Teams: Hei!",
+            "Åse",
+            "Hei!",
+        ),
+        (
+            "Prepare a draft message to Anne-Marie on Matter-most: Hi!",
+            Channel::Mattermost,
+            "mattermost",
+            "Prepare a draft message to Anne-Marie on Mattermost: Hi!",
+            "Anne-Marie",
+            "Hi!",
+        ),
+    ] {
+        assert!(matches(text), "{text}");
+        assert!(intent::parse(text).is_err(), "{text}");
+        assert_eq!(
+            review_spoken_app(text, process).as_deref(),
+            Some(expected),
+            "{text}"
+        );
+        let req = intent::parse(expected).unwrap();
+        assert_eq!(req.app, Some(app));
+        assert_eq!(req.recipient, person);
+        assert_eq!(req.body.as_deref(), Some(body));
+        assert!(!req.send);
+        for other in ["", "ms-teams", "slack", "mattermost", "battle.net"] {
+            if other != process {
+                assert!(
+                    review_spoken_app(text, other).is_none(),
+                    "{text} in {other}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mail_request_inside_a_draft_is_literal_text() {
+    let text = "Open Teams and write to Alex: «Open Gmail and read my latest message.»";
+    assert!(matches(text));
+    let req = intent::parse(text).unwrap();
+    assert_eq!(req.app, Some(Channel::Teams));
+    assert_eq!(
+        req.body.as_deref(),
+        Some("Open Gmail and read my latest message.")
+    );
+    assert!(!req.send);
+}
+
+#[test]
+fn explicit_drafts_with_a_chat_recipient_never_authorize_a_send() {
+    for text in [
+        "Lag et utkast til en melding til Åse på Teams: «Hei!»",
+        "Skriv en kladd til en Teams-melding til Åse: «Hei!»",
+        "Could you prepare a draft message to Åse on Teams: «Hei!»",
+        "Write a draft of a Teams message to Åse: «Hei!»",
+    ] {
+        assert!(matches(text) && intent::addressed(text), "{text}");
+        let req = intent::parse(text).unwrap();
+        assert_eq!(req.app, Some(Channel::Teams));
+        assert_eq!(req.recipient, "Åse");
+        assert_eq!(req.body.as_deref(), Some("Hei!"));
+        assert!(!req.send);
+    }
+    for text in [
+        "Lag et utkast til en e-post til Åse på Teams: Hei!",
+        "Prepare a draft of an email to Alex on Teams: Hi",
+        "Write a draft message to Alex and Jo on Teams: Hi",
+        "Do not prepare a draft message to Alex on Teams: Hi",
+        "Prepare a draft message to Alex on Teams: “Hi” and send",
+    ] {
+        assert!(intent::parse(text).is_err(), "{text}");
     }
 }
 

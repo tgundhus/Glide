@@ -104,6 +104,14 @@ fn prefix(text: &str) -> (Option<Channel>, &str) {
 pub(super) fn matches(text: &str) -> bool {
     let text = text.trim().trim_start_matches(['"', '«', '“']);
     let (app, command) = prefix(text);
+    // "Open Gmail and read my latest message" belongs to the local mail
+    // handler, even though "message" follows a recognized app name.
+    if app.is_some()
+        && pattern!(r"^(?:read|les(?:e)?) ").is_match(command)
+        && crate::mail::message_read(text)
+    {
+        return false;
+    }
     // Keep mail compose, generic dictation, local help and button presses
     // under their own handlers, even with a chat in the foreground.
     if pattern!(
@@ -126,6 +134,18 @@ pub(super) fn matches(text: &str) -> bool {
         || app.is_some() && pattern!(r"\b(?:find|finn|sende?|message|melding|dm|skrive?|write|compose|draft|",conversation!(),r")\b").is_match(command)
 }
 
+// Keep explicit draft phrasing separate from the verbs that can send. Require
+// a chat noun so "write a draft of an email" stays with mail.
+fn draft_message(command: &str) -> Option<regex::Captures<'_>> {
+    pattern!(
+        r"^(?:(?:prepare|make|create|write|compose) +(?:a +)?draft +(?:of +)?|",
+        r"(?:lage?|skrive?|forberede?) +(?:(?:et|en) +)?(?:utkast|kladd) +(?:til +)?)",
+        message!(),
+        r" +(?:to|til) +"
+    )
+    .captures(command)
+}
+
 // A pending mail draft may accept "write hello". A newly addressed chat
 // owns its text even if its body still needs clarification.
 pub(crate) fn addressed(text: &str) -> bool {
@@ -142,7 +162,8 @@ pub(crate) fn addressed(text: &str) -> bool {
     {
         return true;
     }
-    head(text).is_ok_and(|h| h.app.is_some() || !h.body.is_empty())
+    draft_message(command).is_some()
+        || head(text).is_ok_and(|h| h.app.is_some() || !h.body.is_empty())
 }
 
 fn valid_name(name: &str) -> bool {
@@ -331,7 +352,7 @@ fn head(text: &str) -> Result<Head<'_>, &'static str> {
     } else if let Some(c) = pattern!(r"^(?:ask|spør(?:re)?) +").find(text) {
         ask = true;
         &text[c.end()..]
-    } else if let Some(c) = addressed.captures(text) {
+    } else if let Some(c) = draft_message(text).or_else(|| addressed.captures(text)) {
         if let Some(x) = c.name("service") {
             bind(x.as_str())?;
         }
@@ -435,12 +456,28 @@ pub(crate) fn review_spoken_app(text: &str, process: &str) -> Option<String> {
     if text.len() > 1200 || !matches(text) || head(text).is_ok() {
         return None;
     }
-    let candidate = pattern!(r" +", location!(), r"([a-zA-Z][a-zA-Z.-]{2,14})\b");
+    // Only the product in an explicit app slot can be replaced. A split
+    // Teams name can start with a single spoken letter ("T hams").
+    let candidate = pattern!(
+        r" +",
+        location!(),
+        r"(?:(?:microsoft|ms) +)?",
+        r"((?:t|te|tea)[ .‐‑–—-]+[a-z]{2,5}|[a-z][a-z.‐‑–—-]{2,14})\b"
+    );
     let token = candidate.captures(text)?.get(1)?;
-    let key = |word: &str| word.replace(['-', '.'], "").to_ascii_lowercase();
+    let key = |word: &str| {
+        word.replace([' ', '-', '.', '‐', '‑', '–', '—'], "")
+            .to_ascii_lowercase()
+    };
     let heard = key(token.as_str());
     let wanted = key(product);
-    if !heard.is_ascii() || !one_letter_apart(heard.as_bytes(), wanted.as_bytes()) {
+    // A single spoken initial followed by a vowel and "ms" can lose the
+    // vowel pair. Never match an unsplit name such as "Toms".
+    let split_vowel =
+        active == Channel::Teams && pattern!(r"^t[ .‐‑–—-]+[aeiou]ms$").is_match(token.as_str());
+    if !heard.is_ascii()
+        || !split_vowel && heard != wanted && !one_letter_apart(heard.as_bytes(), wanted.as_bytes())
+    {
         return None;
     }
     let mut edit = text.to_owned();

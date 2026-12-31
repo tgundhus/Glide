@@ -73,7 +73,7 @@ fn fits(goal: &Goal, node: &Node) -> bool {
 pub(super) fn reaches(goal: &Goal, node: &Node) -> bool {
     let wanted = terms(goal, &goal.subject);
     matches!(
-        priority(goal, &wanted, node),
+        priority(goal, &wanted, search_scope(&wanted), node),
         Some(Priority::Literal | Priority::Localized | Priority::Translation)
     )
 }
@@ -114,31 +114,84 @@ fn localized(wanted: &[String], visible: &[String]) -> bool {
     };
     // A generic search field can have a scope, such as “Søk produkter”.
     // Never discard a scope the user supplied or use a translation as a fallback.
+    if key == "search" && search_scope(visible).is_some() {
+        return true;
+    }
     (visible.len() == 1 || key == "search" && visible.len() == 2)
         && visible.iter().any(|term| common_label(term) == Some(key))
 }
 
-fn priority(goal: &Goal, wanted: &[String], node: &Node) -> Option<Priority> {
-    if wanted.is_empty() {
+pub(super) fn scoped_search(goal: &Goal) -> bool {
+    search_scope(&terms(goal, &goal.subject)).is_some()
+}
+
+// Match the complete scope, including Norwegian search compounds. Never stem
+// arbitrary names or treat a matching "search" alone as evidence for a scope.
+fn search_scope(words: &[String]) -> Option<&'static str> {
+    let scope = match words {
+        [verb, scope] if common_label(verb) == Some("search") => scope.as_str(),
+        [scope, verb] if common_label(verb) == Some("search") => scope.as_str(),
+        [verb, prep, scope]
+            if matches!(
+                (verb.as_str(), prep.as_str()),
+                ("search", "for") | ("søk", "etter")
+            ) =>
+        {
+            scope.as_str()
+        }
+        [compound] => compound
+            .strip_suffix("søk")
+            .or_else(|| compound.strip_suffix("søket"))?,
+        _ => return None,
+    };
+    Some(match scope {
+        "product" | "products" | "produkt" | "produkter" | "produktene" => "products",
+        "customer" | "customers" | "kunde" | "kunder" | "kundene" => "customers",
+        "project" | "projects" | "prosjekt" | "prosjekter" | "prosjektene" => "projects",
+        "file" | "files" | "fil" | "filer" | "filene" => "files",
+        "folder" | "folders" | "mappe" | "mapper" | "mappene" => "folders",
+        "document" | "documents" | "dokument" | "dokumenter" | "dokumentene" => "documents",
+        "app" | "apps" | "apper" | "appene" => "apps",
+        "settings" | "innstillinger" | "innstillingar" => "settings",
+        _ => return None,
+    })
+}
+
+fn priority(goal: &Goal, wanted: &[String], scope: Option<&str>, node: &Node) -> Option<Priority> {
+    let direct = fits(goal, node);
+    let intermediate = goal.effect != Some(Effect::Point)
+        && matches!(node.effect, Effect::Expand | Effect::Select);
+    if wanted.is_empty() || !(direct || intermediate) {
         return None;
     }
     let visible = terms(goal, &node.label);
     let overlap = wanted.iter().filter(|term| visible.contains(term)).count();
+    let reviewable = direct && matches!(goal.effect, Some(Effect::Point | Effect::Focus));
     // A reviewed location or field can be named in another language. Permit
     // a translation, but reject partial matches that drop distinguishing words.
-    if overlap == wanted.len() && fits(goal, node) {
-        Some(Priority::Literal)
-    } else if overlap != 0 {
+    if overlap == wanted.len() && direct {
+        return Some(Priority::Literal);
+    }
+    if reviewable && let Some(scope) = scope {
+        if let Some(actual) = search_scope(&visible) {
+            return (actual == scope).then_some(Priority::Localized);
+        }
+        if visible
+            .iter()
+            .any(|term| common_label(term) == Some("search"))
+        {
+            return None;
+        }
+    }
+    if overlap != 0 {
         None
-    } else if fits(goal, node) && matches!(goal.effect, Some(Effect::Point | Effect::Focus)) {
+    } else if reviewable {
         if localized(wanted, &visible) {
             Some(Priority::Localized)
         } else {
             Some(Priority::Translation)
         }
-    } else if goal.effect != Some(Effect::Point)
-        && matches!(node.effect, Effect::Expand | Effect::Select)
-    {
+    } else if intermediate {
         Some(Priority::Intermediate)
     } else {
         None
@@ -154,19 +207,20 @@ fn ranked(
     limit: usize,
 ) -> Vec<(Priority, Node)> {
     let wanted = terms(goal, &goal.subject);
+    let scope = search_scope(&wanted);
     let mut candidates = nodes
         .iter()
         .filter(|node| {
             (!node.done || goal.effect == Some(Effect::Point)) && !used.contains(&node.id)
         })
-        .filter_map(|node| {
-            let priority = priority(goal, &wanted, node)?;
-            safe(node).then_some((priority, node))
-        })
+        .filter_map(|node| Some((priority(goal, &wanted, scope, node)?, node)))
         .collect::<Vec<_>>();
     candidates.sort_by_key(|(priority, _)| *priority);
     candidates
         .into_iter()
+        // Apply the same safety checks before the cap, but stop scanning
+        // labels once all slots are filled in stable priority order.
+        .filter(|(_, node)| safe(node))
         .take(limit)
         .map(|(priority, node)| {
             let mut node = node.clone();
@@ -526,6 +580,100 @@ mod tests {
                 )
                 .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn scoped_search_survives_both_limits_and_requires_local_review() {
+        use super::super::intent::{Intent, parse};
+        let used = HashSet::new();
+        let stop = AtomicBool::new(false);
+        for (text, label) in [
+            ("Focus the product search field", "Søk produkter"),
+            ("Fokuser på produktsøket", "Search for products"),
+            ("Focus search for products", "Search produkter"),
+            ("Fokuser på søk etter prosjekter", "Project search"),
+            ("Find the project search", "Prosjektsøk"),
+        ] {
+            let Intent::Navigate(mut goals) = parse(text).unwrap() else {
+                panic!("expected a navigation goal");
+            };
+            let goal = goals.pop_front().unwrap();
+            let mut fields = (0..20)
+                .map(|i| control(&format!("Section {i}"), Effect::Focus))
+                .collect::<Vec<_>>();
+            fields.insert(0, control("Søk kunder", Effect::Focus));
+            fields.insert(16, control(label, Effect::Focus));
+            assert!(exact(&goal, &fields).unwrap().is_none());
+            for limit in [8, 16] {
+                let list = ranked(&goal, &fields, &used, limit);
+                assert_eq!(list.len(), limit);
+                assert_eq!(list[0].1.label, label);
+                assert!(list.iter().all(|(_, n)| n.label != "Søk kunder"));
+            }
+            assert!(local(&goal, &fields, &used, || None, None, &stop).is_none());
+            let proposed = local_with(&goal, &fields, &used, &stop, |options| {
+                assert!(options[0].1.contains(label));
+                Ok(Some(options[0].0.clone()))
+            })
+            .unwrap();
+            assert_eq!(Some(proposed.effect), goal.effect);
+            assert!(reaches(&goal, &proposed));
+            fields.push(control(label, Effect::Focus));
+            assert!(local_with(&goal, &fields, &used, &stop, |_| panic!("ambiguous")).is_none());
+        }
+    }
+
+    #[test]
+    fn conflicting_search_scopes_skip_inference_and_cannot_prove_the_goal() {
+        let goal = Goal {
+            text: "Focus the product search field".into(),
+            subject: "product search".into(),
+            effect: Some(Effect::Focus),
+        };
+        let fields = [
+            "Søk",
+            "Søk kunder",
+            "Søk etter filer",
+            "Prosjektsøk",
+            "Søk apper",
+            "Søk mapper",
+            "Søk dokumenter",
+            "Søk innstillinger",
+        ]
+        .map(|label| control(label, Effect::Focus));
+        assert!(fields.iter().all(|node| !reaches(&goal, node)));
+        assert!(
+            local_with(
+                &goal,
+                &fields,
+                &HashSet::new(),
+                &AtomicBool::new(false),
+                |_| panic!("no viable target")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn safety_filter_precedes_both_shortlist_limits() {
+        let goal = Goal {
+            text: "Focus search".into(),
+            subject: "search".into(),
+            effect: Some(Effect::Focus),
+        };
+        let mut fields = (0..20)
+            .map(|i| control(&format!("Search contacts {i}"), Effect::Focus))
+            .collect::<Vec<_>>();
+        fields.extend((0..24).map(|i| control(&format!("Section {i}"), Effect::Focus)));
+        fields.push(control("Søk produkter", Effect::Focus));
+        for limit in [8, 16] {
+            let list = ranked(&goal, &fields, &HashSet::new(), limit);
+            assert_eq!(list.len(), limit);
+            assert_eq!(list[0].1.label, "Søk produkter");
+            for (i, (_, node)) in list[1..].iter().enumerate() {
+                assert_eq!(node.label, format!("Section {i}"));
+            }
         }
     }
 

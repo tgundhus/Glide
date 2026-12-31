@@ -44,7 +44,7 @@ Type **Set up Glide** or **Sett opp Glide** in the bar, or choose **Settings →
 | Reply voices | Enable **Read answers aloud** to hear local English and Norwegian replies to voice questions. |
 | Meeting Assistant | Installs the local meeting components and Whisper Turbo if needed. |
 
-**Voice acceleration.** Packages with the optional Vulkan runtime try your GPU for Whisper commands. Glide loads the model while you speak. The first request can take several seconds, especially after a driver update. Glide releases the decoder after two minutes of inactivity. Meeting transcription and Vosk use the CPU.
+**Voice acceleration.** Packages with the optional Vulkan runtime try your GPU for Whisper commands. Glide loads the model while you speak. The first request can take several seconds, especially after a driver update. Glide releases the decoder after two minutes of inactivity. Meeting transcription and Vosk use the CPU. Type **Glide status** to see whether the GPU worker is running, Glide will check it on the next command, or the CPU is in use. Checking status doesn’t start a model.
 
 If GPU startup fails or the worker stops responding, Glide switches to the CPU for the rest of that session. Only speech recognition can retry. To use the CPU from the start, quit Glide, then run these commands in PowerShell from the folder containing `Glide.exe`.
 
@@ -61,6 +61,10 @@ To try the GPU again, quit Glide and launch it from File Explorer.
 
 Exact commands work while Veya loads. Try “Next tab then zoom in” or “Open my email and check my calendar for today”. The latter opens the mail and calendar views. It doesn't read out your appointments. You can also ask “Hva er klokka?” or “Which app am I in?” locally. App identification requires active window recognition.
 
+With recent chat enabled and Anonymous mode off, ask “Which application am I using?” and follow with “What version is it?” within a minute. Try “Hvilken app bruker jeg?” and “Hvilken versjon er det?” in Norwegian. Glide checks that the same app and window are still active. It reports the executable version when Windows can verify it. This is a local lookup. A file version alone doesn’t identify a game edition or the version of a website.
+
+For a window with several search fields, try “Point to the project search” or “Pek på prosjektsøket”. Glide filters the visible controls by their labels before asking Veya to rank candidates. A point request never turns into a click.
+
 Describe an app by what you need it for. Try “Open something for taking notes” or “Åpne noe for å spille musikk”. Glide checks the installed apps and resolves the whole sequence before starting. If several apps fit and there’s no clear default, use the app’s full Start name. For less familiar requests, Veya can rank app roles or visible controls locally and suggest a match. Voice commands include the detected language when available.
 
 - **Open my email and check my calendar for today** or **Åpne e-posten min og sjekk kalenderen min i dag**. Choose your destination under **Apps → Mail and calendar**. **Find Outlook accounts** offers possible inboxes for you to select and add. Desktop Outlook needs a verified calendar view. For tomorrow, Glide checks the selected date. A count covers only visible entries.
@@ -76,7 +80,7 @@ For eligible unfamiliar navigation, Glide can offer a provider-assisted plan for
 
 ### Names and inboxes
 
-In **All settings → Apps**, choose **Spelling hints**. Select **Contact** or **App**, enter what Glide heard and the preferred spelling, then choose **Add spelling → Save**. Use **Edit a saved spelling** to update or remove one. Whisper can use a limited set of preferred spellings, with recent edits first. A hint cannot select a recipient, rewrite your message or authorize an action.
+In **All settings → Apps**, choose **Spelling hints**. Select **Contact** or **App**, enter what Glide heard and the preferred spelling, then choose **Add spelling → Save**. Use **Edit a saved spelling** to update or remove one. Whisper can use a limited set of preferred spellings, with recent edits first. With Turbo in Automatic mode, Glide can use spare room in the local hint list for common English and Norwegian desktop words. A hint cannot select a recipient, rewrite your message or authorize an action.
 
 To add several entries, choose **Import names and inboxes**. **Copy prompt** gives you a generic request to paste into an assistant yourself. You can also prepare the JSON directly. This example uses fictional data.
 
@@ -107,7 +111,7 @@ In **Provider**, choose **No provider** to keep questions local. To handle eligi
 
 With a provider connected, **Ask automatically** allows eligible unanswered questions to go to that provider. This setting, window sharing and recent chat default to on. You can turn them off independently. If you name a specific provider in a question, Glide checks the selection first. A mismatch stops the request. With window recognition and sharing enabled, a visual question can include one fresh image of the active window, app metadata and an available game build. Verified game windows can qualify for automatic sharing. Other eligible windows require review. Glide stops if it cannot verify the original window. It does not share a whole monitor or retain images in chat history.
 
-**Include recent chat in follow-ups** keeps up to ten text exchanges and 4,000 UTF-16 code units in memory for five minutes after the latest answer. History is scoped to the same window and profile. Glide keeps eligible text from cited answers without the link destinations. Short follow-ups such as “What now?” or “Hva nå?” can request a fresh view of the same visual topic under the usual sharing settings. **Anonymous mode** pauses personal memory, saved inboxes and chat context. It preserves prior records and choices. Provider sharing, recorded audio and transcripts have separate controls.
+**Include recent chat in follow-ups** keeps up to ten text exchanges and 4,000 UTF-16 code units in memory for five minutes after the latest answer. History is scoped to the same window and profile. For reviewed screenshots outside games, Glide also checks the window title. In supported browsers it checks the selected tab and document. If Windows can’t identify the tab or document, the reviewed image can be used for one question only. Content can still change inside a live page. Glide keeps eligible text from cited answers without the link destinations. Short follow-ups such as “What now?” or “Hva nå?” can request a fresh view of the same visual topic under the usual sharing settings. **Anonymous mode** pauses personal memory, saved inboxes and chat context. It preserves prior records and choices. Provider sharing, recorded audio and transcripts have separate controls.
 
 Both local history options require opt-in and window recognition. **Remember apps I use** can observe app changes while Glide is hidden. **Remember people and sites** records names and domains during Glide interactions. These histories are encrypted locally and retained for 30 days. Use **Clear local history** or **Clear confirmed speaker names** for the corresponding records.
 

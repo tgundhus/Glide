@@ -1,6 +1,58 @@
 use super::{Step::*, parse};
 
 #[test]
+fn the_dated_view_satisfies_a_repeated_calendar_destination() {
+    for text in [
+        "Open my calendar and show me today's meetings.",
+        "Åpne kalenderen og vis meg dagens avtaler",
+    ] {
+        assert_eq!(parse(text), Some(vec![Calendar { today: true }]), "{text}");
+    }
+    assert_eq!(
+        parse("Open my inbox and show me today's meetings."),
+        Some(vec![Mail, Calendar { today: true }])
+    );
+}
+
+#[test]
+fn browser_pairs_and_spoken_inbox_require_the_entire_command() {
+    for text in [
+        "neste fane og zoom inn",
+        "neste fanne og zoom inn",
+        "next tab and then zoom in",
+        "neste fane, og så zoom inn",
+    ] {
+        assert_eq!(
+            super::direct_plan(text),
+            Some(vec![Browser("next_tab".into()), Browser("zoom_in".into())]),
+            "{text}"
+        );
+    }
+    for text in [
+        "neste fane og send",
+        "ikke neste fanne og zoom inn",
+        "neste fanne og send",
+        "next tab and zoom in and click",
+        "åpne posten min",
+        "åpne posten min og send",
+        "ikke åpne posten min og sjekk kalenderen min i dag",
+    ] {
+        assert!(super::direct_plan(text).is_none(), "{text}");
+    }
+    for text in [
+        "Sett fokus på søkefeltet",
+        "Fokuser på søkeboksen",
+        "Focus the product search field",
+    ] {
+        assert!(
+            parse(text).is_none(),
+            "app plan shadowed control request {text}"
+        );
+        assert!(crate::navigation::parse(text).is_some(), "{text}");
+    }
+}
+
+#[test]
 fn mail_and_calendar_are_scoped_to_complete_requests() {
     for text in [
         "Open my email and check my calendar for today.",
@@ -12,6 +64,8 @@ fn mail_and_calendar_are_scoped_to_complete_requests() {
         "Open my inbox and after that tell me if I have meetings on my calendar today",
         "Åpne e-posten min og sjekk kalenderen min i dag",
         "Åpne Inboxen og sjekk kalenderen min i dag.",
+        "Åpne posten min og sjekk kalenderen min i dag.",
+        "Åpne posten og vis meg dagens kalender.",
         "Kan du åpne innboksen min og så vise meg dagens kalender?",
         "Gå inn på e-postinnboksen min og sjekk hva som står på kalenderen min i dag",
         "Kan du åpne opp mailen min og vise meg hvilke møter jeg har i dag?",
@@ -211,6 +265,8 @@ fn bilingual_common_actions_and_windows() {
         ("Gå tilbake til Outlook", Focus("Outlook".into())),
         ("Go back to the previous page", Browser("back".into())),
         ("Kan du gå til neste fane?", Browser("next_tab".into())),
+        ("Gå til forrige fanen.", Browser("previous_tab".into())),
+        ("Gå til neste fanen.", Browser("next_tab".into())),
         (
             "Alright, zoom in a little, please.",
             Browser("zoom_in".into()),

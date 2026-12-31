@@ -6,6 +6,7 @@ mod identity;
 mod review;
 
 use crate::catalog::Target;
+pub(crate) use identity::LocalApp;
 use identity::{Binding, Scope};
 use std::sync::{
     Arc, Mutex,

@@ -64,7 +64,7 @@ fn goal(text: &str, explicit: bool) -> Option<Goal> {
         return None;
     }
     let parts = re!(
-        r"^(?:(focus(?: on)?|(?:place|move|put|position) (?:the |my )?(?:cursor|caret) (?:in|on)|fokuser(?: på)?|(?:sett|flytt) markøren i)|",
+        r"^(?:(focus(?: on)?|(?:place|move|put|position) (?:the |my )?(?:cursor|caret) (?:in|on)|fokuser(?: på)?|sett fokus på|(?:sett|flytt) markøren i)|",
         r"(select|choose|switch to|velg|bytt til)|",
         r"(expand|reveal|utvid)|",
         r"(collapse|fold|hide|skjul|lukk)|",

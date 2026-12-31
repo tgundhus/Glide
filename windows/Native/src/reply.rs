@@ -50,8 +50,19 @@ fn command_prefix(first: &str) -> Option<Language> {
 }
 
 pub(crate) fn spoken_locale(text: &str, detected: Option<Language>) -> Option<Language> {
-    let first = text.split_whitespace().next().unwrap_or_default();
-    command_prefix(&first.to_lowercase()).or(detected)
+    let mut words = text.split_whitespace();
+    let first = words.next().unwrap_or_default().to_lowercase();
+    match first.as_str() {
+        "can" | "could" | "will" | "would"
+            if words.next().is_some_and(|w| w.eq_ignore_ascii_case("you")) =>
+        {
+            Some(Language::English)
+        }
+        "kan" | "kunne" | "vil" if words.next().is_some_and(|w| w.eq_ignore_ascii_case("du")) => {
+            Some(Language::Norwegian)
+        }
+        _ => command_prefix(&first).or(detected),
+    }
 }
 
 // Keep ReplyLanguage's whole-word rules. Quoted labels and URLs often use

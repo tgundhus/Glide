@@ -176,12 +176,21 @@ pub(crate) const VOSK_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-pub(crate) fn installed(dir: &Path) -> Option<Pack> {
+pub(crate) fn status(dir: &Path) -> &'static str {
+    let Some(pack) = crate::profile::Profile::read()
+        .ok()
+        .and_then(|p| installed(dir, &p))
+    else {
+        return "Set up in Downloads";
+    };
+    accelerator::status(&pack)
+}
+
+pub(crate) fn installed(dir: &Path, profile: &crate::profile::Profile) -> Option<Pack> {
     if !dir.is_absolute() {
         return None;
     }
     let models = crate::veya::local_app_data()?.join(r"Clicky\models");
-    let profile = crate::profile::Profile::read().ok()?;
     let setting = match profile.value.get("VoiceMode") {
         None | Some(serde_json::Value::Null) => None,
         Some(value) => Some(value.as_str()?).filter(|mode| !mode.is_empty()),
@@ -393,7 +402,7 @@ fn decoder() -> &'static mpsc::SyncSender<Job> {
                         let result = match &mut model {
                             Some((current, loaded)) if *current == pack => match loaded {
                                 Ok(engine) => {
-                                    let hints = hints.for_decode(&aborted);
+                                    let hints = hints.for_decode(&aborted, &pack.mode);
                                     engine.recognize(&pack, &pcm, &aborted, &hints)
                                 }
                                 Err(code) => Err(*code),
@@ -626,7 +635,7 @@ fn capture(
     }
 }
 
-// Pin the shipped CPU runtime and hold file locks until the loader has
+// Pin the selected speech runtime and hold file locks until the loader has
 // resolved its imports. Never search the current directory, PATH or a profile.
 fn verified(path: &Path, digest: &str) -> Result<File, &'static str> {
     if !path.is_absolute() {
@@ -1038,7 +1047,7 @@ impl Model {
         } else {
             None
         };
-        // SAFETY: the pinned CPU runtime exports the exact ABI above. Only this thread
+        // SAFETY: the pinned runtime exports the exact ABI above. Only this thread
         // uses ctx. The cancellation token and 16 kHz PCM remain live through the
         // synchronous decode. Validate segment/token indexes before reading results.
         unsafe {
@@ -1141,6 +1150,15 @@ mod tests {
             spoken_locale("Send til Åse: Open the link", Some(Norwegian)),
             Some(Norwegian)
         );
+        assert_eq!(
+            spoken_locale("Could you show me my inbox?", None),
+            Some(English)
+        );
+        assert_eq!(
+            spoken_locale("Kan du åpne Teams?", Some(English)),
+            Some(Norwegian)
+        );
+        assert_eq!(spoken_locale("Will Smith", None), None);
         assert_eq!(spoken_locale("Åse Lindvik", None), None);
     }
 

@@ -75,7 +75,12 @@ fn polite(text: &str) -> &str {
 }
 
 fn norsk(text: &str) -> bool {
-    re!(r"\b(?:jeg|kan du|[åo]pne|vis|sjekk|min|inboxen|innboks(?:en|a)?|mailen|postkass(?:a|en?)|dagens|kalender(?:en)?|i dag|i morgen|skriv|e-?post(?:en)?|til|søk|finn|spill|ja|avbryt)\b").is_match(text)
+    re!(r"\b(?:jeg|kan du|[åo]pne|vis(?:e)?|sjekk(?:e)?|min|inboxen|innboks(?:en|a)?|mailen|postkass(?:a|en?)|dagens|kalender(?:en)?|",
+        r"agendaen|timeplanen|i ?dag|i ?(?:morgen|morra|morgon)|les(?:e)?|skriv|e-?post(?:en)?|til|søk|finn|spill|ja|avbryt)\b").is_match(text)
+}
+
+pub(crate) fn message_read(text: &str) -> bool {
+    navigation::message_read(polite(text))
 }
 
 pub fn matches(text: &str) -> bool {
@@ -279,15 +284,19 @@ pub fn run(
     if let Some(search) = browser::search(phrase) {
         return browser::open_search(&mut run, search);
     }
-    let Some(request) = navigation::parse(phrase) else {
-        return Err(if run.no {
-            "Jeg kunne ikke bekrefte hele forespørselen. Ingenting ble åpnet."
-        } else {
+    let request = navigation::parse(phrase).ok_or_else(|| unsupported(phrase, run.no))?;
+    run.navigation(request)
+}
+
+fn unsupported(phrase: &str, no: bool) -> &'static str {
+    match (navigation::message_read(phrase), no) {
+        (true, true) => "Jeg kan åpne innboksen, men kan ikke lese e-poster. Ingenting ble åpnet.",
+        (true, false) => "I can open your inbox, but I can’t read emails. Nothing was opened.",
+        (false, true) => "Jeg kunne ikke bekrefte hele forespørselen. Ingenting ble åpnet.",
+        (false, false) => {
             "I couldn’t verify the whole mail or calendar request. Nothing was opened."
         }
-        .into());
-    };
-    run.navigation(request)
+    }
 }
 
 #[cfg(test)]
@@ -302,6 +311,54 @@ mod tests {
 
     use super::*;
     use crate::{natural, plan};
+
+    #[test]
+    fn reading_private_mail_is_explained_locally_without_a_partial_launch() {
+        for (text, reason) in [
+            (
+                "Åpne Inboxen og les den siste meldingen.",
+                "kan ikke lese e-poster",
+            ),
+            (
+                "Kan du lese opp den siste e-posten min?",
+                "kan ikke lese e-poster",
+            ),
+            (
+                "Open my inbox, then read the last message.",
+                "can’t read emails",
+            ),
+            ("Read my latest email.", "can’t read emails"),
+            (
+                "Open Gmail and read my latest message.",
+                "can’t read emails",
+            ),
+            (
+                "Open Outlook and read the last message.",
+                "can’t read emails",
+            ),
+            (
+                "Åpne Outlook og les den siste meldingen.",
+                "kan ikke lese e-poster",
+            ),
+        ] {
+            let text = natural::normalize(text);
+            let phrase = polite(&text);
+            assert!(plan::parse(&text).is_none(), "{text}");
+            assert!(!crate::messages::matches(&text), "{text}");
+            assert!(matches(&text), "{text}");
+            assert!(!compose::starts(phrase));
+            assert!(browser::search(phrase).is_none());
+            assert!(navigation::parse(phrase).is_none(), "{text}");
+            assert!(unsupported(phrase, norsk(&text)).contains(reason), "{text}");
+        }
+        for phrase in [
+            "Read the last message in Teams",
+            "Les den siste meldingen",
+            "How can I read an email",
+        ] {
+            assert!(!navigation::message_read(phrase), "{phrase}");
+        }
+    }
 
     #[test]
     fn spoken_views_reach_the_selected_account_without_reparsing() {

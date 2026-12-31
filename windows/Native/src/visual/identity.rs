@@ -4,12 +4,13 @@ use crate::catalog::{self, Target, windows_live};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use windows::Win32::{
-    Foundation::{HANDLE, HWND},
+    Foundation::{FILETIME, HANDLE, HWND},
     Storage::FileSystem::{
         FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
         FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW,
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
     },
+    System::Threading::GetProcessTimes,
     UI::WindowsAndMessaging::{
         GetDesktopWindow, GetShellWindow, GetWindowDisplayAffinity, GetWindowInfo, GetWindowTextW,
         WINDOWINFO, WS_EX_LAYERED,
@@ -71,7 +72,7 @@ impl Binding {
         self.scope == Scope::Reviewed && game(&self.target.process).is_none()
     }
 
-    pub fn pin(&self) -> Option<(Owned<HANDLE>, String)> {
+    fn image(&self) -> Option<(Owned<HANDLE>, String)> {
         let target = &self.target;
         let (handle, path) = windows_live::image(target.pid)?;
         if !catalog::fixed_drive(&path)
@@ -82,6 +83,12 @@ impl Binding {
         {
             return None;
         }
+        Some((handle, path))
+    }
+
+    pub fn pin(&self) -> Option<(Owned<HANDLE>, String)> {
+        let target = &self.target;
+        let (handle, path) = self.image()?;
         let resource = Resource::open(&path);
         let metadata = if self.reviewed_app() {
             let build = resource.as_ref().and_then(|r| r.file_version());
@@ -90,6 +97,54 @@ impl Binding {
             resource?.metadata(&target.process, Path::new(&path))?
         };
         self.current().then_some((handle, metadata))
+    }
+}
+
+// Lives only for the current local question. A second question must acquire
+// a new handle and prove it still refers to the same process and window.
+pub(crate) struct LocalApp {
+    binding: Binding,
+    _process: Owned<HANDLE>,
+    path: String,
+    pub stamp: [u8; 32],
+}
+
+impl LocalApp {
+    pub fn bind(target: &Target) -> Option<Self> {
+        let binding = Binding::new(target, Scope::Reviewed)?;
+        if !binding.reviewed_app() {
+            // Preserve the extra product and publisher checks for game windows.
+            binding.pin()?;
+        }
+        let (process, path) = binding.image()?;
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: The query handle is pinned and all four outputs are local.
+        unsafe {
+            GetProcessTimes(*process, &mut created, &mut exited, &mut kernel, &mut user).ok()?;
+        }
+        let stamp = Sha256::new()
+            .chain_update(binding.stamp)
+            .chain_update(created.dwHighDateTime.to_le_bytes())
+            .chain_update(created.dwLowDateTime.to_le_bytes())
+            .finalize()
+            .into();
+        Some(Self {
+            binding,
+            _process: process,
+            path,
+            stamp,
+        })
+    }
+
+    pub fn file_version(&self) -> Option<String> {
+        Resource::open(&self.path)?.file_version()
+    }
+
+    pub fn current(&self) -> bool {
+        self.binding.current()
     }
 }
 

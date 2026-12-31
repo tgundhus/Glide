@@ -107,7 +107,9 @@ fn shortcut(phrase: &str) -> Option<&'static str> {
         | "go to the next tab"
         | "take me to the next tab"
         | "neste fane"
+        | "neste fanne"
         | "gå til neste fane"
+        | "gå til neste fanen"
         | "bytt til neste fane"
         | "gå til den neste fanen" => "next_tab",
         "previous tab"
@@ -117,7 +119,9 @@ fn shortcut(phrase: &str) -> Option<&'static str> {
         | "go to the previous tab"
         | "take me to the previous tab"
         | "forrige fane"
+        | "forrige fanne"
         | "gå til forrige fane"
+        | "gå til forrige fanen"
         | "bytt til forrige fane"
         | "gå til den forrige fanen" => "previous_tab",
         "zoom in"
@@ -393,10 +397,26 @@ pub(crate) fn quick_views(text: &str) -> Option<Vec<Step>> {
         "; ",
     ] {
         if let Some((first, last)) = text.split_once(join)
-            && quick_view(first.trim_end_matches([',', '.', ';']), false) == Some(Step::Mail)
             && let Some(calendar @ Step::Calendar { .. }) = quick_view(last, true)
         {
-            return Some(vec![Step::Mail, calendar]);
+            let first = first.trim_end_matches([',', '.', ';']);
+            let initial = quick_view(first, false);
+            if initial == Some(Step::Calendar { today: false })
+                && calendar == (Step::Calendar { today: true })
+            {
+                // The dated destination already satisfies the first clause.
+                return Some(vec![calendar]);
+            }
+            // Norwegian ASR can drop the "e" in e-posten. Only a complete
+            // calendar clause disambiguates this from the postal service.
+            if initial == Some(Step::Mail)
+                || matches!(
+                    first,
+                    "åpne posten" | "åpne posten min" | "sjekk posten min" | "gå til posten min"
+                )
+            {
+                return Some(vec![Step::Mail, calendar]);
+            }
         }
     }
     None
@@ -645,6 +665,10 @@ fn app(name: &str) -> Option<String> {
 fn focus(text: &str) -> Option<Step> {
     let captures = re!(r"^(?:(?:focus(?: on)?|activate|switch(?: back)? to|go back to|return to|bring forward|bring back|fokuser(?: på)?|bytt til|sett fokus på|aktiver|gå tilbake til|ta frem|hent fram) (.+)|(?:take|bring|get|put|move|set) (.+?) (?:into focus|in focus|to the front|to the foreground|back up|in front of me|forward)|(?:ta|få|hent|sett) (.+?) (?:frem|fram|i fokus|i forgrunnen))$").captures(text)?;
     let name = captures.iter().skip(1).flatten().next()?.as_str();
+    if re!(r"\b(?:søkefelt(?:et)?|søkeboks(?:en)?|søkelinje[n]?)$").is_match(name) {
+        // Leave a request to focus a visible search field to navigation.
+        return None;
+    }
     app(name).map(Step::Focus)
 }
 
@@ -812,6 +836,15 @@ pub(crate) fn direct_plan(phrase: &str) -> Option<Vec<Step>> {
         && let (Some(first), Some(last)) = (quick(first), quick(last))
     {
         return Some(vec![first, last]);
+    }
+    // Both halves must be exact browser shortcuts. Never split app names
+    // or treat quoted text as a second instruction.
+    if let Some((first, last)) = [" and then ", " og så ", " and ", " og "]
+        .iter()
+        .find_map(|join| command.split_once(join))
+        && let (Some(a), Some(b)) = (shortcut(first.trim_end_matches(',')), shortcut(last))
+    {
+        return Some(vec![Step::Browser(a.into()), Step::Browser(b.into())]);
     }
     if let Some(("open" | "åpne" | "opne", address)) = command.split_once(' ')
         && let Some((

@@ -27,11 +27,7 @@ impl Host {
         } else {
             "Will restart on next command"
         };
-        let speech = if voice::installed(&self.dir).is_some() {
-            "Model installed"
-        } else {
-            "Set up in Downloads"
-        };
+        let speech = voice::status(&self.dir);
         let apps = if self.pending.is_some() {
             "Indexing apps…".to_string()
         } else {

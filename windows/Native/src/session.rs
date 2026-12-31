@@ -132,6 +132,7 @@ struct Host {
     model: LocalModel<veya::Client>,
     helper: Option<executor::Executor>,
     chat: chat::Chat,
+    app_subject: facts::Subject,
     speaker: reply::Speaker,
     memory: Memory,
     meeting: meeting::Assistant,
@@ -251,6 +252,7 @@ impl Host {
             model: LocalModel::Starting(model),
             helper,
             chat: chat::Chat::default(),
+            app_subject: facts::Subject::default(),
             speaker: reply::Speaker::default(),
             memory,
             meeting: meeting::Assistant::default(),
@@ -302,6 +304,7 @@ impl Host {
     }
 
     fn settings(&mut self, stop: &AtomicBool, downloads: bool) -> Result<Reply, String> {
+        self.app_subject = facts::Subject::None;
         if stop.load(Ordering::Acquire) {
             return Ok(Reply::Hide);
         }
@@ -573,6 +576,11 @@ impl Host {
         if !ready? {
             return Err("Still checking installed apps. Try again or specify a browser.".into());
         }
+        // Only navigation can review a translated search field while retaining
+        // the requested scope. Keep complete workflows on their original path.
+        if matches!(steps.as_slice(), [plan::Step::Point(_)]) && navigation::scoped_point(text) {
+            return Ok(Vec::new());
+        }
         Ok(steps)
     }
 
@@ -648,6 +656,7 @@ impl Host {
         if stop.load(Ordering::Acquire) {
             return Ok(Reply::Hide);
         }
+        let mut subject = std::mem::take(&mut self.app_subject);
         let command = text.to_lowercase();
         if status::matches(&command) {
             return Ok(self.status());
@@ -732,7 +741,10 @@ impl Host {
                 "I couldn’t verify the destination. Check the app and Glide's active window settings.".into()
             });
         }
-        if let Some(answer) = facts::answer(exact, binding, &self.catalog, &self.prefs) {
+        if let Some(answer) =
+            facts::answer(exact, binding, &self.catalog, &self.prefs, &mut subject)
+        {
+            self.app_subject = subject;
             self.chat.clear();
             self.read_answer(input, text, &answer, stop);
             return Ok(Reply::Done(answer));
@@ -886,7 +898,7 @@ impl Host {
                 }
                 if Profile::read()?.key() != self.prefs.profile_key {
                     mail::clear();
-                    return Err("Settings changed. Restart listening.".into());
+                    return Err("Settings changed. Open and close Settings, then try again.".into());
                 }
                 let voice::Transcript { text, language } = command.line;
                 if !command.joined
@@ -975,7 +987,11 @@ impl Host {
                 self.submit(text, origin, pid, Input::Voice(language), cancel)
             }
             Request::Voice { origin, pid, hold } => {
-                let pack = voice::installed(&self.dir)
+                let profile = Profile::read()?;
+                if profile.key() != self.prefs.profile_key {
+                    return Err("Settings changed. Open and close Settings, then try again.".into());
+                }
+                let pack = voice::installed(&self.dir, &profile)
                     .ok_or("Open Settings → Downloads and install a speech model.")?;
                 if self.prefs.context && !self.prefs.anonymous {
                     self.refresh_catalog();
@@ -983,8 +999,9 @@ impl Host {
                 let hints = if !pack.uses_hints() {
                     voice::Hints::default()
                 } else {
-                    voice::Hints::for_catalog(&self.catalog, &self.prefs, &self.memory)
+                    voice::Hints::for_catalog(&self.catalog, &self.prefs, &self.memory, &profile)
                 };
+                drop(profile);
                 if self.prefs.voice_toggle && !hold {
                     return self.continuous(signals, pack, hints);
                 }
@@ -1007,7 +1024,7 @@ impl Host {
                 }
                 if Profile::read()?.key() != self.prefs.profile_key {
                     mail::clear();
-                    return Err("Settings changed. Restart listening.".into());
+                    return Err("Settings changed. Open and close Settings, then try again.".into());
                 }
                 if let Some(review) = self.spoken_app_review(&text, language, Some((origin, pid))) {
                     return Ok(review);
@@ -1083,16 +1100,24 @@ fn desktop(dir: PathBuf) -> Result<(), String> {
                 .pending_review
                 .as_ref()
                 .map(|(until, _, _)| until.saturating_duration_since(Instant::now()));
-            let job = if let Some(left) = [host.chat.expires_in(), review, mail::expires_in()]
-                .into_iter()
-                .flatten()
-                .min()
+            let job = if let Some(left) = [
+                host.chat.expires_in(),
+                host.app_subject.expires_in(),
+                review,
+                mail::expires_in(),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
             {
                 match jobs.recv_timeout(left) {
                     Ok(job) => Some(job),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if host.chat.expires_in().is_some_and(|d| d.is_zero()) {
                             host.chat.clear();
+                        }
+                        if host.app_subject.expires_in().is_some_and(|d| d.is_zero()) {
+                            host.app_subject = facts::Subject::Unavailable;
                         }
                         if mail::expires_in().is_some_and(|d| d.is_zero()) {
                             mail::clear();
@@ -1120,6 +1145,7 @@ fn desktop(dir: PathBuf) -> Result<(), String> {
             }
             let reply = host.handle(request, &signals).unwrap_or_else(Reply::Done);
             if signals.cancel.load(Ordering::Acquire) {
+                host.app_subject = facts::Subject::None;
                 host.clear_pending();
                 mail::clear();
                 host.speaker.stop();
@@ -1308,11 +1334,47 @@ mod tests {
             model: LocalModel::Released,
             helper: None,
             chat: chat::Chat::default(),
+            app_subject: facts::Subject::default(),
             speaker: reply::Speaker::default(),
             memory: Memory::default(),
             meeting: meeting::Assistant::default(),
             pending_review: None,
         }
+    }
+
+    #[test]
+    fn only_single_scoped_points_defer_to_screen_navigation() {
+        let stop = AtomicBool::new(false);
+        let mut host = catalog_host(&[]);
+        for command in ["Point to the project search", "Pek på kundesøket"] {
+            let text = natural::normalize(command);
+            assert!(matches!(
+                plan::parse(&text).as_deref(),
+                Some([plan::Step::Point(_)])
+            ));
+            assert!(host.parse_plan(&text, &stop).unwrap().is_empty());
+            assert!(!app_purpose(&text) && !mail::matches(&text) && !messages::matches(&text));
+            assert!(navigation::scoped_point(&text));
+            assert!(navigation::parse(&text).is_some());
+        }
+        assert!(matches!(
+            host.parse_plan("point to the search", &stop)
+                .unwrap()
+                .as_slice(),
+            [plan::Step::Point(_)]
+        ));
+        assert!(matches!(
+            host.parse_plan("click the project search", &stop)
+                .unwrap()
+                .as_slice(),
+            [plan::Step::Click(_)]
+        ));
+        assert!(matches!(
+            host.parse_plan("open notepad then point to the project search", &stop)
+                .unwrap()
+                .as_slice(),
+            [plan::Step::Launch(_), plan::Step::Point(_)]
+        ));
     }
 
     #[test]

@@ -35,20 +35,22 @@ pub(crate) struct Hints {
 }
 
 impl Hints {
-    pub(crate) fn for_catalog(apps: &Catalog, prefs: &Prefs, memory: &Memory) -> Self {
+    pub(crate) fn for_catalog(
+        apps: &Catalog,
+        prefs: &Prefs,
+        memory: &Memory,
+        profile: &crate::profile::Profile,
+    ) -> Self {
         let allowed = prefs.context && !prefs.anonymous;
         let hints = Self::select(allowed, |name| {
             apps.resolve(name)
                 .is_some_and(|app| app.name.eq_ignore_ascii_case(name))
         });
-        if allowed
-            && let Ok(profile) = crate::profile::Profile::read()
-            && profile.key() == prefs.profile_key
-        {
+        if allowed {
             // Keep the installed product vocabulary stable when chats
             // change. User spellings take priority over recent history.
             let mut hints = hints.with_spellings(crate::aliases::spellings(&profile.value));
-            hints.context = memory.speech(&profile);
+            hints.context = memory.speech(profile);
             return hints;
         }
         hints
@@ -59,12 +61,22 @@ impl Hints {
         self
     }
 
-    pub(super) fn for_decode(mut self, cancel: &AtomicBool) -> Self {
+    pub(super) fn for_decode(mut self, cancel: &AtomicBool, mode: &str) -> Self {
         let recent = match (self.context.take(), self.scope) {
             (Some(context), Some(scope)) if !cancel.load(Ordering::Acquire) => context.terms(scope),
             _ => Vec::new(),
         };
-        self.with_spellings(recent)
+        let mut hints = self.with_spellings(recent);
+        // Use the remaining room only after local spelling and workspace
+        // hints. These are individual nouns, never command templates.
+        const TERMS: &str = ", tab, fane, zoom, e-post, innboksen";
+        if mode == "turbo-auto"
+            && let Some(words) = &hints.words
+            && words.len() + TERMS.len() <= 200
+        {
+            hints.words = Some(Arc::from(format!("{words}{TERMS}")));
+        }
+        hints
     }
 
     fn with_spellings(mut self, names: Vec<String>) -> Self {
@@ -243,7 +255,7 @@ mod tests {
         assert!(terms.as_bytes().len() <= 201);
         assert!(scoped.echoed("Øystein Sør"));
         assert!(!scoped.echoed("Skriv til Øystein Sør"));
-        let next = base.for_decode(&AtomicBool::new(false));
+        let next = base.for_decode(&AtomicBool::new(false), "turbo-auto");
         assert!(
             !next
                 .prompt("no")
@@ -253,6 +265,30 @@ mod tests {
                 .contains("Øystein")
         );
         assert!(!next.echoed("Øystein"));
+    }
+
+    #[test]
+    fn desktop_words_never_displace_personal_terms_or_enable_disabled_context() {
+        let cancel = AtomicBool::new(false);
+        let base = Hints::select(true, |app| app == "Teams");
+        let mixed = base.clone().for_decode(&cancel, "turbo-auto");
+        assert!(
+            mixed
+                .words()
+                .ends_with("tab, fane, zoom, e-post, innboksen")
+        );
+        assert!(mixed.echoed("tab, fane, zoom"));
+        assert!(!mixed.echoed("Next tab then zoom in."));
+        assert_eq!(base.for_decode(&cancel, "turbo-no").words(), "Teams");
+        assert_eq!(
+            Hints::default().for_decode(&cancel, "turbo-auto").words(),
+            ""
+        );
+        let full = "Å".repeat(99);
+        let names = Hints::from_words(&full)
+            .unwrap()
+            .for_decode(&cancel, "turbo-auto");
+        assert_eq!(names.words(), full);
     }
 
     #[test]

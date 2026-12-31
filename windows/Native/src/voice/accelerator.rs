@@ -23,6 +23,22 @@ const MODES: [&str; 6] = ["auto", "en", "no", "turbo-auto", "turbo-en", "turbo-n
 const STARTUP: Duration = Duration::from_secs(14);
 static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 static GPU_ACTIVE: AtomicBool = AtomicBool::new(false);
+static READY: AtomicBool = AtomicBool::new(false);
+
+// Never start a worker just to answer a status request.
+pub(super) fn status(pack: &Pack) -> &'static str {
+    if !pack.uses_hints() {
+        "Vosk · CPU"
+    } else if READY.load(Ordering::Acquire) {
+        "Whisper · GPU worker running"
+    } else if UNAVAILABLE.load(Ordering::Acquire) {
+        "Whisper · CPU fallback"
+    } else if eligible(pack) {
+        "Whisper · GPU check on use"
+    } else {
+        "Whisper · CPU"
+    }
+}
 
 // whisper.cpp 1.8.5 can load the Vulkan library and silently use its CPU
 // backend. Accept only an actual GPU selection. Never retain native logs.
@@ -144,6 +160,7 @@ fn initialize(mut worker: Worker, mode: &str, cancel: &AtomicBool) -> Result<Wor
     if worker.exchange(vec![code as u8], cancel, STARTUP)? != b"GPU" {
         return Err(());
     }
+    READY.store(true, Ordering::Release);
     Ok(worker)
 }
 

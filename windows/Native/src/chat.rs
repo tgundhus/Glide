@@ -26,11 +26,13 @@ pub struct Consent {
     target: Target,
     image: bool,
     stamp: Option<[u8; 32]>,
+    page: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
 pub struct Chat {
     history: History,
+    page: Option<[u8; 32]>,
 }
 
 struct Turn<'a> {
@@ -49,6 +51,7 @@ impl Chat {
 
     pub fn clear(&mut self) {
         self.history.clear();
+        self.page = None;
     }
 
     // Only an exact, freshly reviewed question may replace automatic routing.
@@ -73,7 +76,12 @@ impl Chat {
         // Always recheck the persisted settings before a review, capture or provider call.
         let identity = prefs.profile_key.as_str();
         let remember = prefs.recent_chat && !prefs.anonymous;
-        let route = self.history.route(text, &target, identity, remember);
+        let (route, previous_surface) = self
+            .history
+            .scoped_route(text, &target, identity, remember, || {
+                visual::review_stamp(&target)
+            })
+            .ok_or("The document changed. Ask a new question about the current window.")?;
         if route == Route::Review {
             return Ok(None);
         }
@@ -86,15 +94,33 @@ impl Chat {
         let image = wants_image && prefs.context && prefs.share_window;
         let game = image && visual::supported(&target);
         let stamp = if image && !game {
-            Some(visual::review_stamp(&target).ok_or("I can’t verify this window for sharing.")?)
+            Some(
+                previous_surface
+                    .or_else(|| visual::review_stamp(&target))
+                    .ok_or("I can’t verify this window for sharing.")?,
+            )
+        } else {
+            previous_surface
+        };
+        // Titles alone cannot distinguish two tabs with the same caption. A
+        // missing browser identity permits a one-off review, never a follow-up.
+        let browser = stamp.is_some() && catalog::browser(&target);
+        let page = if browser {
+            crate::workflow::browser_identity(&target)
         } else {
             None
         };
+        let remember = remember && (!browser || page.is_some());
+        if previous_surface.is_some() && (!remember || self.page != page) {
+            self.clear();
+            return Err(CHANGED.into());
+        }
         if let Some(prior) = consent {
             if prior.target != target
                 || prior.text != text
                 || prior.image != image
                 || prior.stamp != stamp
+                || prior.page != page
             {
                 self.clear();
                 return Err(CHANGED.into());
@@ -131,6 +157,7 @@ impl Chat {
                     target,
                     image,
                     stamp,
+                    page,
                 },
             )));
         }
@@ -142,11 +169,12 @@ impl Chat {
         let current = move || {
             catalog::foreground().as_ref() == Some(&pinned)
                 && guard()
+                && (stamp.is_none() || visual::review_stamp(&pinned) == stamp)
                 && (!image
                     || if game {
                         visual::supported(&pinned)
                     } else {
-                        visual::review_stamp(&pinned) == stamp && visual::reviewable(&pinned)
+                        visual::reviewable(&pinned)
                     })
         };
         let turn = Turn {
@@ -168,19 +196,38 @@ impl Chat {
                 }
             },
             |messages| {
+                // Keep UI Automation out of the provider's polling loop.
+                let same_page =
+                    || page.is_none() || crate::workflow::browser_identity(&target) == page;
+                if !same_page() {
+                    return Err(CHANGED.into());
+                }
                 status(if image {
                     format!("{} · Current window", prefs.provider_name)
                 } else {
                     format!("Waiting for {}…", prefs.provider_name)
                 });
-                if let Some(client) = cli {
+                let answer = if let Some(client) = cli {
                     client.ask(messages, stop, current)
                 } else {
                     provider::ask_checked(&profile.value, messages, stop, current)
+                }?;
+                if !same_page() {
+                    return Err(CHANGED.into());
                 }
+                Ok(answer)
             },
         )
-        .map(|a| Some(Response::Answer(a)))
+        .map(|answer| {
+            self.page = if remember { page } else { None };
+            if image
+                && remember
+                && let Some(scope) = stamp
+            {
+                self.history.bind_review(scope);
+            }
+            Some(Response::Answer(answer))
+        })
     }
 
     fn exchange(

@@ -145,6 +145,7 @@ fn verified_vulkan_bundle_over_private_pipes() {
     let models = crate::veya::local_app_data().unwrap().join("Clicky/models");
     let pack = whisper_pack(&dir, &models, Some("turbo-auto")).unwrap();
     let mut decoder = Decoder::Accelerated(gpu);
+    assert_eq!(status(&pack), "Whisper · GPU worker running");
     let verify = |decoder: &mut Decoder| {
         let line = decoder
             .recognize(&pack, &pcm, &abort, &Hints::default())
@@ -174,5 +175,6 @@ fn verified_vulkan_bundle_over_private_pipes() {
     // locally. No second microphone session or action is involved.
     verify(&mut decoder);
     assert!(matches!(decoder, Decoder::Local(_)));
+    assert_eq!(status(&pack), "Whisper · CPU fallback");
     eprintln!("Verified CPU recovery after losing the worker");
 }
