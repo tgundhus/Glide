@@ -347,7 +347,8 @@ pub(super) fn ask(
     stop: &AtomicBool,
 ) -> Result<Node, String> {
     let profile = Profile::read()?;
-    if profile.key() != route.key || !route.shareable() || !route.same_surface() {
+    let surface = route.surface.ok_or(super::CHANGED)?;
+    if profile.key() != route.key || !route.shareable() {
         return Err(super::CHANGED.into());
     }
     let mut choices = ranked(goal, nodes, &route.used, 16);
@@ -375,11 +376,10 @@ pub(super) fn ask(
     }
     let guard = profile.guard();
     let target = route.target.clone();
-    let stamp = route.stamp;
     let current = move || {
-        guard()
+        surface.current(&target)
             && crate::catalog::foreground().as_ref() == Some(&target)
-            && crate::visual::review_stamp(&target) == stamp
+            && guard()
     };
     let answer = if client::label(&profile.value).is_some() {
         client::plan(&profile.value, &prompt, stop, current)?

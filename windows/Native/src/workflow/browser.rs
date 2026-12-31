@@ -59,14 +59,19 @@ impl Effect {
 struct Snapshot {
     tabs: Vec<String>,
     selected: usize,
-    document: String,
+    document: Option<String>,
     metric: Option<f64>,
 }
 
 impl Snapshot {
+    fn active_tab(&self) -> Option<&str> {
+        let id = self.tabs.get(self.selected)?;
+        (!id.is_empty()).then_some(id)
+    }
+
     fn identity(&self) -> Option<[u8; 32]> {
         let mut digest = Sha256::new();
-        for id in [self.tabs.get(self.selected)?, &self.document] {
+        for id in [self.active_tab()?, self.document.as_deref()?] {
             if id.is_empty() {
                 return None;
             }
@@ -77,6 +82,9 @@ impl Snapshot {
     }
 
     fn confirms(&self, effect: Effect, after: &Self) -> bool {
+        if self.document.is_none() || after.document.is_none() {
+            return false;
+        }
         let count = self.tabs.len();
         let changed_page = self.document != after.document;
         let same_tab = self.selected == after.selected;
@@ -111,20 +119,28 @@ impl Snapshot {
 
 // Keep runtime IDs inside the observation. Only the active tab and document
 // identify the current context, regardless of other tabs opening or closing.
-pub(crate) fn browser_identity(target: &Target) -> Option<[u8; 32]> {
-    if !catalog::browser(target) {
-        return None;
-    }
-    let digest = screen::observe(target.window, target.pid, 200, |view| {
-        inspect(view, Effect::Document)?
-            .identity()
-            .ok_or_else(|| E_FAIL.into())
+// Native tab strips may host a plain editor instead of a UIA document.
+// Browser approvals always require both IDs. No labels or values are read.
+pub(crate) fn tab_identity(target: &Target, browser: bool) -> Option<[u8; 32]> {
+    screen::observe(target.window, target.pid, 700, move |view| {
+        let snapshot = read_tabs(view, browser.then_some(Effect::Document))?;
+        if browser {
+            snapshot.identity().ok_or_else(|| E_FAIL.into())
+        } else {
+            let selected = snapshot.active_tab().ok_or(E_FAIL)?;
+            Ok(Sha256::digest(selected.as_bytes()).into())
+        }
     })
-    .ok()?;
-    catalog::browser(target).then_some(digest)
+    .ok()
 }
 
 fn inspect(view: &screen::View, effect: Effect) -> Read<Snapshot> {
+    let snapshot = read_tabs(view, Some(effect))?;
+    screen::require(snapshot.document.is_some())?;
+    Ok(snapshot)
+}
+
+fn read_tabs(view: &screen::View, effect: Option<Effect>) -> Read<Snapshot> {
     let mut tabs = Vec::new();
     let mut selected = None;
     let mut document = None;
@@ -147,7 +163,7 @@ fn inspect(view: &screen::View, effect: Effect) -> Read<Snapshot> {
             UIA_BoundingRectanglePropertyId,
         ]
         .into_iter()
-        .chain(effect.metric())
+        .chain(effect.and_then(Effect::metric))
         {
             cache.AddProperty(property)?;
         }
@@ -160,6 +176,7 @@ fn inspect(view: &screen::View, effect: Effect) -> Read<Snapshot> {
                 let kind = item.CachedControlType()?;
                 page |= item.CachedProcessId()? as u32 != view.pid;
                 if kind == UIA_DocumentControlTypeId {
+                    let Some(effect) = effect else { continue };
                     let bounds = item.CachedBoundingRectangle()?;
                     if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
                         continue;
@@ -224,7 +241,7 @@ fn inspect(view: &screen::View, effect: Effect) -> Read<Snapshot> {
     Ok(Snapshot {
         tabs,
         selected: selected.ok_or(E_FAIL)?,
-        document: document.ok_or(E_FAIL)?,
+        document,
         metric,
     })
 }
@@ -317,7 +334,7 @@ mod tests {
         Snapshot {
             tabs: tabs.chars().map(|id| id.to_string()).collect(),
             selected,
-            document: page.into(),
+            document: Some(page.into()),
             metric: None,
         }
     }
@@ -333,11 +350,27 @@ mod tests {
     }
 
     #[test]
+    fn a_native_tab_has_its_own_identity_but_cannot_prove_a_browser_document() {
+        let mut first = snapshot("ab", 0, "same title");
+        let mut second = snapshot("ab", 1, "same title");
+        first.document = None;
+        second.document = None;
+        assert_eq!(first.active_tab(), Some("a"));
+        assert_ne!(first.active_tab(), second.active_tab());
+        assert!(first.identity().is_none());
+        assert!(!first.confirms(Effect::Next, &second));
+        second.selected = 2;
+        assert!(second.active_tab().is_none());
+        second.tabs.push(String::new());
+        assert!(second.active_tab().is_none());
+    }
+
+    #[test]
     fn identity_delimits_the_two_runtime_ids() {
         let mut first = snapshot("1", 0, "23");
         let initial = first.identity().unwrap();
         first.tabs[0] = "12".into();
-        first.document = "3".into();
+        first.document = Some("3".into());
         assert_ne!(first.identity().unwrap(), initial);
     }
 
@@ -369,7 +402,7 @@ mod tests {
         assert!(start.confirms(Effect::Scroll(true), &after));
         assert!(!start.confirms(Effect::Scroll(false), &after));
         assert!(start.confirms(Effect::Zoom(true), &after));
-        after.document = "other".into();
+        after.document = Some("other".into());
         assert!(!start.confirms(Effect::Zoom(true), &after));
     }
 

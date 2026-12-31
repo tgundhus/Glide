@@ -1,7 +1,7 @@
 //! Only filtered UIA control names, never Value, document text or window titles.
 use super::{Effect, Node};
 use crate::{
-    catalog::{self, Target},
+    catalog::Target,
     screen::{self, View, check, require},
 };
 use std::{
@@ -247,18 +247,7 @@ pub(super) fn read_with_limit(
     if timeout == 0 {
         return Err(super::EXPIRED.into());
     }
-    let tabs = catalog::browser(target)
-        || matches!(
-            target.process.as_str(),
-            "notepad"
-                | "explorer"
-                | "winword"
-                | "excel"
-                | "powerpnt"
-                | "code"
-                | "devenv"
-                | "acrord32"
-        );
+    let tabs = crate::visual::tabbed_surface(target);
     let lists = matches!(
         target.process.as_str(),
         "explorer" | "outlook" | "olk" | "hxoutlook" | "thunderbird"
@@ -266,4 +255,28 @@ pub(super) fn read_with_limit(
     screen::observe(target.window, target.pid, timeout, move |view| {
         inspect(view, tabs, lists, content)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::visual::tabbed_app;
+
+    #[test]
+    fn private_tabs_do_not_depend_on_shortcut_support() {
+        for app in [
+            "msedge",
+            "chrome",
+            "chromium",
+            "firefox",
+            "waterfox",
+            "librewolf",
+            "zen",
+            "floorp",
+            "notepad",
+            "explorer",
+        ] {
+            assert!(tabbed_app(app), "{app}");
+        }
+        assert!(!tabbed_app("calculator"));
+    }
 }

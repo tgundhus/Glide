@@ -12,9 +12,12 @@ struct Draft {
     to: String,
     body: String,
 }
+type Page = Option<[u8; 32]>;
+
 struct Pending {
     draft: Draft,
     origin: Origin,
+    page: Page,
     profile: String,
     updated: Instant,
     no: bool,
@@ -164,6 +167,35 @@ fn continue_draft(pending: &mut Option<Pending>, text: &str) -> bool {
     true
 }
 
+// Browser and editor tabs can change without changing either HWND or PID.
+fn current_page(run: &Run<'_>) -> Result<Page, &'static str> {
+    let target = crate::catalog::foreground()
+        .filter(|t| (t.window, t.pid) == run.origin)
+        .ok_or(CHANGED)?;
+    if !run.prefs.context && crate::visual::tabbed_surface(&target) {
+        return Err(CHANGED);
+    }
+    crate::visual::local_page(&target).map_err(|_| CHANGED)
+}
+
+fn verify_origin(
+    previous: Option<&Pending>,
+    origin: Origin,
+    profile: &str,
+    current: Result<Page, &'static str>,
+) -> Result<Page, &'static str> {
+    let page = current?;
+    if previous.is_some_and(|p| {
+        p.origin != origin
+            || p.profile != profile
+            || p.page != page
+            || p.updated.elapsed() >= Duration::from_secs(180)
+    }) {
+        return Err(CHANGED);
+    }
+    Ok(page)
+}
+
 pub(super) fn handle(run: &mut Run<'_>, text: &str) -> Result<String, String> {
     let previous = PENDING.lock().map_err(|_| CHANGED)?.take();
     let invalid = if run.no {
@@ -174,15 +206,17 @@ pub(super) fn handle(run: &mut Run<'_>, text: &str) -> Result<String, String> {
     if text.encode_utf16().count() > 1200 {
         return Err(invalid.into());
     }
+    // Take the pending item before observing UIA. A failed check consumes
+    // the continuation and must not let a bare “send” fall through.
+    let page = verify_origin(
+        previous.as_ref(),
+        run.origin,
+        &run.prefs.profile_key,
+        current_page(run),
+    )?;
     let mut open = false;
     let mut send = false;
     let draft = if let Some(mut previous) = previous {
-        if previous.origin != run.origin
-            || previous.profile != run.prefs.profile_key
-            || previous.updated.elapsed() >= Duration::from_secs(180)
-        {
-            return Err(CHANGED.into());
-        }
         run.no |= previous.no;
         match next(text).ok_or(invalid)? {
             Next::Cancel => {
@@ -205,7 +239,7 @@ pub(super) fn handle(run: &mut Run<'_>, text: &str) -> Result<String, String> {
     };
     let complete = !draft.to.is_empty() && !draft.body.is_empty();
     if complete && (open || send) {
-        return finish(run, draft, send);
+        return finish(run, draft, send, page);
     }
     let prompt = match (run.no, draft.body.is_empty(), draft.to.is_empty()) {
         (true, true, _) => "Si «skriv» og teksten.",
@@ -223,23 +257,24 @@ pub(super) fn handle(run: &mut Run<'_>, text: &str) -> Result<String, String> {
         summary.push_str(&format!("“{}”\n", draft.body));
     }
     summary.push_str(prompt);
-    keep(run, draft)?;
+    keep(run, draft, page)?;
     Ok(summary)
 }
 
-fn keep(run: &Run<'_>, draft: Draft) -> Result<(), String> {
+fn keep(run: &Run<'_>, draft: Draft, page: Page) -> Result<(), String> {
     run.check()?;
     *PENDING.lock().map_err(|_| CHANGED)? = Some(Pending {
         draft,
         updated: Instant::now(),
         origin: run.origin,
+        page,
         profile: run.prefs.profile_key.clone(),
         no: run.no,
     });
     Ok(())
 }
 
-fn finish(run: &mut Run<'_>, draft: Draft, send: bool) -> Result<String, String> {
+fn finish(run: &mut Run<'_>, draft: Draft, send: bool, page: Page) -> Result<String, String> {
     let local = |reason: &str| format!("{reason}\n{}\n“{}”", draft.to, draft.body);
     let unavailable = if run.no {
         "Utkastet er her i Glide. Velg en lagret nettkonto og slå på vindusgjenkjenning for å bruke e-post."
@@ -257,20 +292,27 @@ fn finish(run: &mut Run<'_>, draft: Draft, send: bool) -> Result<String, String>
         .filter(|_| run.prefs.context)
     else {
         let summary = local(unavailable);
-        keep(run, draft)?;
+        keep(run, draft, page)?;
         return Ok(summary);
     };
     let url = service.compose(&sender);
     let before = browser::before(run);
+    // Reading the toolbar may have waited for another document to load.
+    if current_page(run)? != page {
+        return Err(CHANGED.into());
+    }
     // No draft text leaves this process until the empty compose page is open.
     // The helper must independently verify From and both empty editors before writing.
     if run.website(&url).is_err() {
+        if current_page(run)? != page {
+            return Err(CHANGED.into());
+        }
         let summary = local(if run.no {
             "Kunne ikke åpne e-postvinduet. Utkastet er her i Glide."
         } else {
             "I couldn’t open the compose window. Your draft is here in Glide."
         });
-        keep(run, draft)?;
+        keep(run, draft, page)?;
         return Ok(summary);
     }
     let origin = browser::await_view(run, &url, browser::View::Compose, before.as_deref());
@@ -336,6 +378,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn draft_continuations_require_the_original_tab_or_page() {
+        let origin = (9, 3);
+        let tab = Some([1; 32]);
+        let other = Some([2; 32]);
+        for text in [
+            "Send it",
+            "Ja, send",
+            "Open draft",
+            "Write hello",
+            "To bob@example.org",
+        ] {
+            for evidence in [Ok(other), Ok(None), Err(CHANGED)] {
+                let mut pending = Some(Pending {
+                    draft: start("Write an email to alice@example.org: Hi").unwrap(),
+                    origin,
+                    page: tab,
+                    profile: "saved".into(),
+                    updated: Instant::now(),
+                    no: false,
+                });
+                assert!(continue_draft(&mut pending, text));
+                let previous = pending.take();
+                assert_eq!(
+                    verify_origin(previous.as_ref(), origin, "saved", evidence),
+                    Err(CHANGED)
+                );
+                assert!(!continue_draft(&mut pending, "Send it"));
+                assert!(start("Send it").is_none());
+            }
+        }
+        assert_eq!(
+            verify_origin(None, origin, "saved", Err(CHANGED)),
+            Err(CHANGED)
+        );
+        for page in [tab, None] {
+            let draft = Pending {
+                draft: Draft::default(),
+                origin,
+                page,
+                profile: "saved".into(),
+                updated: Instant::now(),
+                no: false,
+            };
+            assert_eq!(
+                verify_origin(Some(&draft), origin, "saved", Ok(page)),
+                Ok(page)
+            );
+            assert!(verify_origin(Some(&draft), origin, "other", Ok(page)).is_err());
+            assert!(verify_origin(Some(&draft), (10, 3), "saved", Ok(page)).is_err());
+        }
+    }
+
+    #[test]
     fn new_chat_destination_retires_the_email_before_routing() {
         for text in [
             "And write to Johan on Teams: Hi",
@@ -352,6 +447,7 @@ mod tests {
             let mut pending = Some(Pending {
                 draft: start("Draft an email to alex@example.org").unwrap(),
                 origin: (1, 2),
+                page: None,
                 profile: String::new(),
                 updated: Instant::now(),
                 no: false,

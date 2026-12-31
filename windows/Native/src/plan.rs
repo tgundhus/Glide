@@ -586,7 +586,23 @@ pub fn review(label: &str) -> bool {
         r"logg ut|logg inn|yes|no|ok|okay|confirm|accept|agree|allow|approve|continue|proceed|apply|save|overwrite|replace|run|execute|",
         r"ja|nei|bekreft|godta|tillat|godkjenn|fortsett|bruk|lagre|erstatt|kjør|close|exit|quit|end|leave|hang up|lukk|avslutt|forlat|legg på|",
         r"block|report|unfriend|unfollow|merge|deploy|shut down|restart|sleep|slå av|start på nytt|cancel|avbryt|dismiss|join|logg av|",
+        r"refund|withdraw|withdrawal|bid|unblock|deactivate|revoke|disconnect|charge|",
+        r"refunder|refusjon|uttak|ta ut|bud|opphev blokkering|fjern blokkering|deaktiver|trekk tilbake|koble fra|belast|",
         r"avvis|resend|invite|last ned|download|unlock|sign|connect|authorize|godkjenne|stop|stopp|login|logout|reject|deny|abonner)\b",
+    ).is_match(label)
+}
+
+// Only familiar navigation labels can take the direct press path. A novel
+// label might commit a transaction even when it has no known action verb.
+// Other single presses go through the normal, single-use reviewed preview.
+pub(crate) fn direct_press(label: &str) -> bool {
+    re!(
+        r"^(?:(?:project |product |customer |file |document )?search|find|help|settings|preferences|options|",
+        r"home|menu|downloads|history|bookmarks|favorites|details|overview|about|support|more options|",
+        r"sidebar|filter|filters|sort|view|tools|files|folders|projects|documents|notifications|news|sport|sports|",
+        r"(?:prosjekt|produkt|kunde|fil|dokument)?søk|finn|hjelp|innstillinger|alternativer|hjem|meny|nedlastinger|",
+        r"logg|historikk|bokmerker|favoritter|detaljer|oversikt|om|brukerstøtte|flere alternativer|",
+        r"sidepanel|filtre|sorter|visning|verktøy|filer|mapper|prosjekter|dokumenter|varsler|nyheter)$"
     ).is_match(label)
 }
 
@@ -612,7 +628,7 @@ fn control(text: &str) -> Option<Step> {
         return None;
     }
     if m.get(1).is_some() {
-        (!review(label)).then(|| Step::Click(label.to_owned()))
+        direct_press(label).then(|| Step::Click(label.to_owned()))
     } else {
         Some(Step::Point(label.to_owned()))
     }

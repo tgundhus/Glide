@@ -1,6 +1,39 @@
 use super::{Step::*, parse};
 
 #[test]
+fn only_recognized_navigation_buttons_can_skip_a_preview() {
+    for text in [
+        "Click Refund",
+        "Click Place Bid",
+        "Click Withdraw",
+        "Klikk på Legg inn bud",
+        "Klikk på Refunder",
+        "Click Unblock",
+        "Click Finalize transfer",
+        "Press Redeem",
+        "Click Custom action",
+        "Click Search and delete",
+        "Press Send_now",
+    ] {
+        assert!(parse(text).is_none(), "{text}");
+        assert!(
+            parse(&format!("Open Notepad then {text}")).is_none(),
+            "{text}"
+        );
+        if !text.contains(" and ") {
+            assert!(crate::navigation::parse(text).is_some(), "{text}");
+        }
+    }
+    for name in ["Help", "Search", "Settings", "Nedlastinger", "Prosjektsøk"] {
+        assert!(super::direct_press(name), "{name}");
+        assert!(
+            matches!(parse(&format!("Click {name}")).as_deref(), Some([Click(_)])),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn the_dated_view_satisfies_a_repeated_calendar_destination() {
     for text in [
         "Open my calendar and show me today's meetings.",

@@ -71,6 +71,37 @@ struct Node {
     done: bool,
 }
 
+// Local-only identity for the surface whose changing labels were approved.
+// A missing browser document is a failed observation, unlike a desktop window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Surface {
+    window: [u8; 32],
+    page: Option<[u8; 32]>,
+}
+
+impl Surface {
+    pub(crate) fn capture(target: &Target) -> Option<Self> {
+        Some(Self {
+            window: crate::visual::review_stamp(target)?,
+            page: crate::visual::review_page(target).ok()?,
+        })
+    }
+
+    pub(crate) fn current(self, target: &Target) -> bool {
+        self.matches(crate::visual::review_stamp(target), || {
+            crate::visual::review_page(target)
+        })
+    }
+
+    fn matches(
+        self,
+        window: Option<[u8; 32]>,
+        page: impl FnOnce() -> Result<Option<[u8; 32]>, &'static str>,
+    ) -> bool {
+        Some(self.window) == window && page() == Ok(self.page)
+    }
+}
+
 struct Route {
     target: Target,
     language: Option<crate::synth::Language>,
@@ -78,7 +109,7 @@ struct Route {
     provider: String,
     key: String,
     shared: bool,
-    stamp: Option<[u8; 32]>,
+    surface: Option<Surface>,
     remember_point: bool,
     used: HashSet<String>,
     proofs: Vec<String>,
@@ -88,7 +119,7 @@ impl Route {
     // Never put the title or its fingerprint in the planner payload. This also
     // excludes private, password and messaging surfaces hosted in a browser.
     fn same_surface(&self) -> bool {
-        self.stamp.is_some() && self.stamp == crate::visual::review_stamp(&self.target)
+        self.surface.is_some_and(|s| s.current(&self.target))
     }
 
     fn shareable(&self) -> bool {
@@ -106,7 +137,11 @@ impl Route {
 }
 
 enum Review {
-    Click { label: String, seq: u64 },
+    Click {
+        label: String,
+        seq: u64,
+        surface: Option<Surface>,
+    },
     Share(Route),
     Suggest(Route, Node),
 }
@@ -117,8 +152,7 @@ struct Pending {
 }
 struct Location {
     target: Target,
-    name: String,
-    bounds: [i32; 4],
+    control: screen::Control,
     until: Instant,
 }
 thread_local! {
@@ -126,11 +160,10 @@ thread_local! {
     static LOCATION: RefCell<Option<Location>> = const { RefCell::new(None) };
 }
 
-pub fn located(target: &Target, name: &str, bounds: [i32; 4]) {
+pub fn located(target: &Target, control: screen::Control) {
     LOCATION.set(Some(Location {
         target: target.clone(),
-        name: name.into(),
-        bounds,
+        control,
         until: Instant::now() + Duration::from_secs(20),
     }));
 }
@@ -223,8 +256,8 @@ pub(crate) fn run<'a>(
                 .ok_or("Name the button you want to press.")?;
             press(
                 target,
-                &previous.name,
-                Source::Located(previous.bounds),
+                &previous.control.name,
+                Source::Located(&previous.control),
                 helper,
                 stop,
             )
@@ -257,7 +290,7 @@ pub(crate) fn run<'a>(
                 provider: prefs.provider_name.clone(),
                 key: prefs.profile_key.clone(),
                 shared: false,
-                stamp: None,
+                surface: None,
                 remember_point: !prefs.anonymous,
                 used: HashSet::new(),
                 proofs: Vec::new(),
@@ -288,8 +321,14 @@ fn click(
 
 enum Source<'a> {
     Named,
-    Located([i32; 4]),
-    Proposed(&'a Node),
+    Located(&'a screen::Control),
+    Proposed(&'a Node, Option<Surface>),
+}
+
+fn same_button(node: &Node, resolved: Option<&screen::Control>) -> bool {
+    resolved.is_some_and(|control| {
+        control.id == node.id && control.name == node.label && control.bounds == node.bounds
+    })
 }
 
 fn press(
@@ -300,26 +339,59 @@ fn press(
     stop: &AtomicBool,
 ) -> Result<Reply, String> {
     current(&target, stop)?;
-    let (label, bounds) = screen::find_control(target.window, target.pid, name)?;
-    match source {
-        Source::Proposed(n) if n.label != label || n.bounds != bounds || plan::review(&label) => {
-            return Err(CHANGED.into());
+    let (label, bounds) = match source {
+        Source::Proposed(n, _) => {
+            if n.label != name || plan::review(name) {
+                return Err(CHANGED.into());
+            }
+            (n.label.clone(), n.bounds)
         }
-        Source::Located(previous) if bounds != previous => return Err(CHANGED.into()),
-        _ => {}
-    }
+        Source::Located(previous) => (previous.name.clone(), previous.bounds),
+        Source::Named => screen::find_control(target.window, target.pid, name)?,
+    };
     current(&target, stop)?;
     let receipt = helper.execute(
         json!({"preview":{"window":target.window,"pid":target.pid,"label":label,"bounds":bounds}}),
         stop,
     )?;
     let seq = receipt["seq"].as_u64().ok_or(MISSING)?;
-    if matches!(source, Source::Named) && !plan::review(name) && !plan::review(&label) {
+    // Resolve once after the inert preview. A replacement button can reuse
+    // both the name and the rectangle. The helper pins its preview to Invoke.
+    let surface = if let Source::Proposed(node, surface) = source {
+        let now = screen::observe_control(target.window, target.pid, name, true, 1100)?;
+        if !same_button(node, now.as_ref()) || surface.is_some_and(|s| !s.current(&target)) {
+            return Err(CHANGED.into());
+        }
+        surface
+    } else {
+        if let Source::Located(original) = source {
+            let now = screen::observe_control(target.window, target.pid, name, true, 1100)?;
+            if now.as_ref() != Some(original) {
+                return Err(CHANGED.into());
+            }
+        }
+        None
+    };
+    if matches!(source, Source::Named) && plan::direct_press(name) && plan::direct_press(&label) {
         return click(&target, &label, seq, helper, stop);
     }
+    let surface = if surface.is_none() && crate::visual::tabbed_surface(&target) {
+        Some(Surface::capture(&target).ok_or(CHANGED)?)
+    } else {
+        surface
+    };
     let message = format!("Press “{label}” in {}?", target.process);
     indicate(bounds);
-    review(target, Review::Click { label, seq }, message, stop)
+    review(
+        target,
+        Review::Click {
+            label,
+            seq,
+            surface,
+        },
+        message,
+        stop,
+    )
 }
 
 fn indicate([left, top, right, bottom]: [i32; 4]) {
@@ -385,13 +457,23 @@ fn perform(
     stop: &AtomicBool,
 ) -> Result<Vec<Node>, String> {
     current(&route.target, stop)?;
+    if route.shared && !route.same_surface() {
+        return Err(CHANGED.into());
+    }
     if Instant::now() >= route.deadline || !route.used.insert(node.id.clone()) {
         return Err(EXPIRED.into());
     }
     if node.effect == Effect::Point {
         indicate(node.bounds);
         if route.remember_point {
-            located(&route.target, &node.label, node.bounds);
+            located(
+                &route.target,
+                screen::Control {
+                    name: node.label.clone(),
+                    bounds: node.bounds,
+                    id: node.id.clone(),
+                },
+            );
         }
     } else if !node.done {
         if node.effect == Effect::Press || plan::review(&node.label) {
@@ -445,7 +527,7 @@ fn drive<'a>(
                 return press(
                     route.target,
                     &node.label,
-                    Source::Proposed(&node),
+                    Source::Proposed(&node, route.surface),
                     helper,
                     stop,
                 );
@@ -459,10 +541,10 @@ fn drive<'a>(
         {
             n
         } else if !route.shared {
-            route.stamp = crate::visual::review_stamp(&route.target);
-            if !route.shareable() || route.stamp.is_none() {
+            if !route.shareable() {
                 return Err(MISSING.into());
             }
+            route.surface = Some(Surface::capture(&route.target).ok_or(MISSING)?);
             let message = format!(
                 "Share the task and changing control labels in {} with {}? Labels can contain private names.",
                 route.target.process, route.provider
@@ -482,7 +564,7 @@ fn drive<'a>(
             return press(
                 route.target,
                 &proposed.label,
-                Source::Proposed(&proposed),
+                Source::Proposed(&proposed, route.surface),
                 helper,
                 stop,
             );
@@ -516,12 +598,18 @@ pub fn approve<'a>(
     }
     current(&pending.target, stop)?;
     match pending.review {
-        Review::Click { label, seq } => click(&pending.target, &label, seq, helper, stop),
+        Review::Click {
+            label,
+            seq,
+            surface,
+        } => {
+            if surface.is_some_and(|s| !s.current(&pending.target)) {
+                return Err(CHANGED.into());
+            }
+            click(&pending.target, &label, seq, helper, stop)
+        }
         Review::Share(mut route) => {
-            if !route.shareable()
-                || !route.same_surface()
-                || crate::profile::Profile::read()?.key() != route.key
-            {
+            if !route.shareable() || crate::profile::Profile::read()?.key() != route.key {
                 return Err(CHANGED.into());
             }
             route.shared = true;
@@ -551,6 +639,55 @@ pub fn approve<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_and_action_approval_are_bound_to_the_reviewed_document() {
+        let surface = Surface {
+            window: [7; 32],
+            page: Some([1; 32]),
+        };
+        let window = Some(surface.window);
+        assert!(surface.matches(window, || Ok(surface.page)));
+        assert!(!surface.matches(window, || Ok(Some([2; 32]))));
+        assert!(!surface.matches(window, || Ok(None)));
+        assert!(!surface.matches(window, || Err("unreadable")));
+        assert!(!surface.matches(Some([8; 32]), || panic!("stale window")));
+        assert!(!surface.matches(None, || panic!("no window")));
+        let desktop = Surface {
+            page: None,
+            ..surface
+        };
+        assert!(desktop.matches(window, || Ok(None)));
+        assert!(!desktop.matches(window, || Err("unreadable")));
+    }
+
+    #[test]
+    fn a_same_label_replacement_cannot_inherit_a_proposed_press() {
+        let node = Node {
+            label: "Details".into(),
+            role: "button",
+            id: "42.7".into(),
+            effect: Effect::Press,
+            done: false,
+            bounds: [-40, 10, -20, 25],
+        };
+        let mut control = screen::Control {
+            name: node.label.clone(),
+            id: node.id.clone(),
+            bounds: node.bounds,
+        };
+        assert!(same_button(&node, Some(&control)));
+        assert!(!same_button(&node, None));
+        control.id = "42.8".into();
+        assert!(!same_button(&node, Some(&control)));
+        control.id = node.id.clone();
+        control.bounds[0] += 1;
+        assert!(!same_button(&node, Some(&control)));
+        control.bounds = node.bounds;
+        control.name.push('…');
+        assert!(!same_button(&node, Some(&control)));
+    }
+
     #[test]
     fn verification_returns_newly_revealed_controls_only_after_a_fresh_target_check() {
         let menu = Node {

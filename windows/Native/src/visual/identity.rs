@@ -86,6 +86,17 @@ impl Binding {
         Some((handle, path))
     }
 
+    // A reviewed app's optional version is metadata only. Read the version
+    // resource once during capture, never on every delivery guard. Automatic
+    // game verification still requires matching product metadata.
+    pub fn valid_for_review(&self) -> bool {
+        if self.reviewed_app() {
+            self.image().is_some_and(|_pin| self.current())
+        } else {
+            self.pin().is_some()
+        }
+    }
+
     pub fn pin(&self) -> Option<(Owned<HANDLE>, String)> {
         let target = &self.target;
         let (handle, path) = self.image()?;

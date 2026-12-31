@@ -384,13 +384,13 @@ pub fn find_control(window: isize, pid: u32, label: &str) -> Result<(String, [i3
 }
 
 /// Visible [left, top, right, bottom] in virtual desktop coordinates, including negative origins.
-pub fn find(window: isize, pid: u32, label: &str) -> Result<[i32; 4], String> {
+pub(crate) fn find(window: isize, pid: u32, label: &str) -> Result<Control, String> {
     if !valid_label(label) {
         return Err("Name one visible control.".into());
     }
     let label = label.to_owned();
     observe(window, pid, 1100, move |view| {
-        Ok(resolve(view, &label, false, false)?.ok_or(E_FAIL)?.bounds)
+        Ok(resolve(view, &label, false, true)?.ok_or(E_FAIL)?)
     })
 }
 

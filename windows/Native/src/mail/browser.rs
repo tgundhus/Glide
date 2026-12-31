@@ -332,9 +332,43 @@ pub(super) fn await_view(
     .into())
 }
 
-pub(super) struct Search<'a> {
-    engine: Option<String>,
-    query: &'a str,
+pub(super) enum Search<'a> {
+    LocalScope,
+    Web {
+        engine: Option<String>,
+        query: &'a str,
+    },
+}
+
+// A foreground search engine is not permission to replace a named inbox,
+// private app or workspace with a public search. Keep the request local
+// even when that app has no search integration.
+fn local_scope(phrase: &str, query: &str) -> bool {
+    // Without an explicit engine, an app followed by a separator or a
+    // destination qualifier is a scope, never part of the public query.
+    if query.contains([':', '：', ';', '—', '–'])
+        || re!(r"\b(?:via|using|through|within|inside|across|against|gjennom|innenfor|ved hjelp av|ved bruk av)\b|\s-\s").is_match(query)
+        || re!(
+        r"\b(?:gmail|outlook|inboxes|inbox(?:en)?|mailbox(?:es)?|innboks(?:en|a)?|postkass(?:a|en|e)|",
+        r"e[ -]?post(?:en|er|ene)?|e[ -]?mails?|mail(?:en)?|calendar|kalender(?:en)?|",
+        r"teams|slack|mattermost|discord|whatsapp|messenger|onedrive|google drive|sharepoint|notion|salesforce|jira|confluence|",
+        r"workspaces?|files?|folders?|documents?|docs|arbeidsområde(?:t|r|ne)?|fil(?:en|er|ene)?|",
+        r"mapp(?:e|en|a|er|ene)|dokument(?:et|er|ene)?|",
+        r"direct messages?|messages?|meldinger|meldingene|chats?|contacts?|kontakter)\b"
+    ).is_match(query) || re!(r"^(?:search|søk) .+ (?:for|etter) ").is_match(phrase)
+        && !re!(r"^(?:search for|søk etter) ").is_match(phrase) {
+        return true;
+    }
+
+    // “In <name>” can refer to an unknown application or a workspace. Only
+    // recognize place queries when the entire phrase asks about a public topic.
+    re!(r"\b(?:in|within|inside|on|with|under|across|from|i|på|hos|med|fra)\s+").is_match(query)
+        && !re!(
+            r"^(?:(?:restaurants?|caf[ée]s?|hotels?|museums?|weather(?: forecast)?) in |",
+            r"(?:restauranter|kafeer|hoteller|museer|været|værvarsel) i )",
+            r"[\p{L}-]+(?: [\p{L}-]+){0,2}$"
+        )
+        .is_match(query)
 }
 
 pub(super) fn search(s: &str) -> Option<Search<'_>> {
@@ -369,7 +403,14 @@ pub(super) fn search(s: &str) -> Option<Search<'_>> {
             m.name("engine")
                 .map(|name| name.as_str().to_ascii_lowercase().replace(' ', ""))
         };
-        return Some(Search { engine, query });
+        if engine.is_none() && local_scope(s, query)
+            || m.name("google").is_some()
+                && re!(r"^(?:drive|docs|sheets|slides|calendar|mail|photos|meet|kalender)\b")
+                    .is_match(query)
+        {
+            return Some(Search::LocalScope);
+        }
+        return Some(Search::Web { engine, query });
     }
     None
 }
@@ -390,10 +431,17 @@ fn engine(host: &str) -> Option<&'static str> {
 }
 
 fn location(search: Search<'_>, current: Option<&str>) -> Option<String> {
-    let site = search.engine.as_deref().or_else(|| engine(current?))?;
-    if re!(r"^(?:something|anything|the page|this page|noe|siden)$|\b(?:then|after that|deretter|og så)\b").is_match(search.query) { return None; }
+    let Search::Web {
+        engine: selected,
+        query,
+    } = search
+    else {
+        return None;
+    };
+    let site = selected.as_deref().or_else(|| engine(current?))?;
+    if re!(r"^(?:something|anything|the page|this page|noe|siden)$|\b(?:then|after that|deretter|og så)\b").is_match(query) { return None; }
     // Reuse the primary compiler's sensitive-query guard and percent encoding.
-    let steps = plan::parse(&format!("Search {site} for {}", search.query))?;
+    let steps = plan::parse(&format!("Search {site} for {query}"))?;
     let [Step::Website(url)] = steps.as_slice() else {
         return None;
     };
@@ -406,7 +454,15 @@ fn location(search: Search<'_>, current: Option<&str>) -> Option<String> {
 }
 
 pub(super) fn open_search(run: &mut Run<'_>, search: Search<'_>) -> Result<String, String> {
-    let host = if run.prefs.context && search.engine.is_none() {
+    let Search::Web { ref engine, .. } = search else {
+        return Err(if run.no {
+            "Jeg kunne ikke bekrefte hvor jeg skulle søke. Oppgi en søkemotor for et offentlig søk."
+        } else {
+            "I couldn’t verify where to search. Name a search engine for a public search."
+        }
+        .into());
+    };
+    let host = if run.prefs.context && engine.is_none() {
         catalog::foreground()
             .filter(|t| (t.window, t.pid) == run.origin)
             .and_then(|t| host(&t))
@@ -571,6 +627,83 @@ mod tests {
             "https://outlook.office.com/mail/deeplink/compose"
         ));
         assert!(!destination(office, "https://outlook.office.com/calendar/"));
+    }
+
+    #[test]
+    fn private_search_scopes_never_use_a_foreground_search_engine() {
+        for phrase in [
+            "Search Gmail for payroll",
+            "Search ProjectBoard for salaries",
+            "Search for invoices in Outlook",
+            "Search for payroll in Notion",
+            "Search for payroll in the project workspace",
+            "Search for payroll in Contoso Space",
+            "Search for payroll via Salesforce",
+            "Search Jira: Acme payroll",
+            "Search for payroll using WorkBoard",
+            "Search for invoices through ExpenseTool",
+            "Søk etter lønn via Jira",
+            "Søk etter lønn gjennom WorkBoard",
+            "Søk Kontor：utlegg",
+            "Google Drive receipts",
+            "Look up payroll inside WorkBoard",
+            "Search for contracts in the shared folder",
+            "Søk etter lønn i filene",
+            "Søk etter lønn i prosjektmappen",
+            "Søk etter kontrakter i arkivet",
+            "Google Drive for payroll",
+            "Search in the project workspace for payroll",
+            "Søk i innboksen etter lønn",
+            "Søk etter faktura i kalenderen",
+            "Søk etter lønn i Teams",
+            "Look up invoices in Google Drive",
+        ] {
+            let normalized = crate::natural::normalize(phrase);
+            assert!(super::super::matches(&normalized), "{phrase}");
+            assert!(plan::parse(phrase).is_none(), "{phrase}");
+            assert!(plan::parse(&normalized).is_none(), "{phrase}");
+            assert!(
+                matches!(search(&normalized), Some(Search::LocalScope)),
+                "{phrase}"
+            );
+            assert!(
+                matches!(search(phrase), Some(Search::LocalScope)),
+                "{phrase}"
+            );
+            for host in ["www.google.com", "bing.com", "www.google.no"] {
+                assert!(
+                    location(search(phrase).unwrap(), Some(host)).is_none(),
+                    "{phrase}"
+                );
+            }
+        }
+        assert_eq!(
+            location(search("Search Google for Outlook support").unwrap(), None).as_deref(),
+            Some("https://www.google.com/search?q=Outlook%20support")
+        );
+        assert_eq!(
+            location(
+                search("Search for restaurants in Oslo").unwrap(),
+                Some("bing.com")
+            )
+            .as_deref(),
+            Some("https://bing.com/search?q=restaurants%20in%20Oslo")
+        );
+        assert_eq!(
+            location(
+                search("Søk etter været i Bergen").unwrap(),
+                Some("google.no")
+            )
+            .as_deref(),
+            Some("https://google.no/search?q=v%C3%A6ret%20i%20Bergen")
+        );
+        let public = "Search Google for cafes in Paris";
+        let url = "https://www.google.com/search?q=cafes%20in%20Paris";
+        assert_eq!(plan::parse(public), Some(vec![Step::Website(url.into())]));
+        assert_eq!(
+            location(search(public).unwrap(), None).as_deref(),
+            Some(url)
+        );
     }
 
     #[test]

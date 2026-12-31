@@ -321,13 +321,34 @@ impl Catalog {
         Some(id)
     }
 
-    fn can_suggest_role(&self, text: &str) -> bool {
+    // The host grants only a single app-purpose request here. Match its
+    // treatment of sentence endings for identity checks and the worker cache.
+    pub(crate) fn may_rank_role(&self, text: &str) -> bool {
+        self.role_query(text).is_some()
+    }
+
+    fn role_query<'a>(&self, text: &'a str) -> Option<(&'a str, Option<&'static str>)> {
+        let text = text.trim().trim_end_matches(['.', '!', '?']).trim_end();
+        let mut lower = text.to_lowercase();
+        if lower.contains("  ") {
+            lower = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        if !self.can_suggest_role(&lower) {
+            return None;
+        }
+        let hint = roles::purpose(&lower).ok()?;
+        if hint.is_some_and(|id| self.bound_role(id).is_none()) {
+            return None;
+        }
+        Some((text, hint))
+    }
+
+    fn can_suggest_role(&self, lower: &str) -> bool {
         // Host already checked this is a single app-purpose request. If a
         // literal role failed to bind, that role is absent from the options.
         // Asking Veya to pick from the remaining apps would change the task.
-        let lower = text.trim().to_lowercase();
-        if let Some(description) = roles::description(&lower) {
-            return self.bind_description(&lower, description).is_some();
+        if let Some(description) = roles::description(lower) {
+            return self.bind_description(lower, description).is_some();
         }
         let Some((_, noun)) = lower.split_once(' ') else {
             return false;
@@ -363,15 +384,9 @@ impl Catalog {
         language: Option<crate::synth::Language>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<String>, String> {
-        if !self.can_suggest_role(text) {
-            return Ok(None);
-        }
-        let Ok(hint) = roles::purpose(text) else {
+        let Some((text, hint)) = self.role_query(text) else {
             return Ok(None);
         };
-        if hint.is_some_and(|id| self.bound_role(id).is_none()) {
-            return Ok(None);
-        }
         let options = hint
             .and_then(|id| roles::related(id).first())
             .and_then(|&key| self.shortlists.get(key))

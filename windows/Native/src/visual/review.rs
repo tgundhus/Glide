@@ -18,6 +18,18 @@ pub(super) fn eligible(process: &str) -> bool {
     !process.is_empty() && process.len() <= 96 && !RESTRICTED.is_match(process)
 }
 
+// Keep reviewed browser windows and tab verification in sync. This is
+// deliberately separate from permission to send a browser shortcut.
+pub(super) fn browser_class(process: &str) -> Option<&'static str> {
+    match process {
+        "chrome" | "brave" | "msedge" | "chromium" | "opera" | "vivaldi" | "arc" => {
+            Some("Chrome_WidgetWin_1")
+        }
+        "firefox" | "librewolf" | "waterfox" | "zen" | "floorp" => Some("MozillaWindowClass"),
+        _ => None,
+    }
+}
+
 pub(super) fn surface(process: &str, class: &str, title: &str) -> bool {
     static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
@@ -55,13 +67,7 @@ pub(super) fn surface(process: &str, class: &str, title: &str) -> bool {
     {
         return false;
     }
-    match process {
-        "chrome" | "brave" | "msedge" | "chromium" | "opera" | "vivaldi" | "arc" => {
-            class == "Chrome_WidgetWin_1"
-        }
-        "firefox" | "librewolf" | "waterfox" | "zen" | "floorp" => class == "MozillaWindowClass",
-        _ => true,
-    }
+    browser_class(process).is_none_or(|expected| class == expected)
 }
 
 // Only an app identifier is forwarded. An unknown or unusually long filename

@@ -17,7 +17,7 @@ mod browser;
 mod control;
 mod report;
 
-pub(crate) use browser::browser_identity;
+pub(crate) use browser::tab_identity;
 
 const CHANGED: &str = "The active window changed. I stopped here.";
 const CANCELLED: &str = "Stopped.";
@@ -75,7 +75,7 @@ pub fn resolve(steps: &[Step], apps: &Catalog, prefs: &crate::Prefs) -> Option<V
                 Action::Note(text.clone())
             }
             Step::Click(label)
-                if prefs.context && !matches!(result.last(), Some(Action::Site(_))) =>
+                if prefs.context && plan::direct_press(label) && !matches!(result.last(), Some(Action::Site(_))) =>
             {
                 Action::Click(label.clone())
             }
@@ -258,16 +258,17 @@ fn execute(
             }
             Action::Point(label) => {
                 let t = live(current)?;
-                let [left, top, right, bottom] = if let Some(proof) = expected.take() {
+                let located = if let Some(proof) = expected.take() {
                     control::recheck(&t, &label, false, &proof)?;
-                    proof.bounds
+                    proof
                 } else {
                     screen::find(t.window, t.pid, &label)?
                 };
                 live(current)?;
                 cancelled(stop)?;
+                let [left, top, right, bottom] = located.bounds;
                 pointer::point(left.midpoint(right), top.midpoint(bottom));
-                crate::navigation::located(&t, &label, [left, top, right, bottom]);
+                crate::navigation::located(&t, located);
                 result = label;
             }
             Action::Click(label) => {
@@ -276,7 +277,7 @@ fn execute(
                     Some(proof) => (proof.name.clone(), proof.bounds),
                     None => screen::find_control(t.window, t.pid, &label)?,
                 };
-                if plan::review(&name) {
+                if !plan::direct_press(&name) {
                     return Err("Review this control before using it.".into());
                 }
                 let receipt = send(

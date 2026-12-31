@@ -307,6 +307,7 @@ fn literal_requests_never_fall_through_to_other_model_options() {
         vec![
             desktop("Microsoft Edge", r"C:\Apps\msedge.exe"),
             desktop("Google Chrome", r"C:\Apps\chrome.exe"),
+            desktop("Photos", r"C:\Apps\photos.exe"),
             desktop("Editor", r"C:\Apps\editor.exe"),
             desktop("Editor", r"C:\Other\editor.exe"),
         ],
@@ -319,17 +320,21 @@ fn literal_requests_never_fall_through_to_other_model_options() {
         "Open the Editor app",
         "Open a Chrome app",
         "Open the Slack app",
+        "Open a Slack  app",
         "Åpne Teams app",
         "Open the music player",
         "Åpne en bildeviser app",
     ] {
-        assert!(!catalog.can_suggest_role(request), "{request}");
+        for ending in ["", ".", "!", "?", "?!"] {
+            let text = format!("{request}{ending}");
+            assert!(!catalog.may_rank_role(&text), "{text}");
+        }
     }
     for request in [
         "Open a tool for reading books",
         "Åpne et program for å redigere bilder",
     ] {
-        assert!(catalog.can_suggest_role(request), "{request}");
+        assert!(catalog.may_rank_role(request), "{request}");
     }
 }
 
@@ -496,9 +501,13 @@ fn descriptions_never_grant_a_second_action_or_override_an_identity() {
         assert_eq!(catalog.described_role(request), None, "{request}");
     }
     assert!(catalog.resolve("word processor").is_none());
-    assert!(!catalog.can_suggest_role("Open an app to play music"));
-    assert!(!catalog.can_suggest_role("Open a tool for editing documents in Word"));
-    assert!(!catalog.can_suggest_role("Open an app for editing slides in PowerPoint"));
+    for request in [
+        "Open an app to play music",
+        "Open a tool for editing documents in Word.",
+        "Open an app for editing slides in PowerPoint!",
+    ] {
+        assert!(catalog.role_query(request).is_none(), "{request}");
+    }
     assert_eq!(catalog.resolve("Word").unwrap().name, "Word");
 }
 
@@ -534,13 +543,42 @@ fn purpose_hints_narrow_choices_without_silently_substituting_roles() {
         ("Åpne et program for å lage presentasjoner", "presentations"),
         ("Open a program to play music", "music"),
         ("Åpne et program for å spille musikk", "music"),
+        ("Open something for organizing PDF files", "pdf_reader"),
+        ("Åpne noe for å vise PDF filer", "pdf_reader"),
+        ("Open a tool to use as a file browser", "files"),
+        ("Open something with a plain text editor", "text_editor"),
+        ("Open an app to use as a word processor", "documents"),
     ] {
-        assert_eq!(roles::purpose(text), Ok(Some(id)));
+        assert_eq!(roles::purpose(&text.to_lowercase()), Ok(Some(id)), "{text}");
         assert!(roles::related(id).contains(&id));
         assert!(roles::related(id).len() < roles::ALL.len());
     }
     assert!(roles::purpose("open something for video meetings").is_err());
+    assert!(roles::purpose("open something for pdf files with music").is_err());
     assert_eq!(roles::purpose("open something for drawing"), Ok(None));
+}
+
+#[test]
+fn punctuated_role_queries_keep_the_same_identity_hint_and_worker_input() {
+    let empty = Catalog::builtins();
+    assert!(!empty.may_rank_role("Åpne et program for å redigere bilder."));
+    assert!(!empty.may_rank_role("Open something for editing PDF files."));
+    assert!(!empty.may_rank_role("Open something for video meetings."));
+    let catalog = synthetic_apps(&["Photos"]);
+    for (text, role) in [
+        ("Open a tool to use as a file browser", "files"),
+        ("Open a tool to use as a file  browser", "files"),
+        ("Åpne et program for å redigere bilder", "photos"),
+    ] {
+        for suffix in ["", ".", "?", " !"] {
+            let spoken = format!("{text}{suffix}");
+            assert_eq!(
+                catalog.role_query(&spoken),
+                Some((text, Some(role))),
+                "{spoken}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -612,7 +650,9 @@ fn real_bilingual_desktop_routes() {
         let mut abstained = 0;
         for (text, expected) in cases {
             let mut first = None;
+            let spoken = format!("{text}.");
             for repeat in [false, true] {
+                let text = if repeat { spoken.as_str() } else { text };
                 let start = Instant::now();
                 let choice = catalog
                     .suggest_role(&mut client, text, None, &cancel)

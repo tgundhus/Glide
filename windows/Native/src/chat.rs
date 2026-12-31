@@ -44,6 +44,16 @@ struct Turn<'a> {
     stop: &'a AtomicBool,
 }
 
+// The tab can change between approval and the transport opening a connection.
+// Recheck the lightweight profile and foreground guard after the UIA read.
+fn delivery_guard(
+    page: Option<[u8; 32]>,
+    observe: impl Fn() -> Result<Option<[u8; 32]>, &'static str>,
+    current: impl Fn() -> bool,
+) -> impl Fn() -> bool {
+    move || (page.is_none() || observe() == Ok(page)) && current()
+}
+
 impl Chat {
     pub fn expires_in(&self) -> Option<std::time::Duration> {
         self.history.expires_in()
@@ -102,16 +112,12 @@ impl Chat {
         } else {
             previous_surface
         };
-        // Titles alone cannot distinguish two tabs with the same caption. A
-        // missing browser identity permits a one-off review, never a follow-up.
-        let browser = stamp.is_some() && catalog::browser(&target);
-        let page = if browser {
-            crate::workflow::browser_identity(&target)
+        let page = if stamp.is_some() {
+            visual::review_page(&target).inspect_err(|_| self.clear())?
         } else {
             None
         };
-        let remember = remember && (!browser || page.is_some());
-        if previous_surface.is_some() && (!remember || self.page != page) {
+        if previous_surface.is_some() && self.page != page {
             self.clear();
             return Err(CHANGED.into());
         }
@@ -192,27 +198,26 @@ impl Chat {
                 if game {
                     visual::capture(&target, stop)
                 } else {
-                    visual::capture_reviewed(&target, stop)
+                    visual::capture_reviewed(&target, stop, stamp.ok_or(CHANGED)?, page)
                 }
             },
             |messages| {
-                // Keep UI Automation out of the provider's polling loop.
-                let same_page =
-                    || page.is_none() || crate::workflow::browser_identity(&target) == page;
-                if !same_page() {
-                    return Err(CHANGED.into());
-                }
+                // Both transports recheck just before handing over bytes,
+                // after any connection or client startup delay.
+                let destination = target.clone();
+                let deliver =
+                    delivery_guard(page, move || visual::review_page(&destination), current);
                 status(if image {
                     format!("{} · Current window", prefs.provider_name)
                 } else {
                     format!("Waiting for {}…", prefs.provider_name)
                 });
                 let answer = if let Some(client) = cli {
-                    client.ask(messages, stop, current)
+                    client.ask(messages, stop, deliver)
                 } else {
-                    provider::ask_checked(&profile.value, messages, stop, current)
+                    provider::ask_checked(&profile.value, messages, stop, deliver)
                 }?;
-                if !same_page() {
+                if page.is_some() && visual::review_page(&target) != Ok(page) {
                     return Err(CHANGED.into());
                 }
                 Ok(answer)
@@ -300,6 +305,33 @@ mod tests {
             pid: 97,
             process: "wow".into(),
         }
+    }
+
+    #[test]
+    fn a_tab_switch_during_provider_startup_stops_the_handoff() {
+        use std::cell::Cell;
+        let original = Some([1; 32]);
+        let page = Cell::new(Ok(original));
+        let ready = delivery_guard(original, || page.get(), || true);
+        assert!(ready());
+        page.set(Ok(Some([2; 32])));
+        assert!(!ready());
+        page.set(Ok(None));
+        assert!(!ready());
+        page.set(Err("unavailable"));
+        assert!(!ready());
+        let foreground = Cell::new(true);
+        let changed = delivery_guard(
+            original,
+            || {
+                foreground.set(false);
+                Ok(original)
+            },
+            || foreground.get(),
+        );
+        assert!(!changed());
+        let text_only = delivery_guard(None, || panic!("no page to observe"), || true);
+        assert!(text_only());
     }
 
     #[test]

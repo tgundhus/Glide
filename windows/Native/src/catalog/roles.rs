@@ -600,15 +600,32 @@ pub(super) fn description(text: &str) -> Option<(&'static str, &str, &str)> {
 
 // Preserve catalog order and expose only related alternatives to Veya. The
 // evidence must come from the user's words, never from observed window text.
-pub(super) fn purpose(text: &str) -> Result<Option<&'static str>, ()> {
+pub(super) fn purpose(mut lower: &str) -> Result<Option<&'static str>, ()> {
     let mut hint = None;
-    for word in text.to_lowercase().split_whitespace() {
-        if let Some(role) = named(word) {
+    // Match the longest catalog alias before considering individual words.
+    // "file browser" is a file manager and "PDF files" is one purpose.
+    while !lower.is_empty() {
+        let mut end = lower.find(' ').unwrap_or(lower.len());
+        let mut found = named(&lower[..end]);
+        for boundary in lower
+            .match_indices(' ')
+            .map(|(i, _)| i)
+            .chain(std::iter::once(lower.len()))
+            .skip(1)
+            .take(2)
+        {
+            if let Some(role) = named(&lower[..boundary]) {
+                end = boundary;
+                found = Some(role);
+            }
+        }
+        if let Some(role) = found {
             if hint.is_some_and(|id| id != role.id) {
                 return Err(());
             }
             hint = Some(role.id);
         }
+        lower = lower[end..].trim_start();
     }
     Ok(hint)
 }

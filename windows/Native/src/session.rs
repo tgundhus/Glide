@@ -113,7 +113,22 @@ enum Review {
     Navigation,
     Question(String, chat::Consent, Input),
     Propose(String),
-    Execute(Vec<workflow::Action>),
+    Execute(Vec<workflow::Action>, Option<navigation::Surface>),
+}
+
+// Only steps that start in the current document need its identity. An app
+// launch or switch has its own bound destination and must work without UIA.
+fn plan_surface<T>(
+    steps: &[workflow::Action],
+    capture: impl FnOnce() -> Option<T>,
+) -> Result<Option<T>, &'static str> {
+    match steps.first() {
+        Some(workflow::Action::Browser(_) | workflow::Action::Point(_)) => capture()
+            .map(Some)
+            .ok_or("I couldn’t verify the original page. Nothing was run."),
+        Some(workflow::Action::App(..)) => Ok(None),
+        _ => Err("I couldn’t verify the navigation plan."),
+    }
 }
 
 fn open_helper(dir: &Path) -> Result<executor::Executor, String> {
@@ -165,6 +180,27 @@ enum LocalModel<T> {
 }
 
 impl<T> LocalModel<T> {
+    // Only a verified, model-dependent role query may wait for a cold worker.
+    // The receiver survives both cancellation and timeout for the next command.
+    fn wait_start(&mut self, cancel: &AtomicBool, budget: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + budget;
+        while let Self::Starting(rx) = self {
+            if cancel.load(Ordering::Acquire) {
+                return Err(STOPPED.into());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("Veya is still starting. Try again or use the app’s name.".into());
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(12))) {
+                Ok(client) => *self = Self::Ready(client),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => *self = Self::Failed(Instant::now()),
+            }
+        }
+        Ok(())
+    }
+
     fn poll(
         &mut self,
         now: Instant,
@@ -389,13 +425,20 @@ impl Host {
                     .send(Reply::Status("Checking the proposed steps…".into()))
                     .map_err(|_| STOPPED)?;
                 let proposal = planning::propose(&text, &target, &self.prefs, &self.catalog, stop)?;
+                let surface =
+                    plan_surface(&proposal.steps, || navigation::Surface::capture(&target))?;
                 Ok(self.review(
-                    Review::Execute(proposal.steps),
+                    Review::Execute(proposal.steps, surface),
                     origin,
                     format!("Run these steps?\n{}", proposal.summary),
                 ))
             }
-            Review::Execute(steps) => self.execute(steps, origin, stop),
+            Review::Execute(steps, surface) => {
+                if surface.is_some_and(|view| !view.current(&target)) {
+                    return Err(CHANGED.into());
+                }
+                self.execute(steps, origin, stop)
+            }
             Review::Navigation => {
                 let Some(helper) = executor::Executor::continuation(&mut self.helper) else {
                     navigation::clear();
@@ -450,11 +493,35 @@ impl Host {
         }
     }
 
-    fn suggest(&mut self, text: &str, input: Input, cancel: &AtomicBool) -> Option<String> {
+    fn suggest(
+        &mut self,
+        text: &str,
+        input: Input,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, String> {
         if !app_purpose(text) {
-            return None;
+            return Ok(None);
         }
-        let client = self.model.get(&self.dir, self.prefs.anonymous)?;
+        if !self.await_catalog(cancel)? {
+            return Err("I couldn’t verify the installed apps. Try the app’s name.".into());
+        }
+        if self.model.get(&self.dir, self.prefs.anonymous).is_none()
+            && matches!(self.model, LocalModel::Starting(_))
+            && self.catalog.may_rank_role(text)
+        {
+            let _ = self.replies.send(Reply::Status("Starting Veya…".into()));
+            self.model.wait_start(cancel, Duration::from_secs(4))?;
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(STOPPED.into());
+        }
+        Ok(self.role_proposal(text, input, cancel))
+    }
+
+    fn role_proposal(&mut self, text: &str, input: Input, cancel: &AtomicBool) -> Option<String> {
+        let LocalModel::Ready(client) = &mut self.model else {
+            return None;
+        };
         let id = self
             .catalog
             .suggest_role(client, text, input.locale(), cancel)
@@ -803,7 +870,7 @@ impl Host {
         if let Some(reply) = self.run_steps(&steps, text, binding, input, stop)? {
             return Ok(reply);
         }
-        if let Some(proposal) = self.suggest(text, input, stop) {
+        if let Some(proposal) = self.suggest(text, input, stop)? {
             self.chat.clear();
             return Ok(Reply::Suggest(proposal));
         }
@@ -1005,7 +1072,7 @@ impl Host {
                 if self.prefs.voice_toggle && !hold {
                     return self.continuous(signals, pack, hints);
                 }
-                let voice::Transcript { text, language } = voice::listen(
+                let (voice::Transcript { text, language }, stable) = voice::listen(
                     pack,
                     &signals.stop,
                     cancel,
@@ -1025,6 +1092,9 @@ impl Host {
                 if Profile::read()?.key() != self.prefs.profile_key {
                     mail::clear();
                     return Err("Settings changed. Open and close Settings, then try again.".into());
+                }
+                if !stable {
+                    return Ok(voice_review(text, language, Some((origin, pid))));
                 }
                 if let Some(review) = self.spoken_app_review(&text, language, Some((origin, pid))) {
                     return Ok(review);
@@ -1453,6 +1523,59 @@ mod tests {
         for scope in [None, Some((0, 12)), Some((11, 0))] {
             assert!(matches!(draft(scope), Reply::Suggest(_)));
         }
+    }
+
+    #[test]
+    fn reviewed_plans_bind_document_actions_but_not_independent_launches() {
+        for action in [
+            workflow::Action::Browser("next_tab".into()),
+            workflow::Action::Point("Search".into()),
+        ] {
+            let plan = [action];
+            assert!(plan_surface(&plan, || None::<u8>).is_err());
+            assert_eq!(plan_surface(&plan, || Some(7)), Ok(Some(7)));
+        }
+        let host = catalog_host(&[]);
+        let launch = workflow::compile("Open Calculator", &host.catalog, &host.prefs).unwrap();
+        assert_eq!(
+            plan_surface::<u8>(&launch, || panic!("unrelated page")),
+            Ok(None)
+        );
+        assert!(plan_surface::<u8>(&[], || None).is_err());
+    }
+
+    #[test]
+    fn a_cold_worker_retains_the_first_role_request_without_blocking_unrelated_work() {
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let mut model = LocalModel::Starting(rx);
+        assert!(model.wait_start(&stop, Duration::ZERO).is_err());
+        tx.send(7).unwrap();
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            model.wait_start(&stop, Duration::from_secs(1)),
+            Err(STOPPED.into())
+        );
+        stop.store(false, Ordering::Release);
+        model.wait_start(&stop, Duration::from_secs(1)).unwrap();
+        assert!(matches!(model, LocalModel::Ready(7)));
+        let mut failed = LocalModel::Starting(mpsc::channel::<bool>().1);
+        failed.wait_start(&stop, Duration::from_secs(1)).unwrap();
+        assert!(matches!(failed, LocalModel::Failed(_)));
+
+        let mut host = catalog_host(&[]);
+        host.pending = Some(mpsc::channel().1);
+        assert!(
+            host.suggest("open calculator", Input::Typed, &stop)
+                .unwrap()
+                .is_none()
+        );
+        assert!(host.pending.is_some());
+        assert!(
+            host.suggest("open a tool to arrange pictures", Input::Typed, &stop)
+                .is_err()
+        );
+        assert!(host.scan_failed);
     }
 
     #[test]

@@ -96,6 +96,39 @@ fn named(phrase: &str) -> Option<Plan> {
     })
 }
 
+// Direct calendar requests use the same approved account resolution as
+// inboxes. After “for”, require a full address so a day isn't read as a name.
+fn named_calendar(phrase: &str) -> Option<Plan> {
+    let (phrase, view) = match re!(r" (?:for )?(today|tomorrow|i ?dag|i ?(?:morgen|morra|morgon))$")
+        .captures(phrase)
+    {
+        Some(date) => (&phrase[..date.get(0)?.start()], day(&date[1])),
+        None => (phrase, "calendar"),
+    };
+    let (name, source) = if let Some(m) = re!(
+        r"^(?:(google|outlook|gmail|microsoft outlook)[ -])?(?:calendar|kalender(?:en)?) (?:for|til) (.+)$"
+    ).captures(phrase) {
+        let name = super::compose::spoken_name(&m[2]);
+        if !valid_address(&name) {
+            return None;
+        }
+        (name, m.get(1))
+    } else {
+        let m = re!(r"^(\S+) (?:(google|outlook|gmail|microsoft outlook)[ -])?(?:calendar|kalender(?:en)?)$").captures(phrase)?;
+        let name = &m[1];
+        if !valid_address(name) && (!re!(r"^[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*$").is_match(name)
+            || re!(r"^(?:my|the|min|mine|not|ikke|never|aldri|other|andre|google|gmail|outlook|today|tomorrow|dagens|morgendagens|idag|imorgen|next|last|previous|neste|forrige|shared|delt)$").is_match(name)) {
+            return None;
+        }
+        (name.to_owned(), m.get(2))
+    };
+    Some(Plan {
+        views: vec![view],
+        provider: source.map(|s| provider(s.as_str())),
+        named: Some(name),
+    })
+}
+
 pub(super) fn parse(phrase: &str) -> Option<Plan> {
     if phrase.encode_utf16().count() > 600 || phrase.chars().any(char::is_control) {
         return None;
@@ -132,6 +165,11 @@ pub(super) fn parse(phrase: &str) -> Option<Plan> {
         let Some(m) = pattern.captures(rest) else {
             if i != 0 || parts.len() > 2 {
                 return None;
+            }
+            if parts.len() == 1
+                && let Some(calendar) = named_calendar(rest)
+            {
+                return Some(calendar);
             }
             // Keep the exact account on a following calendar step. Resolution
             // must still find a single approved mailbox before either launch.
@@ -608,6 +646,49 @@ mod tests {
             "Open my inbox and check whether I have any meetings next week",
             "If I have a meeting tomorrow open Outlook",
             "What is tomorrow",
+        ] {
+            assert!(parse(phrase).is_none(), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn named_calendar_uses_the_requested_account_and_day_or_stops() {
+        let mut profile = json!({"Mail": [
+            {"Provider":"Gmail", "Address":"work@example.org"},
+            {"Provider":"Outlook", "Address":"home@example.net"}
+        ], "MailDefault":key("Outlook", "home@example.net")});
+        for phrase in [
+            "Open my work calendar for tomorrow",
+            "Vis kalenderen for work@example.org i morgen",
+            "Åpne Google-kalenderen til work krøllalfa example punktum org i morgen",
+            "Check my work Gmail calendar tomorrow",
+        ] {
+            assert!(super::super::matches(phrase), "{phrase}");
+            assert!(crate::plan::parse(phrase).is_none(), "{phrase}");
+            let plan = parse(phrase).unwrap_or_else(|| panic!("{phrase}"));
+            let target = resolve(&profile, false, &plan, true).unwrap();
+            assert_eq!(target, Target::Google(Some("work@example.org")));
+            assert_eq!(
+                target.web_views(&plan.views, (2026, 12, 31)).unwrap(),
+                ("https://calendar.google.com/calendar/r/day/2027/1/1?authuser=work%40example.org".into(), None)
+            );
+            assert!(resolve(&profile, true, &plan, true).is_err());
+        }
+        let wrong = parse("Open Outlook calendar for work@example.org today").unwrap();
+        assert!(resolve(&profile, false, &wrong, true).is_err());
+        profile["Mail"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"Provider":"Outlook", "Address":"work@example.net"}));
+        let ambiguous = parse("Open my work calendar today").unwrap();
+        assert!(resolve(&profile, false, &ambiguous, true).is_err());
+        for phrase in [
+            "Open calendar for Friday",
+            "Open calendar for work@example.org tomorrow and send an email",
+            "Open my work calendar tomorrow and show my other calendar",
+            "Open my work calendar today tomorrow",
+            "Check my Outlook Google calendar today",
+            "Open my work calendar for today at noon",
         ] {
             assert!(parse(phrase).is_none(), "{phrase}");
         }
