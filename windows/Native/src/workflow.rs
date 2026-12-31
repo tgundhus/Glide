@@ -287,7 +287,7 @@ fn execute(
                     Some(proof) => (proof.name.clone(), proof.bounds),
                     None => screen::find_control(t.window, t.pid, &label)?,
                 };
-                if !plan::direct_press(&name) {
+                if !screen::direct_control(&label, &name) {
                     return Err("Review this control before using it.".into());
                 }
                 let receipt = send(

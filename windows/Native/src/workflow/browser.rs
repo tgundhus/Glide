@@ -259,17 +259,33 @@ pub(super) struct Page {
     identity: [u8; 32],
 }
 
-fn current_page(target: &Target) -> Option<Page> {
-    if !catalog::browser(target) {
+// Reading tab identity for a UIA click does not require permission to
+// issue browser shortcuts. Verify the foreground and window class twice.
+fn observed_page(
+    process: &str,
+    current: impl Fn() -> bool,
+    read: impl FnOnce() -> Option<Page>,
+) -> Option<Page> {
+    if !crate::visual::reviewed_browser(process) || !current() {
         return None;
     }
-    let page = screen::observe(target.window, target.pid, 700, |view| {
-        inspect(view, Effect::Document)?
-            .page()
-            .ok_or_else(|| E_FAIL.into())
-    })
-    .ok()?;
-    catalog::browser(target).then_some(page)
+    let page = read()?;
+    current().then_some(page)
+}
+
+fn current_page(target: &Target) -> Option<Page> {
+    observed_page(
+        &target.process,
+        || crate::visual::local_origin(target),
+        || {
+            screen::observe(target.window, target.pid, 700, |view| {
+                inspect(view, Effect::Document)?
+                    .page()
+                    .ok_or_else(|| E_FAIL.into())
+            })
+            .ok()
+        },
+    )
 }
 
 pub(super) fn click_origin(
@@ -422,6 +438,28 @@ mod tests {
             document: Some(page.into()),
             metric: None,
         }
+    }
+
+    #[test]
+    fn ui_automation_observes_browser_variants_without_enabling_shortcuts() {
+        let page = snapshot("ab", 1, "current").page();
+        assert!(page.is_some());
+        for process in ["chromium", "librewolf", "waterfox", "zen", "floorp"] {
+            assert_eq!(observed_page(process, || true, || page), page);
+            let live = std::cell::Cell::new(true);
+            assert_eq!(
+                observed_page(process, || live.replace(false), || page),
+                None
+            );
+            assert_eq!(
+                observed_page(process, || false, || panic!("wrong origin")),
+                None
+            );
+        }
+        assert_eq!(
+            observed_page("unknown", || true, || panic!("unknown app")),
+            None
+        );
     }
 
     #[test]

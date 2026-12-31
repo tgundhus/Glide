@@ -136,11 +136,43 @@ impl Route {
     }
 }
 
+// Local presses need stable tab identity even on windows whose contents
+// must never be submitted to a provider. A shared proposal keeps its
+// original, stricter title and page binding throughout approval.
+#[derive(Clone, Copy)]
+enum ClickScope {
+    Local(Option<[u8; 32]>),
+    Shared(Surface),
+}
+
+impl ClickScope {
+    fn bind(
+        shared: Option<Surface>,
+        local: impl FnOnce() -> Result<Option<[u8; 32]>, &'static str>,
+    ) -> Result<Self, &'static str> {
+        match shared {
+            Some(surface) => Ok(Self::Shared(surface)),
+            None => local().map(Self::Local).map_err(|_| CHANGED),
+        }
+    }
+
+    fn current(
+        self,
+        local: impl FnOnce() -> Result<Option<[u8; 32]>, &'static str>,
+        shared: impl FnOnce(Surface) -> bool,
+    ) -> bool {
+        match self {
+            Self::Local(page) => local() == Ok(page),
+            Self::Shared(surface) => shared(surface),
+        }
+    }
+}
+
 enum Review {
     Click {
         label: String,
         seq: u64,
-        surface: Option<Surface>,
+        scope: ClickScope,
     },
     Share(Route),
     Suggest(Route, Node),
@@ -349,6 +381,18 @@ fn press(
         Source::Located(previous) => (previous.name.clone(), previous.bounds),
         Source::Named => screen::find_control(target.window, target.pid, name)?,
     };
+    let direct = matches!(source, Source::Named) && screen::direct_control(name, &label);
+    let shared = match source {
+        Source::Proposed(_, surface) => surface,
+        _ => None,
+    };
+    let scope = if direct {
+        None
+    } else {
+        Some(ClickScope::bind(shared, || {
+            crate::visual::local_click_page(&target)
+        })?)
+    };
     current(&target, stop)?;
     let receipt = helper.execute(
         json!({"preview":{"window":target.window,"pid":target.pid,"label":label,"bounds":bounds}}),
@@ -357,41 +401,23 @@ fn press(
     let seq = receipt["seq"].as_u64().ok_or(MISSING)?;
     // Resolve once after the inert preview. A replacement button can reuse
     // both the name and the rectangle. The helper pins its preview to Invoke.
-    let surface = if let Source::Proposed(node, surface) = source {
+    if let Source::Proposed(node, surface) = source {
         let now = screen::observe_control(target.window, target.pid, name, true, 1100)?;
         if !same_button(node, now.as_ref()) || surface.is_some_and(|s| !s.current(&target)) {
             return Err(CHANGED.into());
         }
-        surface
-    } else {
-        if let Source::Located(original) = source {
-            let now = screen::observe_control(target.window, target.pid, name, true, 1100)?;
-            if now.as_ref() != Some(original) {
-                return Err(CHANGED.into());
-            }
+    } else if let Source::Located(original) = source {
+        let now = screen::observe_control(target.window, target.pid, name, true, 1100)?;
+        if now.as_ref() != Some(original) {
+            return Err(CHANGED.into());
         }
-        None
-    };
-    if matches!(source, Source::Named) && plan::direct_press(name) && plan::direct_press(&label) {
-        return click(&target, &label, seq, helper, stop);
     }
-    let surface = if surface.is_none() && crate::visual::tabbed_surface(&target) {
-        Some(Surface::capture(&target).ok_or(CHANGED)?)
-    } else {
-        surface
+    let Some(scope) = scope else {
+        return click(&target, &label, seq, helper, stop);
     };
     let message = format!("Press “{label}” in {}?", target.process);
     indicate(bounds);
-    review(
-        target,
-        Review::Click {
-            label,
-            seq,
-            surface,
-        },
-        message,
-        stop,
-    )
+    review(target, Review::Click { label, seq, scope }, message, stop)
 }
 
 fn indicate([left, top, right, bottom]: [i32; 4]) {
@@ -598,12 +624,11 @@ pub fn approve<'a>(
     }
     current(&pending.target, stop)?;
     match pending.review {
-        Review::Click {
-            label,
-            seq,
-            surface,
-        } => {
-            if surface.is_some_and(|s| !s.current(&pending.target)) {
+        Review::Click { label, seq, scope } => {
+            if !scope.current(
+                || crate::visual::local_click_page(&pending.target),
+                |s| s.current(&pending.target),
+            ) {
                 return Err(CHANGED.into());
             }
             click(&pending.target, &label, seq, helper, stop)
@@ -639,6 +664,24 @@ pub fn approve<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_clicks_require_the_original_tab_without_window_sharing() {
+        let local = ClickScope::bind(None, || Ok(Some([7; 32]))).unwrap();
+        let no_sharing = |_| panic!("local clicks must not require screenshot eligibility");
+        assert!(local.current(|| Ok(Some([7; 32])), no_sharing));
+        assert!(!local.current(|| Ok(Some([9; 32])), no_sharing));
+        assert!(!local.current(|| Ok(None), no_sharing));
+        assert!(!local.current(|| Err("missing"), no_sharing));
+        assert!(ClickScope::bind(None, || Err("missing")).is_err());
+        let reviewed = Surface {
+            window: [8; 32],
+            page: Some([7; 32]),
+        };
+        let shared = ClickScope::bind(Some(reviewed), || panic!("cannot downgrade")).unwrap();
+        assert!(shared.current(|| panic!(), |s| s == reviewed));
+        assert!(!shared.current(|| Ok(reviewed.page), |_| false));
+    }
 
     #[test]
     fn sharing_and_action_approval_are_bound_to_the_reviewed_document() {

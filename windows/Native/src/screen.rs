@@ -238,6 +238,10 @@ pub(crate) fn valid_label(s: &str) -> bool {
         })
 }
 
+pub(crate) fn direct_control(requested: &str, name: &str) -> bool {
+    crate::plan::direct_press(requested) && valid_label(name) && matches_label(requested, name)
+}
+
 pub(crate) fn matches_label(requested: &str, name: &str) -> bool {
     // Ignore only ellipses and actual key chords. A parenthesis containing arbitrary
     // words can change the meaning of a control and must not be stripped.
@@ -791,6 +795,24 @@ pub fn read_tomorrow(window: isize, pid: u32) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_navigation_allows_only_a_matching_label_with_a_shortcut_or_ellipsis() {
+        for found in ["Search (Ctrl+F)", "SEARCH…", "Search...", "Search"] {
+            assert!(direct_control("Search", found));
+        }
+        assert!(direct_control("Søk", "Søk (Ctrl+Shift+F)"));
+        for other in [
+            "Search and delete",
+            "Search (all accounts)",
+            "Search (Ctrl+F) Save",
+            "Settings",
+            "Search\n",
+        ] {
+            assert!(!direct_control("Search", other));
+        }
+        assert!(!direct_control("Send", "Send (Ctrl+Enter)"));
+    }
 
     #[test]
     fn only_a_plain_label_and_an_actual_shortcut_hint_match() {

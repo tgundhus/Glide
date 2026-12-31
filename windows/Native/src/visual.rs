@@ -261,7 +261,7 @@ fn matches_browser(target: &Target, front: Option<&Target>, class: &str) -> bool
 
 // Local draft continuity needs the active tab, including on an inbox that
 // must never qualify for a screenshot. No caption or page text is read here.
-fn local_origin(target: &Target) -> bool {
+pub(crate) fn local_origin(target: &Target) -> bool {
     use crate::catalog::{foreground, windows_live};
     let window = HWND(target.window as _);
     if !windows_live::eligible(window, false) {
@@ -284,6 +284,57 @@ pub(crate) fn local_page(target: &Target) -> Result<Option<[u8; 32]>, &'static s
         target,
         || local_origin(target),
         |browser| crate::workflow::tab_identity(target, browser),
+    )
+}
+
+// A page can replace a record in-place while retaining the same UIA IDs.
+// Only keep a one-way stamp for the lifetime of the pending local click.
+fn local_click_stamp(
+    caption: impl Fn() -> Option<String>,
+    read: impl FnOnce() -> Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let before = caption()?;
+    let page = read()?;
+    if before.trim().is_empty() || caption()? != before {
+        return None;
+    }
+    Some(
+        Sha256::new()
+            .chain_update(page)
+            .chain_update(before.as_bytes())
+            .finalize()
+            .into(),
+    )
+}
+
+pub(crate) fn local_click_page(target: &Target) -> Result<Option<[u8; 32]>, &'static str> {
+    if !tabbed_app(&target.process) {
+        return local_page(target);
+    }
+    local_tab(
+        target,
+        || local_origin(target),
+        |browser| {
+            local_click_stamp(
+                || {
+                    let mut title = [0u16; 1024];
+                    // SAFETY: local_origin checks the foreground window before
+                    // and after the read. Only the filled portion is decoded.
+                    let n = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+                            HWND(target.window as _),
+                            &mut title,
+                        ) as usize
+                    };
+                    if n == 0 || n >= title.len() - 1 {
+                        return None;
+                    }
+                    String::from_utf16(&title[..n]).ok()
+                },
+                || crate::workflow::tab_identity(target, browser),
+            )
+        },
     )
 }
 
@@ -489,6 +540,24 @@ mod tests {
         let reads = std::cell::Cell::new(0);
         let changed = || Some([reads.replace(1); 32]);
         assert_eq!(pinned_tab(true, changed, |_| Some([1; 32])), None);
+    }
+
+    #[test]
+    fn same_tab_record_changes_invalidate_pending_local_presses() {
+        let stamp = |title: &str, page: u8| {
+            local_click_stamp(|| Some(title.to_owned()), || Some([page; 32]))
+        };
+        let original = stamp("Inbox - A", 1);
+        assert!(original.is_some());
+        assert_eq!(original, stamp("Inbox - A", 1));
+        assert_ne!(original, stamp("Inbox - B", 1));
+        assert_ne!(original, stamp("Inbox - A", 2));
+        let reads = std::cell::Cell::new(0);
+        assert!(
+            local_click_stamp(|| Some(reads.replace(1).to_string()), || Some([1; 32])).is_none()
+        );
+        assert!(local_click_stamp(|| None, || panic!("no caption")).is_none());
+        assert!(local_click_stamp(|| Some("A".into()), || None).is_none());
     }
 
     #[test]
