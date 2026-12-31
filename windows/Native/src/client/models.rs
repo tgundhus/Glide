@@ -29,7 +29,7 @@ pub(super) fn resolve(
     effort: Option<&str>,
     image: bool,
 ) -> Result<(Option<String>, Option<String>), String> {
-    let catalog = if requested.is_none() || image {
+    let catalog = if requested.is_none() || effort.is_some() || image {
         read_catalog()
     } else {
         None
@@ -86,6 +86,7 @@ fn choose(
         return Ok(fallback);
     };
     let mut incompatible = false;
+    let mut unsupported_effort = false;
     let mut choice = None;
     let mut best = (u8::MAX, i32::MAX);
     for model in models {
@@ -105,7 +106,16 @@ fn choose(
                 incompatible = true;
                 continue;
             }
-        } else if image {
+        } else if image && requested.is_none() {
+            continue;
+        }
+        // A pinned ID may not override the model's declared capabilities.
+        // With no catalog evidence, leave custom IDs and efforts to the CLI.
+        let levels = model["supported_reasoning_levels"].as_array();
+        let wanted = effort.unwrap_or("low");
+        let supported = levels.is_some_and(|a| a.iter().any(|level| level["effort"] == wanted));
+        if effort.is_some() && levels.is_some() && !supported {
+            unsupported_effort = true;
             continue;
         }
         if requested.is_some() {
@@ -114,7 +124,7 @@ fn choose(
         let Some(speed) = speed_rank(
             slug,
             model["description"].as_str().unwrap_or_default(),
-            image,
+            image || (effort.is_some() && supported),
         ) else {
             continue;
         };
@@ -125,12 +135,6 @@ fn choose(
         if (speed, priority) >= best {
             continue;
         }
-        let levels = model["supported_reasoning_levels"].as_array();
-        let wanted = effort.unwrap_or("low");
-        let supported = levels.is_some_and(|a| a.iter().any(|level| level["effort"] == wanted));
-        if effort.is_some() && levels.is_some() && !supported {
-            continue;
-        }
         best = (speed, priority);
         choice = Some((slug, effort.or(supported.then_some(wanted))));
     }
@@ -138,6 +142,8 @@ fn choose(
     // install leaves the choice to the selected CLI, without dropping the image.
     if let Some((slug, level)) = choice {
         Ok((Some(slug.to_owned()), level.map(str::to_owned)))
+    } else if unsupported_effort {
+        Err("Choose a supported ChatGPT reasoning effort in Settings.".into())
     } else if image && incompatible {
         Err("Choose a ChatGPT model that accepts screenshots in Settings.".into())
     } else {
@@ -146,7 +152,7 @@ fn choose(
 }
 
 // Picker order breaks ties only. A fast legacy model ranks below current ones.
-fn speed_rank(slug: &str, description: &str, image: bool) -> Option<u8> {
+fn speed_rank(slug: &str, description: &str, allow_unranked: bool) -> Option<u8> {
     static HINTS: LazyLock<RegexSet> = LazyLock::new(|| {
         RegexSet::new([
             r"\b(retired|deprecated|unavailable)\b",
@@ -170,7 +176,7 @@ fn speed_rank(slug: &str, description: &str, image: bool) -> Option<u8> {
         2
     } else if hints.matched(4) {
         3
-    } else if image {
+    } else if allow_unranked {
         4
     } else {
         return None;
@@ -395,6 +401,36 @@ mod tests {
             {"slug":"two","visibility":"list","description":"Ultra-fast","priority":2,"supported_reasoning_levels":[]}
         ]}"#;
         assert_eq!(select(updated, None, NOW), Some(("two".into(), None)));
+    }
+
+    #[test]
+    fn explicit_effort_cannot_fall_back_to_a_known_incompatible_model() {
+        let mut root = serde_json::json!({"models":[
+            {"slug":"fastest","visibility":"list","input_modalities":["text","image"],
+             "supported_reasoning_levels":[{"effort":"low"}]}
+        ]});
+        for image in [false, true] {
+            assert!(choose(Some(&root), Some("fastest"), Some("high"), image).is_err());
+            assert!(choose(Some(&root), None, Some("high"), image).is_err());
+            assert_eq!(
+                choose(Some(&root), Some("custom"), Some("high"), image).unwrap(),
+                (Some("custom".into()), Some("high".into()))
+            );
+        }
+        root["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "slug":"standard","visibility":"list","input_modalities":["text","image"],
+                "supported_reasoning_levels":[{"effort":"high"}]
+            }));
+        for image in [false, true] {
+            assert_eq!(
+                choose(Some(&root), None, Some("high"), image).unwrap(),
+                (Some("standard".into()), Some("high".into()))
+            );
+            assert!(choose(Some(&root), Some("fastest"), Some("high"), image).is_err());
+        }
     }
 
     #[test]
