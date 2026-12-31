@@ -1,10 +1,10 @@
 # Glide for Windows
 
-**0.9.0-rc.5 · Windows 11 x64 · Private test build**
+**0.9.0-rc.5 · Windows 11 x64**
 
 Glide is a Rust desktop companion for English and Norwegian commands. You can open apps, navigate visible controls and prepare drafts locally. Voice models, meeting transcription and an AI provider are optional. The app, Veya worker and execution helper ship together.
 
-This guide follows the RC 5 source under development. Earlier ZIPs with the same version can lack changes described here. Keep unsigned test builds private. Match test results to the exact archive and its SHA-256 digest.
+The [GitHub release](https://github.com/tgundhus/Glide/releases/tag/glide-v0.9.0-rc.5) contains source code. For a source checkout, see [Build and verify](#build-and-verify) for the additional runtime files you need. The steps below assume you have a packaged Windows test ZIP. Keep unsigned test builds private and include the ZIP’s SHA-256 digest with your test results.
 
 ## First run
 
@@ -94,7 +94,7 @@ In **Provider**, choose **No provider** to keep questions local. To handle eligi
 - **Local server** supports Ollama and LM Studio presets. Enter the loaded model ID and a loopback endpoint ending in `/v1/chat/completions`. **Check port** checks only whether a listener answers.
 - A [Glide gateway](Gateway/README.md) needs a Worker URL, model ID and gateway token. Keep vendor keys on the Worker. Windows protects the saved token for your account and that exact URL.
 
-**Ask automatically** allows eligible unanswered questions to go to the chosen provider. If you name a specific provider in a question, Glide checks the selection first. A mismatch stops the request. With window recognition and sharing enabled, a visual question can include one fresh image of the active window, app metadata and an available game build. Verified game windows can qualify for automatic sharing. Other eligible windows require review. Glide stops if it cannot verify the original window. It does not share a whole monitor or retain images in chat history.
+With a provider connected, **Ask automatically** allows eligible unanswered questions to go to that provider. This setting, window sharing and recent chat default to on. You can turn them off independently. If you name a specific provider in a question, Glide checks the selection first. A mismatch stops the request. With window recognition and sharing enabled, a visual question can include one fresh image of the active window, app metadata and an available game build. Verified game windows can qualify for automatic sharing. Other eligible windows require review. Glide stops if it cannot verify the original window. It does not share a whole monitor or retain images in chat history.
 
 **Include recent chat in follow-ups** keeps up to ten text exchanges and 4,000 UTF-16 code units in memory for five minutes after the latest answer. History is scoped to the same window and profile. Glide keeps eligible text from cited answers without the link destinations. Short follow-ups such as “What now?” or “Hva nå?” can request a fresh view of the same visual topic under the usual sharing settings. **Anonymous mode** pauses personal memory, saved inboxes and chat context. It preserves prior records and choices. Provider sharing, recorded audio and transcripts have separate controls.
 
@@ -114,15 +114,17 @@ To use names, opt in during recording setup and keep the participant indicators 
 
 ## Build and verify
 
-Use Windows x64, stable Rust with the MSVC toolchain and rust-docs, C++ build tools and the Windows SDK resource compiler. The installer’s file hash checks require Inno Setup 6.5 or later. Keep the matching Veya checkout at `../Laya-Pro` or pass an absolute path with `--veya-root`. Cache the locked Cargo dependencies before building offline. Run these commands from the Clicky repository root.
+Use Windows x64, stable Rust with the MSVC toolchain and rust-docs, C++ build tools and the Windows SDK resource compiler. The installer’s file hash checks require Inno Setup 6.5 or later. Keep the matching [Veya](https://github.com/tgundhus/Veya) checkout at `../Laya-Pro` or pass an absolute path with `--veya-root`. Cache the locked Cargo dependencies before building offline. Run these commands from the Glide repository root.
 
 ### Prepare the native dependency cache
 
-Use an existing verified cache when available. For the initial import from the pinned native archive, choose a new directory that does not yet exist and run the following once.
+Packaging requires a verified native dependency cache. If you have one, set `$deps` to its absolute path and skip the import. Otherwise, obtain a trusted Windows package containing the [required runtime files](Notices/README.txt) under `Glide/runtime/`. The GitHub source ZIP does not contain these files.
+
+To import once, choose a destination that doesn’t exist yet. Enter the full path to the package when prompted.
 
 ```powershell
 $deps = Join-Path $PWD '.tmp\glide-pack\deps'
-$seed = Join-Path $PWD 'releases\Glide-rc1\Glide-Windows-x64.zip'
+$seed = (Resolve-Path -LiteralPath (Read-Host 'Path to the trusted Glide-Windows-x64.zip')).Path
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- import --import $seed --deps $deps --models Bilingual
 ```
 
@@ -149,7 +151,7 @@ The executable’s `--check-install` mode checks hidden Windows controls, helper
 
 Use the organization's existing Windows signing service. Supply the SHA-256 fingerprint of its trusted leaf certificate as `$fingerprint`. Keep the signing key outside the checkout. The verifier uses the Windows trust store and cached revocation information. Use a release machine with current trust data.
 
-Run from the Clicky root. Use the same Cargo target directories throughout the build. Supply the verified native cache path as `$deps`. Start with two unused staging directories.
+Run from the Glide repository root. Use the same Cargo target directories throughout the build. Supply the verified native cache path as `$deps`. Start with two unused staging directories.
 
 ```powershell
 $pack = (Resolve-Path 'windows/Pack/target/release/glide-pack.exe').Path

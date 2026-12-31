@@ -18,11 +18,13 @@ That’s the standard I’m building toward. The everyday commands run on your P
 
 ## Try it
 
-**Windows 11 x64 · Release candidate.** The [public RC 5 release](https://github.com/tgundhus/Glide/releases/tag/glide-v0.9.0-rc.5) contains source code. To run Glide, [build the Windows package](windows/README.md#build-and-verify) or use a test ZIP you’ve received.
+**Windows 11 x64 · Release candidate.** [RC 5 on GitHub](https://github.com/tgundhus/Glide/releases/tag/glide-v0.9.0-rc.5) is a source release. To [build a Windows package](windows/README.md#build-and-verify), you’ll also need the matching Veya source and verified runtime files.
+
+If you have a Windows test ZIP, start here.
 
 1. Extract the entire `Glide-Windows-x64.zip` into a new folder. Keep `runtime` beside `Glide.exe`, then open `Glide.exe`.
 2. Press **Ctrl + Space**, type `Open Calculator` and press **Enter**. This works without an account or a model download.
-3. For voice, press **Ctrl + ,** in the bar and open **Downloads** in Settings. Install a Whisper model. For local suggestions in Norwegian, install **Veya multilingual** as well.
+3. For voice, press **Ctrl + comma** in the bar. Open **Downloads** in Settings, under **All settings & downloads** on RC 5. Install a Whisper model. For local suggestions in Norwegian, install **Veya multilingual** as well.
 
 Hold **Ctrl + Shift + Space** while speaking and release to finish. Prefer a toggle? Change it in **Shortcuts**. Press **Esc** to stop a task. Steps that already finished stay in place.
 
@@ -40,9 +42,11 @@ Hold **Ctrl + Shift + Space** while speaking and release to finish. Prefer a tog
 
 **Voice and actions.** Glide transcribes speech locally. For familiar commands it can go straight to the task. For less obvious choices, [Veya](https://github.com/tgundhus/Veya) ranks candidates from installed apps or visible controls. A separate Rust helper checks the target before acting. A suggested navigation plan needs your review.
 
-**Questions.** You can use Glide without a provider. If you enable **Ask automatically**, eligible unanswered questions can go to your selected provider. Options include ChatGPT through Codex, Claude, a local server such as Ollama or LM Studio, and an [optional gateway](windows/Gateway/README.md). A signed-in desktop client can still send data to its online service.
+**Questions.** You can use Glide without a provider. When you connect a provider, **Ask automatically** defaults to on. Eligible questions that Glide can’t answer locally can go to that provider. Options include ChatGPT through Codex, Claude, a local server such as Ollama or LM Studio, and an [optional gateway](windows/Gateway/README.md). A signed-in desktop client can still send data to its online service.
 
-**Screen and memory.** Window sharing and recent chat have separate controls. With sharing enabled, a visual question can include one fresh image of the active window. Verified games can qualify for automatic sharing. Other eligible windows require review. Personal history is opt-in. **Anonymous mode** pauses personal memory and keeps existing records intact.
+**Screen and memory.** Window sharing and recent chat have separate controls. Both default to on. A visual question can include one fresh image of the active window and app details. Verified games can qualify for automatic sharing. Other eligible windows require review. Follow-ups can include up to ten recent text exchanges from the same window.
+
+Saving app, contact and site history is opt-in. **Anonymous mode** pauses personal memory and recent chat. It preserves existing records. Provider requests and recording have separate controls.
 
 **Meetings.** Install [Meeting Assistant](windows/README.md#meeting-assistant) separately. With everyone’s consent, Glide can record a supported call and transcribe it locally. Review speaker names before saving a named copy. Meeting audio and transcripts stay out of provider requests.
 
