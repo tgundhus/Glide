@@ -26,13 +26,14 @@ pub(super) const CAPACITY: usize = 12;
 const QUIET_LIMIT: Duration = Duration::from_secs(120);
 const QUEUE_FULL: &str = "Too many commands waiting. Listening stopped.";
 const DECODE_LIMIT: Duration = Duration::from_secs(40);
+const FRAGMENT_LIMIT: Duration = Duration::from_secs(6);
 const TICK: Duration = Duration::from_millis(12);
 
-type Scope = Option<(isize, u32)>;
+pub(super) type Scope = Option<(isize, u32)>;
 
 // No titles, process inspection or UI Automation on the capture thread.
 // The session verifies the live target again before dispatch.
-fn foreground() -> Scope {
+pub(super) fn foreground() -> Scope {
     let mut pid = 0;
     // SAFETY: the borrowed window is only queried and pid is writable.
     unsafe {
@@ -41,6 +42,13 @@ fn foreground() -> Scope {
             return None;
         }
         Some((window as isize, pid))
+    }
+}
+
+// Once a capture loses its target, later samples cannot restore it.
+pub(super) fn observe(scope: &mut Scope, current: impl FnOnce() -> Scope) {
+    if scope.is_some() && *scope != current() {
+        *scope = None;
     }
 }
 
@@ -208,20 +216,49 @@ impl Drop for Continuous {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Onset {
+    started: Instant,
+    scope: Scope,
+}
+
 struct Pending {
     at: Instant,
-    scope: Scope,
+    onset: Onset,
     result: mpsc::Receiver<Result<Transcript, &'static str>>,
 }
 
 #[derive(Default)]
 struct Listening {
     endpoint: Endpoint,
-    scope: Scope,
+    onset: Option<Onset>,
     pending: VecDeque<Pending>,
     speech: Utterances,
 }
 impl Listening {
+    fn frame(
+        &mut self,
+        frame: &[i16; FRAME],
+        current: impl FnOnce() -> Scope,
+    ) -> Option<(Vec<i16>, Onset)> {
+        let pcm = self.endpoint.frame(frame);
+        if !self.endpoint.active && self.endpoint.recent == 0 && pcm.is_none() {
+            self.onset = None;
+            return None;
+        }
+        // Bind from the first voiced frame, before the endpoint confirms
+        // speech. A focus change is final even if the user switches back.
+        if let Some(onset) = self.onset.as_mut() {
+            observe(&mut onset.scope, current);
+        } else {
+            self.onset = Some(Onset {
+                started: Instant::now(),
+                scope: current(),
+            });
+        }
+        Some((pcm?, self.onset.take()?))
+    }
+
     fn expired(&self, quiet: Duration) -> bool {
         // Don't cut off the last phrase just because it crossed the idle
         // boundary. A hot microphone or slow decoder cannot extend it forever.
@@ -230,12 +267,43 @@ impl Listening {
                 || quiet >= QUIET_LIMIT + Duration::from_secs(31) + DECODE_LIMIT)
     }
 
+    fn check_targets(&mut self, gate: &Gate, current: impl FnOnce() -> Scope) {
+        // A long continuation may have started before the pause expired.
+        if self.onset.is_none()
+            && self.pending.is_empty()
+            && self
+                .speech
+                .fragment
+                .as_ref()
+                .is_some_and(|(_, at, _)| at.elapsed() > FRAGMENT_LIMIT)
+        {
+            self.speech.fragment = None;
+        }
+        let mut s = gate.state();
+        let mut targets = self
+            .pending
+            .iter_mut()
+            .map(|p| &mut p.onset.scope)
+            .chain(self.speech.fragment.iter_mut().map(|(_, _, scope)| scope))
+            .chain(s.commands.iter_mut().map(|command| &mut command.scope))
+            .filter(|scope| scope.is_some())
+            .peekable();
+        // Read once for all queued work. Fully idle sessions do no lookup.
+        if targets.peek().is_some() {
+            let scope = current();
+            for target in targets {
+                observe(target, || scope);
+            }
+        }
+    }
+
     fn submit(
         &mut self,
         pack: &Pack,
         gate: &Gate,
         abort: &Arc<AtomicBool>,
         pcm: Vec<i16>,
+        onset: Onset,
         hints: &Hints,
     ) -> Result<(), &'static str> {
         if !speech(&pcm) || abort.load(Ordering::Acquire) {
@@ -244,23 +312,19 @@ impl Listening {
         if self.pending.len() + gate.state().commands.len() >= CAPACITY {
             return Err(QUEUE_FULL);
         }
-        let scope = self
-            .scope
-            .take()
-            .filter(|scope| Some(*scope) == foreground());
         let (reply, result) = mpsc::channel();
         decoder()
             .try_send(Job::Decode {
                 pack: pack.clone(),
                 pcm,
-                hints: hints.clone().bound(scope),
+                hints: hints.clone().bound(onset.scope),
                 aborted: abort.clone(),
                 reply,
             })
             .map_err(|_| BUSY)?;
         self.pending.push_back(Pending {
             at: Instant::now(),
-            scope,
+            onset,
             result,
         });
         Ok(())
@@ -274,7 +338,7 @@ impl Listening {
     ) -> Result<(), &'static str> {
         while let Some(next) = self.pending.front() {
             let at = next.at;
-            let scope = next.scope;
+            let onset = next.onset;
             let result = next.result.try_recv();
             if abort.load(Ordering::Acquire) {
                 return Ok(());
@@ -287,7 +351,11 @@ impl Listening {
                 Err(mpsc::TryRecvError::Disconnected) => return Err(FAILED),
                 Ok(Err(QUIET)) => {
                     self.pending.pop_front();
-                    self.speech.fragment = None;
+                    // Unknown words can belong to a pending dictation. Do not
+                    // join across them or dispatch its tail on its own.
+                    if let Some((_, _, scope)) = &mut self.speech.fragment {
+                        *scope = None;
+                    }
                     continue;
                 }
                 Ok(other) => other?,
@@ -297,7 +365,7 @@ impl Listening {
             if s.stopped || s.pauses > 0 || abort.load(Ordering::Acquire) {
                 return Ok(());
             }
-            if self.speech.accept(&mut s, text, at, scope) {
+            if self.speech.accept_recording(&mut s, text, at, onset) {
                 *last = at;
             }
             gate.0.1.notify_all();
@@ -368,14 +436,12 @@ fn run(
         mic.collect(&mut samples, false)?;
         let n = samples.len() / FRAME * FRAME;
         for frame in samples[..n].as_chunks::<FRAME>().0 {
-            let active = listening.endpoint.active;
-            if let Some(pcm) = listening.endpoint.frame(frame) {
-                listening.submit(&pack, gate, &abort, pcm, hints)?;
-            } else if !active && listening.endpoint.active {
-                listening.scope = foreground();
+            if let Some((pcm, onset)) = listening.frame(frame, foreground) {
+                listening.submit(&pack, gate, &abort, pcm, onset, hints)?;
             }
         }
         samples.drain(..n);
+        listening.check_targets(gate, foreground);
         listening.drain(gate, &abort, &mut last)?;
         if listening.expired(last.elapsed()) {
             return Ok(());
@@ -454,11 +520,44 @@ struct Utterances {
     fragment: Option<(Transcript, Instant, Scope)>,
 }
 impl Utterances {
-    fn accept(&mut self, s: &mut State, line: Transcript, at: Instant, mut scope: Scope) -> bool {
+    #[cfg(test)]
+    fn accept(&mut self, s: &mut State, line: Transcript, at: Instant, scope: Scope) -> bool {
+        self.accept_recording(s, line, at, Onset { started: at, scope })
+    }
+
+    fn accept_recording(
+        &mut self,
+        s: &mut State,
+        line: Transcript,
+        at: Instant,
+        onset: Onset,
+    ) -> bool {
+        if s.stopped {
+            return false;
+        }
+        let Onset { started, mut scope } = onset;
         let Transcript { text, mut language } = line;
         static STOP: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-            r"^(?:(?:um+|uh+|oh|no|wait|okay|ok|actually|nei|vent)[, ]+)*(?:cancel|stop|never ?mind|forget it|forget that|avbryt|stopp|glem det)(?: that| it| this| det)?$").unwrap()
+            Regex::new(concat!(
+                r"^(?:(?:um+|uh+|oh|no|wait|okay|ok|actually|nei|vent)[, ]+)*",
+                r"(?:cancel|stop|never ?mind|forget it|forget that|avbryt|stopp|glem det|dropp det|",
+                r"la (?:det |den )?være|gjør det ikke|gjer det ikkje)",
+                r"(?: that| it| this| det)?(?:,? (?:please|takk))?$"
+            )).unwrap()
+        });
+        // A pause after “don't” can make the next recording look like a
+        // complete, affirmative command. Stop before fragment expiry, focus
+        // checks or correction handling can separate it from the negation.
+        static NEGATED: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"^(?:(?:glide|um+|uh+|oh|no|wait|okay|ok|actually|sorry|i mean|i meant|scratch that|make that|",
+                r"please|can you|could you|would you|nei|vent|eller nei|unnskyld|jeg mente|jeg mener|",
+                r"vennligst|vær så snill|kan du|vil du|du må|du skal)[ ,.:!…–—-]+)*",
+                r"(?:do +not|do *n['’ ]?t|not|never|ikke|ikkje|aldri)",
+                r"(?:[ ,.:;!…–—-]*$|[ ,.:;!…–—-]+(?:please|takk|send(?:e)?|write|type|paste|reply|tell|ask|",
+                r"message|text|share|post|open|click|press|go|do (?:it|that|this)|",
+                r"skriv|lim|svar|spør|del|åpne|klikk|trykk|gå|gjør|gjer)\b)"
+            )).unwrap()
         });
         static CORRECTION: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
@@ -478,13 +577,17 @@ impl Utterances {
         });
         let plain = text.trim().trim_end_matches(['.', '!', '?', ',', '…', ' ']);
         let normalized = plain.to_lowercase();
-        if STOP.is_match(&normalized) {
+        // Apply the same wake words and polite lead-ins as command routing,
+        // only for recognizing controls. Keep the original transcript intact.
+        let control = crate::natural::control_phrase(&normalized);
+        let cancels = |phrase: &str| STOP.is_match(phrase) || NEGATED.is_match(phrase);
+        if cancels(&normalized) || (control.len() < normalized.len() && cancels(control)) {
             s.cancel_action.store(true, Ordering::Release);
             s.stop(None);
             return false;
         }
         if matches!(
-            normalized.as_str(),
+            control,
             "stop listening"
                 | "finish listening"
                 | "slutt å lytte"
@@ -494,19 +597,24 @@ impl Utterances {
             s.stop(None);
             return false;
         }
+        // Limit the pause between utterances, not the duration of the
+        // following dictation. Its words may look like a separate command.
         let fragment = self
             .fragment
             .take()
-            .filter(|(_, since, _)| at.saturating_duration_since(*since) <= Duration::from_secs(6));
+            .filter(|(_, since, _)| started.saturating_duration_since(*since) <= FRAGMENT_LIMIT);
         // A deliberate stop always wins. Otherwise a short reply like "Takk"
         // is the requested text after "Skriv", not a pause before the next action.
         if normalized.is_empty()
             || (normalized == "er" || crate::natural::thinking(&text))
-                && !fragment
-                    .as_ref()
-                    .is_some_and(|(prior, _, _)| DICTATION.is_match(&prior.text))
+                && !fragment.as_ref().is_some_and(|(prior, _, _)| {
+                    DICTATION.is_match(&prior.text) || crate::natural::dictation_intro(&prior.text)
+                })
         {
-            self.fragment = fragment.filter(|(_, _, prior)| *prior == scope);
+            self.fragment = fragment;
+            if let Some((_, _, prior)) = &mut self.fragment {
+                observe(prior, || scope);
+            }
             return false;
         }
         let mut joined = text;
@@ -526,6 +634,13 @@ impl Utterances {
                 joined = rest[1].trim().to_owned();
                 split = true;
             } else {
+                if crate::natural::dictation_intro(&fragment.text)
+                    && crate::messages::matches(&joined)
+                {
+                    // An apparent send belongs to the dictated text. Keep
+                    // the prefix and require review before routing it.
+                    scope = None;
+                }
                 language = fragment.language.or(language);
                 joined = format!("{} {joined}", fragment.text);
                 split = true;
@@ -535,7 +650,7 @@ impl Utterances {
             && scope.is_some()
             && s.commands.back().is_some_and(|last| last.scope == scope)
             && self.previous.as_ref().is_some_and(|(_, time, _)| {
-                at.saturating_duration_since(*time) <= Duration::from_secs(6)
+                started.saturating_duration_since(*time) <= FRAGMENT_LIMIT
             });
         let corrected = if replace && let Some(rest) = CORRECTION.captures(&joined) {
             joined = rest[1].trim().to_owned();
@@ -636,7 +751,10 @@ mod tests {
         for result in [a, b] {
             listening.pending.push_back(Pending {
                 at: last,
-                scope: APP,
+                onset: Onset {
+                    started: last,
+                    scope: APP,
+                },
                 result,
             });
         }
@@ -653,6 +771,283 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn a_missing_middle_of_dictation_requires_review_of_the_tail() {
+        let mut listening = Listening::default();
+        let gate = Gate::default();
+        let mut last = Instant::now();
+        for answer in [Ok(line("Type")), Err(QUIET), Ok(line("Send it"))] {
+            let (reply, result) = mpsc::channel();
+            listening.pending.push_back(Pending {
+                at: last,
+                onset: Onset {
+                    started: last,
+                    scope: APP,
+                },
+                result,
+            });
+            reply.send(answer).unwrap();
+        }
+        listening
+            .drain(&gate, &AtomicBool::new(false), &mut last)
+            .unwrap();
+        let state = gate.state();
+        assert_eq!(state.commands.len(), 1);
+        assert_eq!(state.commands[0].line.text, "Send it");
+        assert!(state.commands[0].scope.is_none());
+    }
+
+    #[test]
+    fn a_switch_while_decoding_downgrades_the_result_to_review() {
+        let mut listening = Listening::default();
+        let gate = Gate::default();
+        listening.check_targets(&gate, || panic!("no pending commands"));
+        let mut last = Instant::now();
+        let (reply, result) = mpsc::channel();
+        listening.pending.push_back(Pending {
+            at: last,
+            onset: Onset {
+                started: last,
+                scope: APP,
+            },
+            result,
+        });
+        listening.check_targets(&gate, || Some((1, 3)));
+        listening.check_targets(&gate, || APP);
+        reply.send(Ok(line("Open Teams"))).unwrap();
+        listening
+            .drain(&gate, &AtomicBool::new(false), &mut last)
+            .unwrap();
+        assert!(gate.state().commands[0].scope.is_none());
+    }
+
+    #[test]
+    fn transient_focus_changes_clear_the_capture_scope_until_the_next_phrase() {
+        let mut listening = Listening::default();
+        for _ in 0..32 {
+            assert!(
+                listening
+                    .frame(&[0; FRAME], || panic!("idle lookup"))
+                    .is_none()
+            );
+        }
+        // Switch during detection, during speech, or during the final pause.
+        for change in [Some(0), Some(3), Some(9), Some(30), None] {
+            let mut recording = None;
+            for i in 0..52 {
+                let level = if i < 12 { 1400 } else { 0 };
+                recording = listening.frame(&[level; FRAME], || {
+                    if Some(i) == change { Some((2, 3)) } else { APP }
+                });
+            }
+            let (_, onset) = recording.unwrap();
+            assert_eq!(onset.scope, if change.is_some() { None } else { APP });
+            assert!(listening.onset.is_none());
+        }
+    }
+
+    #[test]
+    fn negative_prefixes_stop_even_if_the_tail_looks_like_a_new_command() {
+        for prefix in [
+            "Do not",
+            "Hey Glide, don't",
+            "Hello Glide, don't",
+            "Hei Glide, jeg vil at du skal ikke",
+            "Hello, Glide: please do not",
+            "Hey, Glide, don't",
+            "Hey Glide: don't",
+            "Wait, hey Glide, don't",
+            "Hei, Glide: ikke send",
+            "Hei Glide, ikke",
+            "Hey Glide, would you please not",
+            "Hei Glide, kan du ikke sende",
+            "Hey Glide, don’t do that!",
+            "Hei Glide, ikke gjør det",
+            "Hei Glide, la det være",
+            "Glide, gjer det ikkje",
+            "Don t",
+            "Don't",
+            "Don’t!",
+            "Dont",
+            "Do not send",
+            "No, don't send",
+            "Please don’t send",
+            "I meant, do not",
+            "Ikke",
+            "Ikkje",
+            "Ikke send",
+            "Nei, ikke send",
+            "Jeg mente, ikke",
+            "Aldri send",
+        ] {
+            let mut u = Utterances::default();
+            let mut state = State::default();
+            let t = Instant::now();
+            u.accept(&mut state, line("Open Teams"), t, APP);
+            u.accept(&mut state, line(prefix), t, APP);
+            assert!(
+                state.stopped && state.cancel_action.load(Ordering::Acquire),
+                "{prefix}"
+            );
+            for text in [
+                "Send a message to Anna Berg on Teams: Hello",
+                "Send en melding til Kari Nilsen på Teams: Hei",
+                "Actually, send it",
+            ] {
+                u.accept(&mut state, line(text), t + Duration::from_secs(1), APP);
+            }
+            assert!(state.commands.is_empty(), "{prefix}");
+        }
+        for text in [
+            "Don't you agree?",
+            "Hey Glide, don't you agree?",
+            "No",
+            "Nei",
+            "Write to Anna: Hey Glide, don't",
+            "Type do not send",
+            "Skriv til Kari: Ikke send",
+        ] {
+            let mut state = State::default();
+            Utterances::default().accept(&mut state, line(text), Instant::now(), APP);
+            assert_eq!(state.commands, [command(text, false)]);
+            assert!(!state.stopped);
+        }
+    }
+
+    #[test]
+    fn negation_survives_unrecognized_audio_and_a_later_change_of_window() {
+        let gate = Gate::default();
+        let aborted = gate.state().aborted.clone();
+        let mut listening = Listening::default();
+        let mut now = Instant::now();
+        for (answer, scope) in [
+            (Ok(line("Ikke send")), APP),
+            (Err(QUIET), None),
+            (
+                Ok(line("Send en melding til Kari på Teams: Hei")),
+                Some((2, 3)),
+            ),
+        ] {
+            let (reply, result) = mpsc::channel();
+            reply.send(answer).unwrap();
+            listening.pending.push_back(Pending {
+                at: now,
+                onset: Onset {
+                    started: now,
+                    scope,
+                },
+                result,
+            });
+        }
+        listening.drain(&gate, &aborted, &mut now).unwrap();
+        assert!(aborted.load(Ordering::Acquire));
+        assert!(gate.state().commands.is_empty());
+    }
+
+    #[test]
+    fn queued_commands_and_waiting_fragments_cannot_rebind_after_a_focus_change() {
+        let mut listening = Listening::default();
+        let gate = Gate::default();
+        let t = Instant::now();
+        for text in ["Open Teams", "Skriv"] {
+            listening
+                .speech
+                .accept(&mut gate.state(), line(text), t, APP);
+        }
+        listening.check_targets(&gate, || Some((1, 3)));
+        listening.check_targets(&gate, || APP);
+        listening
+            .speech
+            .accept(&mut gate.state(), line("Hei"), t, APP);
+        let state = gate.state();
+        assert_eq!(state.commands.len(), 2);
+        assert!(state.commands.iter().all(|command| command.scope.is_none()));
+    }
+
+    #[test]
+    fn split_dictation_uses_the_pause_before_speech_and_preserves_review() {
+        let t = Instant::now();
+        let end = t + Duration::from_secs(15);
+        for (prefix, body) in [
+            (
+                "Type the following:",
+                "Send a message to Anna Berg on Teams: Hello",
+            ),
+            ("Write the following", "Send it"),
+            ("Hey, Glide: type the following", "Send it"),
+            ("Hello Glide, write the following", "Send it"),
+            ("Type this", "Send it"),
+            (
+                "Skriv følgende:",
+                "Send en melding til Kari Nilsen på Teams: Hei",
+            ),
+            ("Skriv dette", "Send den"),
+            ("Dikter", "Send den"),
+            (
+                "Type",
+                "Send a message to Robin on Teams: I am running late",
+            ),
+            (
+                "Skriv",
+                "Send en melding til Kari på Teams: Jeg blir litt sen",
+            ),
+        ] {
+            let mut u = Utterances::default();
+            let mut state = State::default();
+            u.accept(&mut state, line(prefix), t, APP);
+            let onset = Onset {
+                started: t + Duration::from_secs(1),
+                scope: APP,
+            };
+            u.accept_recording(&mut state, line(body), end, onset);
+            assert_eq!(state.commands.len(), 1);
+            assert_eq!(state.commands[0].line.text, format!("{prefix} {body}"));
+            assert!(state.commands[0].joined && state.commands[0].scope.is_none());
+
+            let mut state = State::default();
+            u.accept(&mut state, line(prefix), t, APP);
+            u.accept_recording(
+                &mut state,
+                line(body),
+                end,
+                Onset {
+                    scope: None,
+                    ..onset
+                },
+            );
+            assert_eq!(state.commands.len(), 1);
+            assert_eq!(state.commands[0].scope, None);
+        }
+        let mut u = Utterances::default();
+        let mut state = State::default();
+        u.accept(&mut state, line("Type"), t, APP);
+        let onset = Onset {
+            started: t + Duration::from_secs(7),
+            scope: APP,
+        };
+        u.accept_recording(&mut state, line("Open Calculator"), end, onset);
+        assert_eq!(state.commands, [command("Open Calculator", false)]);
+    }
+
+    #[test]
+    fn a_long_correction_can_replace_only_a_still_queued_command() {
+        let mut u = Utterances::default();
+        let mut state = State::default();
+        let t = Instant::now();
+        u.accept(&mut state, line("Open Teams"), t, APP);
+        let onset = Onset {
+            started: t + Duration::from_secs(2),
+            scope: APP,
+        };
+        u.accept_recording(
+            &mut state,
+            line("Wait, send it"),
+            t + Duration::from_secs(9),
+            onset,
+        );
+        assert_eq!(state.commands, [command("send it", true)]);
+    }
+
     #[test]
     fn pause_boundaries_and_noise() {
         let mut e = Endpoint::default();
@@ -920,7 +1315,16 @@ mod tests {
     }
     #[test]
     fn spoken_cancel_prevents_the_next_write_and_clears_queued_commands() {
-        for phrase in ["Avbryt!", "Stopp", "Cancel.", "Never mind"] {
+        for phrase in [
+            "Avbryt!",
+            "Stopp",
+            "Cancel.",
+            "Never mind",
+            "Hey Glide, cancel.",
+            "Hei Glide, stopp!",
+            "Hey Glide, please stop",
+            "Hei Glide, avbryt det",
+        ] {
             let cancel = Arc::new(AtomicBool::new(false));
             let gate = Gate::new(cancel.clone());
             let aborted = gate.state().aborted.clone();
@@ -943,7 +1347,10 @@ mod tests {
             let mut listening = Listening::default();
             listening.pending.push_back(Pending {
                 at: Instant::now(),
-                scope: APP,
+                onset: Onset {
+                    started: Instant::now(),
+                    scope: APP,
+                },
                 result,
             });
             tx.send(Ok(line(phrase))).unwrap();
@@ -959,7 +1366,13 @@ mod tests {
 
     #[test]
     fn ending_listening_preserves_the_active_task() {
-        for phrase in ["Finish listening", "Stop listening.", "Slutt å lytte"] {
+        for phrase in [
+            "Finish listening",
+            "Stop listening.",
+            "Slutt å lytte",
+            "Hey Glide, stop listening",
+            "Hei Glide, slutt å lytte",
+        ] {
             let cancel = Arc::new(AtomicBool::new(false));
             let gate = Gate::new(cancel.clone());
             Utterances::default().accept(&mut gate.state(), line(phrase), Instant::now(), APP);

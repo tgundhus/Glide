@@ -31,7 +31,7 @@ const PRODUCTS: &[(&str, &[&str])] = &[
 pub(crate) struct Hints {
     words: Option<Arc<str>>,
     context: Option<SpeechContext>,
-    scope: Option<(isize, u32)>,
+    pub(super) scope: super::continuous::Scope,
 }
 
 impl Hints {

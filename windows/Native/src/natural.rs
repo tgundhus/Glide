@@ -27,6 +27,41 @@ pub fn thinking(text: &str) -> bool {
     ).is_match(text.trim())
 }
 
+// Stop and dictation boundaries must understand every supported command
+// lead-in, including punctuation inserted by the speech recognizer. Never
+// use this more permissive stripping to authorize an affirmative command.
+pub(crate) fn control_phrase(mut text: &str) -> &str {
+    let wake = re!(
+        r"^(?:(?:wait|vent|no|nei|actually|i mean|jeg mente)[ ,.:!…–—-]+)*(?:(?:hey|hei|hello)[ ,.:!…–—-]+)?glide[ ,.:!…–—-]+"
+    );
+    loop {
+        let next = [
+            courtesy(text),
+            crate::messages::courtesy(text),
+            wake.find(text).map_or(text, |m| &text[m.end()..]),
+        ]
+        .into_iter()
+        .min_by_key(|tail| tail.len())
+        .unwrap();
+        if next.is_empty() || next.len() >= text.len() {
+            return text;
+        }
+        text = next;
+    }
+}
+
+// A following utterance supplies literal text, even when it sounds like a
+// complete action or a short acknowledgement.
+pub(crate) fn dictation_intro(text: &str) -> bool {
+    let phrase = text
+        .trim()
+        .trim_end_matches([' ', '.', '!', '?', ',', '…', ':']);
+    re!(
+        r"^(?:(?:write(?: down)?|type|dictate|paste)(?: (?:this|the following)(?: text| message| note)?)?|",
+        r"(?:skriv(?: ned)?|dikter|lim inn)(?: (?:dette|følgende|følgjande|denne (?:teksten|meldingen)|følgende (?:tekst|melding)))?)$"
+    ).is_match(control_phrase(phrase))
+}
+
 // Used only while listening for another fragment. A short complete command,
 // an answer to a pending prompt and a finished quotation must never be joined.
 pub fn incomplete(text: &str) -> bool {
@@ -41,6 +76,9 @@ pub fn incomplete(text: &str) -> bool {
     {
         return false;
     }
+    if dictation_intro(phrase) {
+        return true;
+    }
     let stripped = courtesy(phrase);
     let phrase = if stripped.is_empty() {
         phrase
@@ -48,7 +86,7 @@ pub fn incomplete(text: &str) -> bool {
         stripped
     };
     if re!(r"^(?:open|launch|start|go to|take me to|switch to|search for|look up|navigate to|",
-        r"åpne|gå til|søk etter|bytt til|skriv|write|type|paste|lim inn|i want to|i['’]d like to|jeg vil|jeg ønsker å)$",
+        r"åpne|gå til|søk etter|bytt til|i want to|i['’]d like to|jeg vil|jeg ønsker å)$",
         r"|(?:^| )(?:take a note|a note|note to self|et notat|notat til meg selv|list with|liste med|",
         r"what is|how much is|hva er|(?:and|then) (?:open|write|type)|(?:og|så) (?:åpne|skriv))$"
     ).is_match(phrase){return true;}

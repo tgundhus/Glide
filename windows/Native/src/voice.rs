@@ -300,7 +300,7 @@ pub fn listen(
     cancel: &AtomicBool,
     hints: Hints,
     progress: impl Fn(Progress) -> Result<(), &'static str>,
-) -> Result<Transcript, String> {
+) -> Result<(Transcript, bool), String> {
     if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
         return Err(STOPPED.into());
     }
@@ -309,7 +309,8 @@ pub fn listen(
     let aborted = DecodeGuard::default();
     tx.try_send(Job::Warm(pack.clone(), aborted.0.clone()))
         .map_err(|_| BUSY)?;
-    let pcm = capture(stop, cancel, &progress)?;
+    let mut scope = hints.scope;
+    let pcm = capture(stop, cancel, &mut scope, &progress)?;
     if !speech(&pcm) {
         return Err(QUIET.into());
     }
@@ -318,7 +319,7 @@ pub fn listen(
     tx.try_send(Job::Decode {
         pack,
         pcm,
-        hints,
+        hints: hints.bound(scope),
         aborted: aborted.0.clone(),
         reply,
     })
@@ -329,8 +330,13 @@ pub fn listen(
         if cancel.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(40) {
             return Err(STOPPED.into());
         }
+        continuous::observe(&mut scope, continuous::foreground);
         match result {
-            Ok(out) => return out.map_err(String::from),
+            Ok(out) => {
+                return out
+                    .map(|line| (line, scope.is_some()))
+                    .map_err(String::from);
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(FAILED.into()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -607,6 +613,7 @@ fn start_capture<T>(
 fn capture(
     stop: &AtomicBool,
     cancel: &AtomicBool,
+    scope: &mut continuous::Scope,
     progress: impl FnOnce(Progress) -> Result<(), &'static str>,
 ) -> Result<Vec<i16>, &'static str> {
     let mut device = start_capture(
@@ -623,6 +630,7 @@ fn capture(
         if start.elapsed() >= Duration::from_secs(31) {
             return Err("Command too long. Try a shorter phrase.");
         }
+        continuous::observe(scope, continuous::foreground);
         if stop.load(Ordering::Acquire) {
             device.collect(&mut pcm, true)?;
             return Ok(pcm);
@@ -1228,8 +1236,28 @@ mod tests {
         let no = AtomicBool::new(false);
         let unexpected =
             |_| -> Result<(), &'static str> { panic!("cancelled input cannot report listening") };
-        assert_eq!(capture(&no, &yes, unexpected).unwrap_err(), STOPPED);
-        assert_eq!(capture(&yes, &no, unexpected).unwrap_err(), STOPPED);
+        assert_eq!(
+            capture(&no, &yes, &mut None, unexpected).unwrap_err(),
+            STOPPED
+        );
+        assert_eq!(
+            capture(&yes, &no, &mut None, unexpected).unwrap_err(),
+            STOPPED
+        );
+    }
+
+    #[test]
+    fn held_voice_commands_lose_bound_hints_after_any_target_change() {
+        let origin = Some((41, 72));
+        for changed in [None, Some((42, 72)), Some((41, 73))] {
+            let hints = Hints::default().bound(origin);
+            let mut scope = hints.scope;
+            continuous::observe(&mut scope, || origin);
+            assert_eq!(scope, origin);
+            continuous::observe(&mut scope, || changed);
+            continuous::observe(&mut scope, || panic!("already invalidated"));
+            assert!(hints.bound(scope).scope.is_none());
+        }
     }
 
     #[test]
