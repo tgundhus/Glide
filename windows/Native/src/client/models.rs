@@ -29,11 +29,8 @@ pub(super) fn resolve(
     effort: Option<&str>,
     image: bool,
 ) -> Result<(Option<String>, Option<String>), String> {
-    let catalog = if requested.is_none() || effort.is_some() || image {
-        read_catalog()
-    } else {
-        None
-    };
+    // Even a pinned model with default effort must accept text.
+    let catalog = read_catalog();
     choose(catalog.as_ref(), requested, effort, image)
 }
 
@@ -86,6 +83,7 @@ fn choose(
         return Ok(fallback);
     };
     let mut incompatible = false;
+    let mut possible_default = false;
     let mut unsupported_effort = false;
     let mut choice = None;
     let mut best = (u8::MAX, i32::MAX);
@@ -96,16 +94,14 @@ fn choose(
         // Only eligible models can rule out the CLI default. An unranked
         // model with explicit levels still supplies capability evidence.
         let levels = model["supported_reasoning_levels"].as_array();
-        let speed = match requested {
-            Some(id) if id == slug => 0,
+        let (speed, ranked) = match requested {
+            Some(id) if id == slug => (0, true),
             Some(_) => continue,
             None if model["visibility"] != "list" => continue,
             None => {
-                let Some(speed) = speed_rank(
-                    slug,
-                    model["description"].as_str().unwrap_or_default(),
-                    image || (effort.is_some() && levels.is_some()),
-                ) else {
+                let Some(speed) =
+                    speed_rank(slug, model["description"].as_str().unwrap_or_default())
+                else {
                     continue;
                 };
                 speed
@@ -135,6 +131,10 @@ fn choose(
         if requested.is_some() {
             return Ok(fallback);
         }
+        if !ranked && !image && !(effort.is_some() && levels.is_some()) {
+            possible_default = true;
+            continue;
+        }
         let priority = model["priority"]
             .as_i64()
             .and_then(|n| i32::try_from(n).ok())
@@ -153,13 +153,15 @@ fn choose(
         Err("Choose a supported ChatGPT reasoning effort in Settings.".into())
     } else if image && incompatible {
         Err("Choose a ChatGPT model that accepts screenshots in Settings.".into())
+    } else if incompatible && !possible_default {
+        Err("Choose a ChatGPT model that accepts text in Settings.".into())
     } else {
         Ok(fallback)
     }
 }
 
 // Picker order breaks ties only. A fast legacy model ranks below current ones.
-fn speed_rank(slug: &str, description: &str, allow_unranked: bool) -> Option<u8> {
+fn speed_rank(slug: &str, description: &str) -> Option<(u8, bool)> {
     static HINTS: LazyLock<RegexSet> = LazyLock::new(|| {
         RegexSet::new([
             r"\b(retired|deprecated|unavailable)\b",
@@ -183,12 +185,10 @@ fn speed_rank(slug: &str, description: &str, allow_unranked: bool) -> Option<u8>
         2
     } else if hints.matched(4) {
         3
-    } else if allow_unranked {
-        4
     } else {
-        return None;
+        4
     };
-    Some(rank + if hints.matched(1) { 10 } else { 0 })
+    Some((rank + if hints.matched(1) { 10 } else { 0 }, rank != 4))
 }
 
 // Codex writes an ISO timestamp with a UTC designator or an explicit offset.
@@ -335,6 +335,30 @@ mod tests {
     fn select(bytes: &[u8], effort: Option<&str>, now: u128) -> Option<(String, Option<String>)> {
         let (slug, level) = choose(parse(bytes, now).as_ref(), None, effort, false).unwrap();
         Some((slug?, level))
+    }
+
+    #[test]
+    fn declared_non_text_models_cannot_take_a_text_question() {
+        let mut root = serde_json::json!({"models":[
+            {"slug":"audio-fast","visibility":"list","input_modalities":["audio"]},
+            {"slug":"vision","visibility":"list","input_modalities":["image"]}
+        ]});
+        for model in [Some("audio-fast"), Some("vision"), None] {
+            assert!(
+                choose(Some(&root), model, None, false).is_err(),
+                "{model:?}"
+            );
+        }
+        root["models"][1]["input_modalities"] = serde_json::json!(["text"]);
+        assert_eq!(
+            choose(Some(&root), None, None, false).unwrap(),
+            (None, None)
+        );
+        assert!(choose(Some(&root), Some("audio-fast"), None, false).is_err());
+        assert_eq!(
+            choose(Some(&root), Some("custom"), None, false).unwrap(),
+            (Some("custom".into()), None)
+        );
     }
 
     #[test]
