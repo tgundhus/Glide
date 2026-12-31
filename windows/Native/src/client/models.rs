@@ -93,9 +93,24 @@ fn choose(
         let Some(slug) = model["slug"].as_str().filter(|id| valid_model(id)) else {
             continue;
         };
-        if requested.map_or(model["visibility"] != "list", |id| id != slug) {
-            continue;
-        }
+        // Only eligible models can rule out the CLI default. An unranked
+        // model with explicit levels still supplies capability evidence.
+        let levels = model["supported_reasoning_levels"].as_array();
+        let speed = match requested {
+            Some(id) if id == slug => 0,
+            Some(_) => continue,
+            None if model["visibility"] != "list" => continue,
+            None => {
+                let Some(speed) = speed_rank(
+                    slug,
+                    model["description"].as_str().unwrap_or_default(),
+                    image || (effort.is_some() && levels.is_some()),
+                ) else {
+                    continue;
+                };
+                speed
+            }
+        };
         if let Some(inputs) = model.get("input_modalities") {
             let accepts = |kind: &str| {
                 inputs
@@ -111,7 +126,6 @@ fn choose(
         }
         // A pinned ID may not override the model's declared capabilities.
         // With no catalog evidence, leave custom IDs and efforts to the CLI.
-        let levels = model["supported_reasoning_levels"].as_array();
         let wanted = effort.unwrap_or("low");
         let supported = levels.is_some_and(|a| a.iter().any(|level| level["effort"] == wanted));
         if effort.is_some() && levels.is_some() && !supported {
@@ -121,13 +135,6 @@ fn choose(
         if requested.is_some() {
             return Ok(fallback);
         }
-        let Some(speed) = speed_rank(
-            slug,
-            model["description"].as_str().unwrap_or_default(),
-            image || (effort.is_some() && supported),
-        ) else {
-            continue;
-        };
         let priority = model["priority"]
             .as_i64()
             .and_then(|n| i32::try_from(n).ok())
@@ -401,6 +408,37 @@ mod tests {
             {"slug":"two","visibility":"list","description":"Ultra-fast","priority":2,"supported_reasoning_levels":[]}
         ]}"#;
         assert_eq!(select(updated, None, NOW), Some(("two".into(), None)));
+    }
+
+    #[test]
+    fn excluded_models_cannot_veto_the_default_reasoning_effort() {
+        for (slug, description, visibility) in [
+            ("retired-fast", "", "list"),
+            ("older-mini", "Deprecated", "list"),
+            ("offline", "Unavailable", "list"),
+            ("hidden-fast", "", "hide"),
+        ] {
+            let root = serde_json::json!({"models":[
+                {"slug":slug,"description":description,"visibility":visibility,
+                 "supported_reasoning_levels":[{"effort":"low"}]},
+                {"slug":"standard","visibility":"list"}
+            ]});
+            assert_eq!(
+                choose(Some(&root), None, Some("high"), false).unwrap(),
+                (None, Some("high".into())),
+                "{slug}"
+            );
+            assert!(choose(Some(&root), Some(slug), Some("high"), false).is_err());
+        }
+        let root = serde_json::json!({"models":[
+            {"slug":"standard","visibility":"list",
+             "supported_reasoning_levels":[{"effort":"low"}]}
+        ]});
+        assert!(choose(Some(&root), None, Some("high"), false).is_err());
+        assert_eq!(
+            choose(Some(&root), None, Some("low"), false).unwrap(),
+            (Some("standard".into()), Some("low".into()))
+        );
     }
 
     #[test]
