@@ -107,14 +107,14 @@ fn common_label(word: &str) -> Option<&'static str> {
     })
 }
 
-fn localized(wanted: &[String], visible: &[String]) -> bool {
+fn localized(wanted: &[String], visible: &[String], visible_scope: Option<&str>) -> bool {
     let [word] = wanted else { return false };
     let Some(key) = common_label(word) else {
         return false;
     };
     // A generic search field can have a scope, such as “Søk produkter”.
     // Never discard a scope the user supplied or use a translation as a fallback.
-    if key == "search" && search_scope(visible).is_some() {
+    if key == "search" && visible_scope.is_some() {
         return true;
     }
     (visible.len() == 1 || key == "search" && visible.len() == 2)
@@ -134,7 +134,7 @@ fn search_scope(words: &[String]) -> Option<&'static str> {
         [verb, prep, scope]
             if matches!(
                 (verb.as_str(), prep.as_str()),
-                ("search", "for") | ("søk", "etter")
+                ("search", "for" | "in") | ("søk", "etter" | "i")
             ) =>
         {
             scope.as_str()
@@ -152,9 +152,20 @@ fn search_scope(words: &[String]) -> Option<&'static str> {
         "folder" | "folders" | "mappe" | "mapper" | "mappene" => "folders",
         "document" | "documents" | "dokument" | "dokumenter" | "dokumentene" => "documents",
         "app" | "apps" | "apper" | "appene" => "apps",
-        "settings" | "innstillinger" | "innstillingar" => "settings",
-        _ => return None,
+        _ => return common_label(scope).filter(|key| *key != "search"),
     })
+}
+
+fn known_target(words: &[String], scope: Option<&str>) -> Option<&'static str> {
+    if scope.is_some()
+        || words
+            .iter()
+            .any(|word| common_label(word) == Some("search"))
+    {
+        return Some("search");
+    }
+    let [word] = words else { return None };
+    common_label(word)
 }
 
 fn priority(goal: &Goal, wanted: &[String], scope: Option<&str>, node: &Node) -> Option<Priority> {
@@ -167,13 +178,26 @@ fn priority(goal: &Goal, wanted: &[String], scope: Option<&str>, node: &Node) ->
     let visible = terms(goal, &node.label);
     let overlap = wanted.iter().filter(|term| visible.contains(term)).count();
     let reviewable = direct && matches!(goal.effect, Some(Effect::Point | Effect::Focus));
+    let visible_scope = if reviewable {
+        search_scope(&visible)
+    } else {
+        None
+    };
+    // A model can propose a translation of an unfamiliar label. Two known
+    // destinations with different meanings cannot be translations.
+    if reviewable
+        && let Some(target) = known_target(wanted, scope)
+        && known_target(&visible, visible_scope).is_some_and(|actual| actual != target)
+    {
+        return None;
+    }
     // A reviewed location or field can be named in another language. Permit
     // a translation, but reject partial matches that drop distinguishing words.
     if overlap == wanted.len() && direct {
         return Some(Priority::Literal);
     }
     if reviewable && let Some(scope) = scope {
-        if let Some(actual) = search_scope(&visible) {
+        if let Some(actual) = visible_scope {
             return (actual == scope).then_some(Priority::Localized);
         }
         if visible
@@ -186,7 +210,7 @@ fn priority(goal: &Goal, wanted: &[String], scope: Option<&str>, node: &Node) ->
     if overlap != 0 {
         None
     } else if reviewable {
-        if localized(wanted, &visible) {
+        if localized(wanted, &visible, visible_scope) {
             Some(Priority::Localized)
         } else {
             Some(Priority::Translation)
@@ -621,6 +645,48 @@ mod tests {
             assert!(reaches(&goal, &proposed));
             fields.push(control(label, Effect::Focus));
             assert!(local_with(&goal, &fields, &used, &stop, |_| panic!("ambiguous")).is_none());
+        }
+    }
+
+    #[test]
+    fn recognized_destinations_cannot_be_substituted_as_translations() {
+        use super::super::intent::{Intent, parse};
+        for (text, wrong, right) in [
+            ("Find Settings", "Nedlastinger", "Innstillinger"),
+            ("Find Settings", "Search settings", "Innstillinger"),
+            ("Find History", "Search history", "Historikk"),
+            ("Find History", "Search all history", "Historikk"),
+            ("Finn nedlastinger", "Søk i nedlastinger", "Downloads"),
+            ("Find Bookmarks", "Search in bookmarks", "Bokmerker"),
+            ("Find Favorites", "Søk i favorittene", "Favoritter"),
+            (
+                "Focus history search",
+                "Søk i favoritter",
+                "Søk i historikken",
+            ),
+            ("Finn innstillingene", "Search settings", "Settings"),
+            ("Focus the title field", "Beskrivelse", "Tittel"),
+            ("Fokuser på produktsøket", "Name", "Search products"),
+        ] {
+            let Intent::Navigate(mut goals) = parse(text).unwrap() else {
+                panic!()
+            };
+            let goal = goals.pop_front().unwrap();
+            let effect = goal.effect.unwrap();
+            let wrong = control(wrong, effect);
+            let right = control(right, effect);
+            assert!(!reaches(&goal, &wrong), "{text}");
+            assert!(reaches(&goal, &right), "{text}");
+            let nodes = [wrong];
+            let used = HashSet::new();
+            assert!(ranked(&goal, &nodes, &used, 16).is_empty(), "{text}");
+            assert!(
+                local_with(&goal, &nodes, &used, &AtomicBool::new(false), |_| panic!(
+                    "no viable destination"
+                ))
+                .is_none(),
+                "{text}"
+            );
         }
     }
 
