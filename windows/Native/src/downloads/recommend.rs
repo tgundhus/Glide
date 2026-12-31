@@ -60,6 +60,7 @@ impl Device {
         &self,
         mode: &str,
         state: &impl Fn(Pack) -> State,
+        prefers_whisper: impl FnOnce() -> bool,
     ) -> Result<(Pack, State), &'static str> {
         let explicit = match mode {
             "fast" => return Ok((Vosk, state(Vosk))),
@@ -86,6 +87,12 @@ impl Device {
             return Ok((WhisperSmall, small));
         }
         if self.english_ui && state(Vosk) == State::Ready {
+            // The audit skips both model files if the shared runtime fails.
+            // Nonempty corrupt DLLs can still win the recognizer's initial
+            // selection, in which case it won't retry with Vosk.
+            if turbo == State::Blocked(super::RUNTIME_REPAIR) && prefers_whisper() {
+                return Err(super::RUNTIME_REPAIR);
+            }
             return Ok((Vosk, State::Ready));
         }
         // Allow for hardware-reserved memory on 16 GB PCs. The thresholds
@@ -184,10 +191,15 @@ impl Plan {
     }
 }
 
-fn recommend(device: &Device, mode: &str, state: impl Fn(Pack) -> State) -> Plan {
+fn recommend(
+    device: &Device,
+    mode: &str,
+    state: impl Fn(Pack) -> State,
+    prefers_whisper: impl FnOnce() -> bool,
+) -> Plan {
     let mut plan = Plan::default();
     plan.add_veya(state(English), state(Multilingual));
-    match device.speech(mode, &state) {
+    match device.speech(mode, &state, prefers_whisper) {
         Ok((_, State::Blocked(reason))) | Err(reason) => {
             plan.summary = "Typed commands available".into();
             plan.warn(reason);
@@ -227,7 +239,9 @@ pub fn plan(dir: &Path, voice_mode: &str, checked: &[(Pack, Status)]) -> Plan {
         .map(|&p| (p, status(dir, p, checked, audit::local_file_size)))
         .collect();
     let get = |p| components.iter().find(|(pack, _)| *pack == p).unwrap().1;
-    let mut plan = recommend(&device, voice_mode, get);
+    let mut plan = recommend(&device, voice_mode, get, || {
+        super::models().is_ok_and(|models| crate::voice::whisper_pack(dir, &models, None).is_some())
+    });
     // Individual buttons must respect the same prerequisites as guided setup.
     for &(pack, state) in &components {
         let why = match pack {
@@ -260,6 +274,55 @@ mod tests {
             threads: 8,
             ram: 16 << 30,
             english_ui: true,
+        }
+    }
+
+    fn recommend(device: &Device, mode: &str, state: impl Fn(Pack) -> State) -> Plan {
+        super::recommend(device, mode, state, || panic!("unexpected speech probe"))
+    }
+
+    #[test]
+    fn best_installed_does_not_advertise_vosk_when_broken_whisper_wins() {
+        use super::super::RUNTIME_REPAIR;
+        let checked = [
+            (WhisperTurbo, Status::BrokenRuntime),
+            (WhisperSmall, Status::BrokenRuntime),
+            (Vosk, Status::Ready),
+            (English, Status::Ready),
+            (Multilingual, Status::Ready),
+            (ReplyVoices, Status::Ready),
+        ];
+        let state = |p| {
+            status(Path::new("unused"), p, &checked, |_| {
+                panic!("unexpected read")
+            })
+        };
+        let plan = super::recommend(&desktop(), "", state, || true);
+        assert_eq!(plan.unavailable.as_deref(), Some(RUNTIME_REPAIR));
+        assert!(!plan.summary.contains("installed"));
+        assert!(plan.packs.is_empty());
+        assert_eq!(plan.network_bytes, 0);
+
+        // Missing DLLs or no Whisper checkpoint let automatic mode use Vosk.
+        // Explicit Vosk and unsupported CPUs must skip the Whisper probe.
+        for fallback in [
+            super::recommend(&desktop(), "", state, || false),
+            recommend(&desktop(), "fast", state),
+            recommend(
+                &Device {
+                    whisper: false,
+                    ..desktop()
+                },
+                "",
+                state,
+            ),
+        ] {
+            assert_eq!(fallback.unavailable, None);
+            assert_eq!(fallback.summary, "English · Vosk · installed");
+        }
+        for mode in ["auto", "turbo-no"] {
+            let explicit = recommend(&desktop(), mode, state);
+            assert_eq!(explicit.unavailable.as_deref(), Some(RUNTIME_REPAIR));
         }
     }
 

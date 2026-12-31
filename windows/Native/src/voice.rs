@@ -238,7 +238,7 @@ fn whisper_modes(setting: Option<&str>, supported: bool) -> Option<impl Iterator
     Some(std::iter::once(first).chain(fallback))
 }
 
-fn whisper_pack(dir: &Path, models: &Path, setting: Option<&str>) -> Option<Pack> {
+pub(crate) fn whisper_pack(dir: &Path, models: &Path, setting: Option<&str>) -> Option<Pack> {
     if !dir.is_absolute() {
         return None;
     }
