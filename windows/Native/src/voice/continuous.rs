@@ -523,11 +523,16 @@ impl Endpoint {
     }
 }
 
+fn plain_command(text: &str) -> &str {
+    text.trim().trim_end_matches(['.', '!', '?', ',', '…', ' '])
+}
+
 // Split dictation adds quotes to protect the literal from earlier planners.
 // An echo may omit them. Never equate a list, note or named field with
 // direct insertion merely because its words match the quoted payload.
 fn same_dictation(first: &str, second: &str) -> bool {
     fn equivalent(quoted: &str, other: &str) -> bool {
+        let quoted = plain_command(quoted);
         let Some(body) = quoted
             .strip_prefix("type «")
             .or_else(|| quoted.strip_prefix("skriv «"))
@@ -535,10 +540,14 @@ fn same_dictation(first: &str, second: &str) -> bool {
         else {
             return false;
         };
-        crate::navigation::Request::writes_literal(other, body)
-            && !crate::messages::matches(other)
-            && crate::natural::normalize(other) == other
-            && crate::plan::parse(other).is_none()
+        // “Type Hello.” loses the period during command parsing. Strip
+        // only that same suffix from the quoted payload, never a different one.
+        let command = plain_command(other);
+        let expected = body.strip_suffix(&other[command.len()..]).unwrap_or(body);
+        crate::navigation::Request::writes_literal(command, expected)
+            && !crate::messages::matches(command)
+            && crate::natural::normalize(command) == command
+            && crate::plan::parse(command).is_none()
     }
     equivalent(first, second) || equivalent(second, first)
 }
@@ -577,13 +586,14 @@ impl Utterances {
                 r"please|can you|could you|would you|nei|vent|eller nei|unnskyld|jeg mente|jeg mener|",
                 r"vennligst|vær så snill|kan du|vil du|du må|du skal|",
                 r"(?:stopp?|cancel|avbryt)(?: that| it| this| det| den| dette)?)[ ,.:;!?…–—-]+)*",
-                r"(?:(?:cancel|stop|never ?mind|forget it|forget that|avbryt|stopp|glem det|dropp det|",
+                r"(?:(?:cancel (?:the|this|that) message|avbryt (?:meldingen|meldinga)|",
+                r"cancel|stop|never ?mind|forget it|forget that|avbryt|stopp|glem det|dropp det|",
                 r"la (?:det |den )?være|gjør det ikke|gjer det ikkje)",
                 r"(?: that| it| this| det| den| dette)?(?:[ ,.:;!?…–—-]+(?:please|takk))?$",
                 r"|(?:do +not|do *n['’ ]?t|not|never|ikke|ikkje|aldri)",
                 r"(?:[ ,.:;!?…–—-]*$|[ ,.:;!?…–—-]+(?:please|takk|send(?:e)?|write|type|paste|reply|tell|ask|",
-                r"message|text|share|post|open|click|press|go|do (?:it|that|this)|",
-                r"skriv|lim|svar|spør|del|åpne|klikk|trykk|gå|gjør|gjer)\b))"
+                r"message|text|share|post|open|click|press|go|call|hit (?:the )?send|do (?:it|that|this|anything)|",
+                r"skriv|lim|svar|spør|del|åpne|klikk|trykk|gå|gjør|gjer|ring)\b))"
             )).unwrap()
         });
         static CORRECTION: LazyLock<Regex> = LazyLock::new(|| {
@@ -602,8 +612,7 @@ impl Utterances {
             )
             .unwrap()
         });
-        let plain = text.trim().trim_end_matches(['.', '!', '?', ',', '…', ' ']);
-        let normalized = plain.to_lowercase();
+        let normalized = plain_command(&text).to_lowercase();
         // Apply the same wake words and polite lead-ins as command routing,
         // only for recognizing controls. Keep the original transcript intact.
         let control = crate::natural::control_phrase(&normalized);
@@ -697,10 +706,6 @@ impl Utterances {
         } else {
             false
         };
-        let plain = joined
-            .trim()
-            .trim_end_matches(['.', '!', '?', ',', '…', ' ']);
-        let key = plain.to_lowercase();
         if scope.is_some() && crate::natural::incomplete(&joined) {
             if corrected {
                 s.commands.pop_back();
@@ -708,7 +713,7 @@ impl Utterances {
             }
             self.fragment = Some((
                 Transcript {
-                    text: plain.to_owned(),
+                    text: plain_command(&joined).to_owned(),
                     language,
                 },
                 at,
@@ -718,12 +723,14 @@ impl Utterances {
         }
         // Compare complete commands. Comparing only the final fragment let
         // repeated split requests run twice and could suppress a new command.
+        let key = joined.trim().to_lowercase();
         if !super::valid_text(&joined)
             || !corrected
                 && self.previous.as_ref().is_some_and(|(last, time, prior)| {
                     *prior == scope
                         && at.saturating_duration_since(*time) < Duration::from_secs(3)
-                        && (*last == key || same_dictation(last, &key))
+                        && (plain_command(last) == plain_command(&key)
+                            || same_dictation(last, &key))
                 })
         {
             return false;
@@ -937,6 +944,36 @@ mod tests {
             "Type Stop! Don't send it.",
             "Skriv Stopp! Ikke send.",
             "Stopwatch",
+        ] {
+            let mut state = State::default();
+            Utterances::default().accept(&mut state, line(phrase), Instant::now(), APP);
+            assert_eq!(state.commands, [command(phrase, false)]);
+            assert!(!state.cancel_action.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn explicit_delivery_and_call_stops_cancel_active_and_queued_work() {
+        for phrase in [
+            "Stop! Don't hit send.",
+            "Stop, don’t do anything!",
+            "Cancel the message.",
+            "Hei Glide, avbryt meldingen, takk!",
+            "Stopp! Ikke ring.",
+            "Stopp, ikkje ring Kari!",
+        ] {
+            let active = Arc::new(AtomicBool::new(false));
+            let gate = Gate::new(active.clone());
+            let mut state = gate.state();
+            state.commands.push_back(command("Send it", false));
+            Utterances::default().accept(&mut state, line(phrase), Instant::now(), APP);
+            assert!(active.load(Ordering::Acquire), "{phrase}");
+            assert!(state.stopped && state.commands.is_empty(), "{phrase}");
+        }
+        for phrase in [
+            "Type Cancel the message.",
+            "Skriv Stopp! Ikke ring.",
+            "Send til Kari: «Avbryt meldingen»",
         ] {
             let mut state = State::default();
             Utterances::default().accept(&mut state, line(phrase), Instant::now(), APP);
@@ -1362,6 +1399,43 @@ mod tests {
             assert_eq!(s.commands.len(), 1);
             u.accept(&mut s, line(echo), t + Duration::from_secs(1), APP);
             assert_eq!(s.commands.len(), if duplicate { 1 } else { 2 }, "{echo}");
+        }
+    }
+
+    #[test]
+    fn punctuated_dictation_echoes_match_in_either_order() {
+        let t = Instant::now();
+        for (intro, payload, echo, duplicate) in [
+            ("Type", "Hello.", "Type Hello.", true),
+            ("Skriv", "Hei!", "Skriv Hei!", true),
+            ("Write", "Coming?", "Write Coming?", true),
+            ("Type", "Hello.", "Type Hello!", false),
+            ("Type", "Hello.", "Append Hello.", false),
+            ("Type", "Hello.", "Type Hello in the search box.", false),
+            (
+                "Write",
+                "shopping list: milk.",
+                "Write shopping list: milk.",
+                false,
+            ),
+        ] {
+            for reverse in [false, true] {
+                let mut u = Utterances::default();
+                let mut state = State::default();
+                let sequence = if reverse {
+                    [echo, intro, payload]
+                } else {
+                    [intro, payload, echo]
+                };
+                for text in sequence {
+                    u.accept(&mut state, line(text), t, APP);
+                }
+                assert_eq!(
+                    state.commands.len(),
+                    if duplicate { 1 } else { 2 },
+                    "{sequence:?}"
+                );
+            }
         }
     }
 
