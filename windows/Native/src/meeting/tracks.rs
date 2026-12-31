@@ -124,6 +124,11 @@ impl<W: Write + Seek> Track<W> {
     }
 
     fn append(&mut self, mut position: i64, bytes: &[u8]) -> io::Result<()> {
+        // The audio thread checks elapsed time between drains. The last
+        // packet in a drain may straddle the eight-hour boundary.
+        if position >= LIMIT {
+            return Ok(());
+        }
         if self.frames > 0 && self.frames.abs_diff(position) < (RATE / 200) as u64 {
             position = self.frames;
         }
@@ -133,6 +138,7 @@ impl<W: Write + Seek> Track<W> {
             return Ok(());
         }
         let rest = &bytes[overlap as usize * 2..];
+        let rest = &rest[..rest.len().min((LIMIT - self.frames) as usize * 2)];
         self.audio |= rest.iter().any(|&b| b != 0);
         self.write(rest)
     }
@@ -143,9 +149,59 @@ enum Packet {
     End(i64),
 }
 
+pub(super) struct Saved {
+    pub(super) mic: bool,
+    pub(super) call: bool,
+    pub(super) interrupted: bool,
+}
+
+fn write_tracks<W: Write + Seek>(
+    mut mic: Track<W>,
+    mut call: Track<W>,
+    packets: impl IntoIterator<Item = Packet>,
+    reserve: impl Fn() -> Result<(), ()>,
+) -> Result<Saved, ()> {
+    let mut check = 30 * RATE;
+    let mut end = None;
+    for packet in packets {
+        match packet {
+            Packet::Audio(local, pos, bytes) => {
+                let track = if local { &mut mic } else { &mut call };
+                track.append(pos, &bytes).map_err(|_| ())?;
+                if local {
+                    call.pad(mic.frames - 2 * RATE).map_err(|_| ())?;
+                }
+                if mic.frames >= check {
+                    // Stop while the reserve still covers the remaining
+                    // padding and both headers. An early return here would
+                    // leave the last checkpoint shorter than the WAV file.
+                    if reserve().is_err() {
+                        break;
+                    }
+                    check = mic.frames + 30 * RATE;
+                }
+            }
+            Packet::End(frames) => {
+                end = Some(frames);
+                break;
+            }
+        }
+    }
+    let length = end.unwrap_or_default().max(mic.frames).max(call.frames);
+    mic.pad(length).and_then(|_| mic.flush()).map_err(|_| ())?;
+    call.pad(length)
+        .and_then(|_| call.flush())
+        .map_err(|_| ())?;
+    Ok(Saved {
+        mic: mic.audio,
+        call: call.audio,
+        interrupted: end.is_none(),
+    })
+}
+
 pub(super) struct Tracks {
     input: SyncSender<Packet>,
-    writer: JoinHandle<Result<(bool, bool), ()>>,
+    writer: JoinHandle<Result<Saved, ()>>,
 }
 
 impl Tracks {
@@ -159,43 +215,15 @@ impl Tracks {
                 .map_err(|_| ())?;
             Track::new(file).map_err(|_| ())
         };
-        let mut mic = create("mic.wav")?;
-        let mut call = create("call.wav")?;
+        let mic = create("mic.wav")?;
+        let call = create("call.wav")?;
         let folder = folder.to_owned();
         // The audio thread never waits for a disk write. Exhausting this bounded
         // queue interrupts capture, rather than silently discarding audio.
         let (input, rx) = mpsc::sync_channel(512);
         let writer = thread::Builder::new()
             .name("meeting-wav".into())
-            .spawn(move || {
-                let mut check = 30 * RATE;
-                let mut end = 0;
-                while let Ok(packet) = rx.recv() {
-                    match packet {
-                        Packet::Audio(local, pos, bytes) => {
-                            let track = if local { &mut mic } else { &mut call };
-                            track.append(pos, &bytes).map_err(|_| ())?;
-                            if local {
-                                call.pad(mic.frames - 2 * RATE).map_err(|_| ())?;
-                            }
-                            if mic.frames >= check {
-                                space(&folder, 32)?;
-                                check = mic.frames + 30 * RATE;
-                            }
-                        }
-                        Packet::End(frames) => {
-                            end = frames;
-                            break;
-                        }
-                    }
-                }
-                let length = end.max(mic.frames).max(call.frames);
-                mic.pad(length).and_then(|_| mic.flush()).map_err(|_| ())?;
-                call.pad(length)
-                    .and_then(|_| call.flush())
-                    .map_err(|_| ())?;
-                Ok((mic.audio, call.audio))
-            })
+            .spawn(move || write_tracks(mic, call, rx, || space(&folder, 32)))
             .map_err(|_| ())?;
         Ok(Self { input, writer })
     }
@@ -209,7 +237,7 @@ impl Tracks {
             .map_err(|_| ())
     }
 
-    pub(super) fn finish(self, frames: i64) -> Result<(bool, bool), ()> {
+    pub(super) fn finish(self, frames: i64) -> Result<Saved, ()> {
         let _ = self.input.send(Packet::End(frames.clamp(0, LIMIT)));
         self.writer.join().map_err(|_| ())?
     }
@@ -245,5 +273,48 @@ mod tests {
         assert_eq!(t.frames, 8);
         assert!(!t.audio);
         assert!(t.pad(LIMIT + 1).is_err());
+    }
+
+    #[test]
+    fn low_space_finalizes_both_recordings_through_the_last_accepted_packet() {
+        let mut mic = Vec::new();
+        let mut call = Vec::new();
+        let packets = [
+            Packet::Audio(false, 0, vec![1, 0]),
+            Packet::Audio(true, 30 * RATE, vec![2, 0]),
+            Packet::Audio(false, 31 * RATE, vec![3, 0]),
+            Packet::End(32 * RATE),
+        ];
+        let saved = write_tracks(
+            Track::new(Cursor::new(&mut mic)).unwrap(),
+            Track::new(Cursor::new(&mut call)).unwrap(),
+            packets,
+            || Err(()),
+        )
+        .unwrap();
+        assert!(saved.mic && saved.call && saved.interrupted);
+        let size = (30 * RATE as u32 + 1) * 2;
+        for wav in [&mic, &call] {
+            assert_eq!(wav.len(), size as usize + 44);
+            assert_eq!(&wav[4..8], &(size + 36).to_le_bytes());
+            assert_eq!(&wav[40..44], &size.to_le_bytes());
+        }
+        assert_eq!(&mic[mic.len() - 2..], &[2, 0]);
+        assert_eq!(&call[44..46], &[1, 0]);
+        assert!(call[46..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn packet_crossing_eight_hours_keeps_only_the_in_bounds_samples() {
+        let mut track = Track::new(Cursor::new(Vec::new())).unwrap();
+        // Simulate the file position without allocating eight hours of PCM.
+        track.frames = LIMIT - 2;
+        track.append(LIMIT - 2, &[1, 0, 2, 0, 3, 0]).unwrap();
+        track.append(LIMIT + 160, &[4, 0]).unwrap();
+        track.flush().unwrap();
+        assert_eq!(track.frames, LIMIT);
+        let wav = track.file.into_inner();
+        assert_eq!(&wav[44..], &[1, 0, 2, 0]);
+        assert_eq!(&wav[40..44], &((LIMIT * 2) as u32).to_le_bytes());
     }
 }

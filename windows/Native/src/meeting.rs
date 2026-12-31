@@ -622,7 +622,9 @@ fn record(
         Phase::Saving { text: plan.text },
         tr(no, "Saving audio…", "Lagrer lyd…"),
     );
-    let (mic, call) = tracks.finish(end)?;
+    let saved = tracks.finish(end)?;
+    interrupted |= saved.interrupted;
+    let (mic, call) = (saved.mic, saved.call);
     let warning = match (interrupted, mic, call) {
         (true, _, _) => tr(
             no,
