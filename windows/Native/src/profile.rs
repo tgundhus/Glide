@@ -181,8 +181,10 @@ mod tests {
         assert!(!path.exists());
         let mut input =
             json!({"EncryptedToken":"unchanged","RecentChat":true,"Future":{"list":[1,"ø"]}});
-        fs::write(&path, input.to_string()).unwrap();
+        input["VoiceMode"] = "turbo-no".into();
+        fs::write(&path, format!("\u{feff}{input}")).unwrap();
         let stale = load().unwrap();
+        assert_eq!(stale.value["VoiceMode"], "turbo-no");
         prefs.anonymous = true;
         load().unwrap().save(&prefs).unwrap();
         input["AnonymousMode"] = true.into();

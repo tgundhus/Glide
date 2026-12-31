@@ -1,7 +1,9 @@
 //! Opt-in, local ranking hints. Observations never supply executable targets.
-//! Stored display names and DNS hosts are only returned to explicit local queries.
+//! Display names can prime local speech. DNS hosts stay in explicit local queries.
 mod people;
 mod sites;
+mod speech;
+pub(crate) use speech::SpeechContext;
 mod stamp;
 mod store;
 mod watch;

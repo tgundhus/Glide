@@ -67,6 +67,11 @@ fn courtesy(text: &str) -> &str {
 }
 
 fn prefix(text: &str) -> (Option<Channel>, &str) {
+    // Mail continuations accept a leading conjunction. Use this same
+    // envelope for routing, address detection and the eventual chat parse.
+    let text = pattern!(r"^(?:and|og) +")
+        .find(text)
+        .map_or(text, |lead| &text[lead.end()..]);
     let text = courtesy(text);
     if let Some(c) = pattern!(
         r"^(?:i have|jeg har) +(",
@@ -121,6 +126,25 @@ pub(super) fn matches(text: &str) -> bool {
         || app.is_some() && pattern!(r"\b(?:find|finn|sende?|message|melding|dm|skrive?|write|compose|draft|",conversation!(),r")\b").is_match(command)
 }
 
+// A pending mail draft may accept "write hello". A newly addressed chat
+// owns its text even if its body still needs clarification.
+pub(crate) fn addressed(text: &str) -> bool {
+    if !matches(text) {
+        return false;
+    }
+    let (_, command) = prefix(text.trim());
+    if pattern!(
+        r"^(?:write|skrive?|draft|compose) +(?:",
+        message!(),
+        r" +)?(?:to|til)\b"
+    )
+    .is_match(command)
+    {
+        return true;
+    }
+    head(text).is_ok_and(|h| h.app.is_some() || !h.body.is_empty())
+}
+
 fn valid_name(name: &str) -> bool {
     if name.encode_utf16().count()>80 || pattern!(
         r"\b(?:and|or|both|all|everyone|channel|here|me|him|her|them|no|not|never|stop|cancel|except|unless|instead|avoid|without|then|also|",
@@ -155,6 +179,49 @@ fn parts(text: &str) -> (&str, &str, bool) {
     )
 }
 
+// A draft instruction may be separated from the noun by a whole clause.
+// Treat the combination as a conflict regardless of order or punctuation.
+// Keep clear statements about an existing draft usable without quotes.
+fn withhold_send(body: &str) -> bool {
+    if pattern!(
+        r"\b(?:un[\s-]?sent|usendte?|sending(?:en)?|avsendelse(?:n)?|avvent|utsett|postpone|defer)\b|",
+        r"\b(?:hold|pause|pre[\s-]?view(?:s|ing)?|approv(?:e|al|ing)|confirm(?:ation)?|",
+        r"forhåndsvis(?:e|ning(?:en|a)?)?|godkjenn(?:e|ing(?:en|a)?)?|bekreft(?:e|else(?:n)?)?)\b|",
+        r"\b(?:without|skip|avoid|cancel|delay)\b.*\b(?:delivery|submission|posting|dispatch)\b|",
+        r"\b(?:uten|dropp|hopp over|utsett)\b.*\b(?:innsending|levering|publisering)\b|",
+        r"\b(?:save|keep|leave|store|schedule|park|lagre|behold|spar|sett|la)\b.*",
+        r"\b(?:later|until|till|tomorrow|for\s+now|senere|seinere|etterpå|i\s+morgen|foreløpig|ligge|stå)\b|",
+        r"\b(?:just|only|bare|kun)\s+(?:save|write|type|compose|lagre|skriv|forbered)\b"
+    ).is_match(body) {
+        return true;
+    }
+    // Approval can be implied by a request to see or read the text first.
+    // A statement such as "The draft is ready for review" has no such cue.
+    if pattern!(
+        r"\b(?:review|proofread|read|look|see|check|show|inspect|gjennomgang|korrektur|",
+        r"lese?|se|sjekke?|vise?|kontrollere?|gjennomgå)\b"
+    ).is_match(body) && pattern!(
+        r"\b(?:first|before|only|just|let me|show me|for my|i (?:want|need|must)|",
+        r"først|før|bare|kun|la meg|vis meg|jeg (?:vil|må|skal)|til min)\b|",
+        r"(?:^|[,;:.!?]\s*)(?:please\s+)?(?:(?:for|til)\s+)?(?:review|proofread|gjennomgå|gjennomgang|korrektur|les gjennom)\b"
+    ).is_match(body) {
+        return true;
+    }
+    let mut drafts =
+        pattern!(r"\b(?:drafts?|drafting|utkast(?:et|ene|a)?|kladd(?:en|er|ene|a)?)\b")
+            .find_iter(body);
+    let Some(noun) = drafts.next() else {
+        return false;
+    };
+    if drafts.next().is_some() {
+        return true;
+    }
+    let before = body[..noun.start()].trim();
+    let after = body[noun.end()..].trim_start();
+    let subject = before.is_empty() || pattern!(r"^(?:the|this|your|our|my)$").is_match(before);
+    !(subject && pattern!(r"^(?:is|was|looks|seems|has|er|var|ser|har)\b").is_match(after))
+}
+
 fn literal(body: &str, send: bool) -> Result<&str, &'static str> {
     let Some(first) = body.chars().next() else {
         return Err(HELP);
@@ -182,16 +249,14 @@ fn literal(body: &str, send: bool) -> Result<&str, &'static str> {
             pattern!(r"^(?:om|if|whether|hvis|ask|tell|spør(?:re)?|si til)\b").is_match(body) ||
             // A correction can arrive inside the same utterance as the send.
             // Reject the whole request without guessing a new recipient or body.
-            send && pattern!(
+            send && (withhold_send(body) || pattern!(
                 r"\b(?:cancel|never\s*mind|hold\s+(?:on|off)|forget\s+(?:it|that)|wait|stop|not|no|don['’]?t|never|instead|unless|only if|if he|if she|if they|",
                 r"ikke|ikkje|nei|aldri|vent|avbryt|stopp|angre|(?:glem|dropp|stryk)\s+(?:det|den)|la\s+(?:det\s+)?være|i stedet|isteden|bare hvis|hvis han|hvis hun|hvis de|",
                 r"(?:scratch|make)\s+that|i\s+meant?|actually\s+to|wrong\s+(?:person|recipient|contact|chat)|",
                 r"jeg\s+(?:mente|mener)|eg\s+(?:meinte|meiner)|feil\s+(?:person|mottaker|kontakt|chat)|",
-                r"(?:just|only)\s+draft|draft\s+only|(?:as|make\s+it|keep\s+it|leave\s+it)\s+(?:a\s+)?draft|(?:in|to)\s+drafts|",
-                r"(?:bare|kun|som)\s+(?:(?:et|en)\s+)?(?:utkast|kladd)|",
                 r"sende?|message|dm|forward|submit|videresend)\b|\b(?:and|then|og|så|deretter),? +(?:open|click|delete|press|share|write|tell|ask|text|reply|call|skriv|åpne|klikk|slett|trykk|del|spør(?:re)?|svar|ring)\b|",
                 r"[ ,]+", location!(),app!(),r"[.!?]*$"
-            ).is_match(body) {return Err(UNCLEAR)}
+            ).is_match(body)) {return Err(UNCLEAR)}
         body
     };
     if body.is_empty()
@@ -354,6 +419,57 @@ fn head(text: &str) -> Result<Head<'_>, &'static str> {
         ask: ask || asked,
         body,
     })
+}
+
+// A speech model can split a product name or miss one letter. Only offer
+// an editable correction for the current app and an otherwise valid draft.
+// This is deliberately outside parse(): it can never authorize a send.
+pub(crate) fn review_spoken_app(text: &str, process: &str) -> Option<String> {
+    let active = Channel::active(process)?;
+    let product = match active {
+        Channel::Teams => "Teams",
+        Channel::Mattermost => "Mattermost",
+        Channel::Battle => "Battle.net",
+        Channel::Other => return None,
+    };
+    if text.len() > 1200 || !matches(text) || head(text).is_ok() {
+        return None;
+    }
+    let candidate = pattern!(r" +", location!(), r"([a-zA-Z][a-zA-Z.-]{2,14})\b");
+    let token = candidate.captures(text)?.get(1)?;
+    let key = |word: &str| word.replace(['-', '.'], "").to_ascii_lowercase();
+    let heard = key(token.as_str());
+    let wanted = key(product);
+    if !heard.is_ascii() || !one_letter_apart(heard.as_bytes(), wanted.as_bytes()) {
+        return None;
+    }
+    let mut edit = text.to_owned();
+    edit.replace_range(token.range(), product);
+    let draft = head(&edit).ok()?;
+    if draft.app != Some(active)
+        || draft.ask
+        || draft.open
+        || draft.send
+        || token.start() + product.len() > edit.trim_end().len().checked_sub(draft.body.len())?
+    {
+        return None;
+    }
+    literal(draft.body, false).ok()?;
+    Some(edit)
+}
+
+fn one_letter_apart(left: &[u8], right: &[u8]) -> bool {
+    let (short, long) = if left.len() < right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let common = short.iter().zip(long).take_while(|(a, b)| a == b).count();
+    match long.len() - short.len() {
+        0 => common < long.len() && short[common + 1..] == long[common + 1..],
+        1 => short[common..] == long[common + 1..],
+        _ => false,
+    }
 }
 
 pub(super) fn parse(text: &str) -> Result<Request, &'static str> {

@@ -54,7 +54,7 @@ Describe an app by what you need it for. Try “Open something for taking notes�
 
 - **Open my email and check my calendar for today** or **Åpne e-posten min og sjekk kalenderen min i dag**. Choose your destination under **Apps → Mail and calendar**. **Find Outlook accounts** offers possible inboxes for you to select and add. Desktop Outlook needs a verified calendar view. For tomorrow, Glide checks the selected date. A count covers only visible entries.
 - **Open Calculator, then open Notepad and type “Call Sam”**. The destination editor must be empty. Glide checks inserted text and leaves the file unsaved.
-- **Skriv til Johan på Teams: «Hei, hvordan går det?»**. A writing request prepares a draft when **Place verified drafts automatically** is enabled. To send in Teams using just a first name, bring the intended chat to the front first. Use the full display name to switch chats for a send. For a detached Battle.net chat on another display, name Battle.net explicitly.
+- **Skriv til Johan på Teams: «Hei, hvordan går det?»**. A writing request prepares a draft when **Place verified drafts automatically** is enabled. To send in Teams using just a first name, bring the intended chat to the front first. Use the full display name to switch chats for a send. Glide can switch to the Teams Chat tab and reveal a unique chat row that Windows exposes offscreen. If Teams hasn’t loaded the row, open the chat first. If a message mentions a draft or asks for review, put the literal message in quotes to distinguish it from a change of instruction. For a detached Battle.net chat on another display, name Battle.net explicitly.
 - **Click Search**. Control lookup depends on what Windows can identify in the foreground app. Use its displayed label. Ambiguous controls, protected windows, focus changes and missing accessibility information can stop an action.
 
 A send requires explicit intent, a verified recipient and the exact text. Existing drafts are preserved. A press alone does not prove delivery. Check the destination before retrying a send. A browser accepting a URL or shortcut likewise leaves the website’s result unverified.
@@ -96,13 +96,17 @@ In **Provider**, choose **No provider** to keep questions local. To handle eligi
 
 **Ask automatically** allows eligible unanswered questions to go to the chosen provider. If you name a specific provider in a question, Glide checks the selection first. A mismatch stops the request. With window recognition and sharing enabled, a visual question can include one fresh image of the active window, app metadata and an available game build. Verified game windows can qualify for automatic sharing. Other eligible windows require review. Glide stops if it cannot verify the original window. It does not share a whole monitor or retain images in chat history.
 
-**Include recent chat in follow-ups** keeps up to ten text exchanges and 4,000 UTF-16 code units in memory for five minutes after the latest answer. History is scoped to the same window and profile. **Anonymous mode** pauses personal memory, saved inboxes and chat context. It preserves prior records and choices. Provider sharing, recorded audio and transcripts have separate controls.
+**Include recent chat in follow-ups** keeps up to ten text exchanges and 4,000 UTF-16 code units in memory for five minutes after the latest answer. History is scoped to the same window and profile. Glide keeps eligible text from cited answers without the link destinations. Short follow-ups such as “What now?” or “Hva nå?” can request a fresh view of the same visual topic under the usual sharing settings. **Anonymous mode** pauses personal memory, saved inboxes and chat context. It preserves prior records and choices. Provider sharing, recorded audio and transcripts have separate controls.
 
 Both local history options require opt-in and window recognition. **Remember apps I use** can observe app changes while Glide is hidden. **Remember people and sites** records names and domains during Glide interactions. These histories are encrypted locally and retained for 30 days. Use **Clear local history** or **Clear confirmed speaker names** for the corresponding records.
+
+Whisper uses saved spellings first. With the matching history options enabled, it can also use up to four recent names from the verified chat workspace and four apps still in the Start menu. Glide checks the active window for each utterance. If it cannot verify a direct chat, it skips contact hints. Website domains, chat messages and meeting names never enter this vocabulary. The vocabulary stays local. Glide verifies the recipient in the app before drafting or sending.
 
 ## Meeting Assistant
 
 Get the participants’ consent. Bring a single supported desktop call into view with its controls visible, say **Record my meeting** and check the detected app. Glide captures audio from the selected call process and the microphone separately. Use the recording indicator or say **Stop recording** to finish.
+
+Once recording stops, the next meeting can start while the previous transcript finishes. Glide supports one active recording and up to three meetings in progress, including pending speaker reviews.
 
 Find local files under `%LOCALAPPDATA%\Clicky\Meetings`. With speaker analysis enabled, check the completion message. It distinguishes a numbered transcript, no detected speakers, speech that could not be assigned and a failed analysis. If detection fails after transcription, the saved audio and transcript remain available.
 

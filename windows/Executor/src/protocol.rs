@@ -26,6 +26,18 @@ enum Action {
     BattleCheck(crate::battle::Message),
     BattleDraft(crate::battle::Message),
     BattleSend(crate::battle::Message),
+    TeamsChatTab {
+        window: isize,
+        pid: u32,
+        scope: String,
+    },
+    TeamsReveal {
+        window: isize,
+        pid: u32,
+        recipient: String,
+        row: String,
+        scope: String,
+    },
     TeamsSelect {
         window: isize,
         pid: u32,
@@ -200,13 +212,35 @@ impl Session {
             Action::BattleSend(message) => {
                 crate::battle::send(message, expires, battle.ok_or(Failure::Changed)?)
             }
+            Action::TeamsChatTab { window, pid, scope } => {
+                crate::teams::open_chat_tab(target(window, pid), &scope)
+            }
+            Action::TeamsReveal {
+                window,
+                pid,
+                recipient,
+                row,
+                scope,
+            } => crate::teams::row_action(
+                target(window, pid),
+                &recipient,
+                &row,
+                &scope,
+                crate::teams::RowAction::Reveal,
+            ),
             Action::TeamsSelect {
                 window,
                 pid,
                 recipient,
                 row,
                 scope,
-            } => crate::teams::select(target(window, pid), &recipient, &row, &scope),
+            } => crate::teams::row_action(
+                target(window, pid),
+                &recipient,
+                &row,
+                &scope,
+                crate::teams::RowAction::Select,
+            ),
             Action::TeamsCheck {
                 window,
                 pid,
@@ -393,6 +427,9 @@ mod tests {
             r#"{"battle_draft":{"window":1,"pid":2,"recipient":"Alex Morgan","body":"hi","send":true}}"#,
             r#"{"battle_send":{"window":1,"pid":2,"recipient":"Alex Morgan"}}"#,
             r#"{"activate":{"window":1,"pid":2,"destination":3,"owner":4,"app":{"battle_chat":{"recipient":"Alex Morgan","body":"hi"}}}}"#,
+            r#"{"teams_chat_tab":{"window":1,"pid":2,"scope":"hash","tab":"other"}}"#,
+            r#"{"teams_reveal":{"window":1,"pid":2,"recipient":"Alex Morgan","row":"menur7i","scope":"hash","body":"hello"}}"#,
+            r#"{"teams_reveal":{"window":1,"pid":2,"recipient":"Alex Morgan","scope":"hash"}}"#,
             r#"{"teams_select":{"window":1,"pid":2,"recipient":"Alex Morgan","row":"menur7i","scope":"hash","body":"hello"}}"#,
             r#"{"teams_select":{"window":1,"pid":2,"recipient":"Alex Morgan","scope":"hash"}}"#,
             r#"{"teams_draft":{"window":1,"pid":2,"recipient":"Alex Morgan","editor":"test","body":"hello"}}"#,

@@ -28,6 +28,11 @@ pub(crate) fn whisper_supported() -> bool {
         && std::is_x86_feature_detected!("f16c")
 }
 
+pub(crate) fn english_ui() -> bool {
+    // SAFETY: No arguments. The low 10 bits of LANGID identify the primary language.
+    (unsafe { GetUserDefaultUILanguage() } & 0x03ff) == 0x09
+}
+
 struct Device {
     whisper: bool,
     threads: usize,
@@ -43,13 +48,11 @@ impl Device {
         };
         // SAFETY: The structure is initialized with its byte count and writable.
         let known = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0;
-        // SAFETY: No arguments. The low 10 bits of LANGID identify the primary language.
-        let english_ui = unsafe { GetUserDefaultUILanguage() } & 0x03ff == 0x09;
         Self {
             whisper: whisper_supported(),
             threads: thread::available_parallelism().map_or(1, usize::from),
             ram: if known { memory.ullTotalPhys } else { 0 },
-            english_ui,
+            english_ui: english_ui(),
         }
     }
 
@@ -226,15 +229,6 @@ fn recommend(device: &Device, mode: &str, state: impl Fn(Pack) -> State) -> Plan
             };
             plan.summary = format!("{lang} · {name} · {reason}");
             plan.add_online(pack, status);
-            if pack == Vosk
-                && mode.is_empty()
-                && !device.whisper
-                && [WhisperTurbo, WhisperSmall]
-                    .iter()
-                    .any(|&p| matches!(state(p), State::Ready | State::Repair))
-            {
-                plan.warn("Choose Vosk in Voice. This PC cannot run the installed Whisper model.");
-            }
         }
     }
     plan.add_online(ReplyVoices, state(ReplyVoices));
@@ -440,6 +434,10 @@ mod tests {
         let plan = recommend(&pc, "", |_| Missing);
         assert_eq!(plan.packs, [Multilingual, Vosk, ReplyVoices]);
         assert_eq!(plan.network_bytes, 41_000_000 + 148_969_856);
+        let plan = recommend(&pc, "", |_| Ready);
+        assert!(plan.packs.is_empty());
+        assert!(plan.summary.contains("Vosk"));
+        assert!(plan.unavailable.is_none());
         for mode in ["auto", "no", "turbo-no", "en"] {
             let plan = recommend(&pc, mode, |_| Missing);
             assert_eq!(plan.packs, [Multilingual, ReplyVoices]);

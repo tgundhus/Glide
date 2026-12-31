@@ -244,22 +244,23 @@ impl Listening {
         if self.pending.len() + gate.state().commands.len() >= CAPACITY {
             return Err(QUEUE_FULL);
         }
+        let scope = self
+            .scope
+            .take()
+            .filter(|scope| Some(*scope) == foreground());
         let (reply, result) = mpsc::channel();
         decoder()
             .try_send(Job::Decode {
                 pack: pack.clone(),
                 pcm,
-                hints: hints.clone(),
+                hints: hints.clone().bound(scope),
                 aborted: abort.clone(),
                 reply,
             })
             .map_err(|_| BUSY)?;
         self.pending.push_back(Pending {
             at: Instant::now(),
-            scope: self
-                .scope
-                .take()
-                .filter(|scope| Some(*scope) == foreground()),
+            scope,
             result,
         });
         Ok(())

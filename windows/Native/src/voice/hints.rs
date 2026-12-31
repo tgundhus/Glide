@@ -1,6 +1,11 @@
 //! Local spelling hints for one listening session. Approved names influence
 //! recognition only. They are never resolved to a recipient or executable here.
-use crate::{Prefs, catalog::Catalog};
+use crate::{
+    Prefs,
+    catalog::Catalog,
+    memory::{Memory, SpeechContext},
+};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{ffi::CString, sync::Arc};
 
 const PRODUCTS: &[(&str, &[&str])] = &[
@@ -23,10 +28,14 @@ const PRODUCTS: &[(&str, &[&str])] = &[
 ];
 
 #[derive(Default, Clone)]
-pub(crate) struct Hints(Option<Arc<str>>);
+pub(crate) struct Hints {
+    words: Option<Arc<str>>,
+    context: Option<SpeechContext>,
+    scope: Option<(isize, u32)>,
+}
 
 impl Hints {
-    pub(crate) fn for_catalog(apps: &Catalog, prefs: &Prefs) -> Self {
+    pub(crate) fn for_catalog(apps: &Catalog, prefs: &Prefs, memory: &Memory) -> Self {
         let allowed = prefs.context && !prefs.anonymous;
         let hints = Self::select(allowed, |name| {
             apps.resolve(name)
@@ -36,27 +45,46 @@ impl Hints {
             && let Ok(profile) = crate::profile::Profile::read()
             && profile.key() == prefs.profile_key
         {
-            return hints.with_spellings(crate::aliases::spellings(&profile.value));
+            // Keep the installed product vocabulary stable when chats
+            // change. User spellings take priority over recent history.
+            let mut hints = hints.with_spellings(crate::aliases::spellings(&profile.value));
+            hints.context = memory.speech(&profile);
+            return hints;
         }
         hints
     }
 
-    fn with_spellings(self, names: Vec<String>) -> Self {
+    pub(crate) fn bound(mut self, scope: Option<(isize, u32)>) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    pub(super) fn for_decode(mut self, cancel: &AtomicBool) -> Self {
+        let recent = match (self.context.take(), self.scope) {
+            (Some(context), Some(scope)) if !cancel.load(Ordering::Acquire) => context.terms(scope),
+            _ => Vec::new(),
+        };
+        self.with_spellings(recent)
+    }
+
+    fn with_spellings(mut self, names: Vec<String>) -> Self {
         if names.is_empty() {
             return self;
         }
-        let mut terms = self.0.as_deref().unwrap_or_default().to_owned();
+        let mut terms = self.words.as_deref().unwrap_or_default().to_owned();
         for name in names {
+            let folded = name.to_lowercase();
             let separator = if terms.is_empty() { "" } else { ", " };
             if terms.len() + name.len() + separator.len() <= 200
                 && !name.is_empty()
-                && !terms.split(", ").any(|s| s.eq_ignore_ascii_case(&name))
+                && !terms.split(", ").any(|s| s.to_lowercase() == folded)
             {
                 terms.push_str(separator);
                 terms.push_str(&name);
             }
         }
-        Self((!terms.is_empty()).then(|| Arc::from(terms)))
+        self.words = (!terms.is_empty()).then(|| Arc::from(terms));
+        self
     }
 
     fn select(enabled: bool, installed: impl Fn(&str) -> bool) -> Self {
@@ -74,11 +102,14 @@ impl Hints {
             }
             terms.push_str(product);
         }
-        Self((!terms.is_empty()).then(|| Arc::from(terms)))
+        Self {
+            words: (!terms.is_empty()).then(|| Arc::from(terms)),
+            ..Self::default()
+        }
     }
 
     pub(super) fn prompt(&self, mode: &str) -> Option<CString> {
-        let words = self.0.as_deref()?;
+        let words = self.words.as_deref()?;
         match mode.trim_start_matches("turbo-") {
             "en" => CString::new(format!("Vocabulary. {words}.")).ok(),
             "no" => CString::new(format!("Ordliste. {words}.")).ok(),
@@ -89,7 +120,7 @@ impl Hints {
     }
 
     pub(super) fn echoed(&self, text: &str) -> bool {
-        let Some(words) = self.0.as_deref() else {
+        let Some(words) = self.words.as_deref() else {
             return false;
         };
         let text = text.trim().trim_end_matches(['.', '!', '?']);
@@ -185,6 +216,29 @@ mod tests {
         assert!(hints.echoed("Teams, Åse Nord."));
         assert!(hints.echoed("Sondre"));
         assert!(!hints.echoed("Skriv til Åse Nord."));
+    }
+
+    #[test]
+    fn personal_terms_take_priority_and_never_leak_into_the_next_utterance() {
+        let base =
+            Hints::select(true, |app| app == "Teams").with_spellings(vec!["Åse Nord".into()]);
+        let recent = vec!["ÅSE NORD".into(), "Øystein Sør".into(), "Å".repeat(105)];
+        let scoped = base.clone().with_spellings(recent);
+        let terms = scoped.prompt("auto").unwrap();
+        assert_eq!(terms.to_str().unwrap(), "Teams, Åse Nord, Øystein Sør.");
+        assert!(terms.as_bytes().len() <= 201);
+        assert!(scoped.echoed("Øystein Sør"));
+        assert!(!scoped.echoed("Skriv til Øystein Sør"));
+        let next = base.for_decode(&AtomicBool::new(false));
+        assert!(
+            !next
+                .prompt("no")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("Øystein")
+        );
+        assert!(!next.echoed("Øystein"));
     }
 
     #[test]

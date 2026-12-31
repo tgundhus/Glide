@@ -45,6 +45,12 @@ pub(crate) struct Pack {
     mode: String,
 }
 
+impl Pack {
+    pub(crate) fn uses_hints(&self) -> bool {
+        self.mode != "fast"
+    }
+}
+
 pub(crate) const TURBO: (&str, u64, &str) = (
     "ggml-large-v3-turbo-q8_0.bin",
     874188075,
@@ -150,57 +156,70 @@ pub(crate) fn installed(dir: &Path) -> Option<Pack> {
     if !dir.is_absolute() {
         return None;
     }
-    let profile = crate::veya::local_app_data()?.join("Clicky");
-    let models = profile.join("models");
-    let setting = match File::open(profile.join("glide.json")) {
-        Ok(f) => {
-            let value: serde_json::Value = serde_json::from_reader(f.take(1024 * 1024)).ok()?;
-            value
-                .get("VoiceMode")
-                .and_then(|m| m.as_str())
-                .map(str::to_owned)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return None,
+    let models = crate::veya::local_app_data()?.join(r"Clicky\models");
+    let profile = crate::profile::Profile::read().ok()?;
+    let setting = match profile.value.get("VoiceMode") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_str()?).filter(|mode| !mode.is_empty()),
     };
-    if let Some(pack) = whisper_pack(dir, &models, setting.as_deref()) {
+    if let Some(pack) = whisper_pack(dir, &models, setting) {
         return Some(pack);
     }
-    if setting.as_deref().is_some_and(|m| m != "fast") {
+    if !allow_vosk(setting, crate::downloads::recommend::english_ui()) {
         return None;
     }
     let model = std::env::var_os("CLICKY_VOICE_MODEL")
         .map(PathBuf::from)
         .unwrap_or_else(|| models.join("vosk-model-small-en-us-0.15"));
-    (model.is_absolute()
-        && VOSK_DLLS.iter().all(|(f, _)| dir.join(f).is_file())
-        && VOSK_FILES.iter().all(|(f, _)| model.join(f).is_file()))
-    .then(|| Pack {
-        model,
-        library: dir.to_owned(),
-        mode: "fast".to_owned(),
+    (model.is_absolute() && files_present(dir, VOSK_DLLS) && files_present(&model, VOSK_FILES))
+        .then(|| Pack {
+            model,
+            library: dir.to_owned(),
+            mode: "fast".to_owned(),
+        })
+}
+
+fn files_present(dir: &Path, files: &[(&str, &str)]) -> bool {
+    files.iter().all(|(file, _)| {
+        dir.join(file)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
     })
+}
+
+fn allow_vosk(setting: Option<&str>, english_ui: bool) -> bool {
+    setting == Some("fast") || (setting.is_none() && english_ui)
+}
+
+fn whisper_modes(setting: Option<&str>, supported: bool) -> Option<impl Iterator<Item = &str>> {
+    if !supported {
+        return None;
+    }
+    let (first, fallback) = match setting {
+        None => ("turbo-auto", Some("auto")),
+        Some(mode @ ("turbo-auto" | "turbo-en" | "turbo-no" | "auto" | "en" | "no")) => {
+            (mode, None)
+        }
+        _ => return None,
+    };
+    Some(std::iter::once(first).chain(fallback))
 }
 
 fn whisper_pack(dir: &Path, models: &Path, setting: Option<&str>) -> Option<Pack> {
     if !dir.is_absolute() {
         return None;
     }
-    for (turbo, (name, size, _)) in [(true, TURBO), (false, SMALL)] {
-        let mode = setting.unwrap_or(if turbo { "turbo-auto" } else { "auto" });
-        if !matches!(
-            (turbo, mode),
-            (true, "turbo-auto" | "turbo-en" | "turbo-no") | (false, "auto" | "en" | "no")
-        ) {
-            continue;
-        }
-        let library = dir.join("runtimes/win-x64");
-        if !WHISPER_DLLS
-            .iter()
-            .all(|(file, _)| library.join(file).is_file())
-        {
-            continue;
-        }
+    let modes = whisper_modes(setting, crate::downloads::recommend::whisper_supported())?;
+    let library = dir.join(r"runtimes\win-x64");
+    if !files_present(&library, WHISPER_DLLS) {
+        return None;
+    }
+    for mode in modes {
+        let (name, size, _) = if mode.starts_with("turbo-") {
+            TURBO
+        } else {
+            SMALL
+        };
         for model in [dir.join("models").join(name), models.join(name)] {
             if model
                 .metadata()
@@ -317,7 +336,10 @@ fn decoder() -> &'static mpsc::SyncSender<Job> {
                         }
                         let result = match &mut model {
                             Some((current, loaded)) if *current == pack => match loaded {
-                                Ok(engine) => engine.recognize(&pack.mode, &pcm, &aborted, &hints),
+                                Ok(engine) => {
+                                    let hints = hints.for_decode(&aborted);
+                                    engine.recognize(&pack.mode, &pcm, &aborted, &hints)
+                                }
                                 Err(code) => Err(*code),
                             },
                             _ => Err(FAILED),
@@ -825,11 +847,14 @@ impl Model {
         let language = match mode.trim_start_matches("turbo-") {
             "no" => Some(Language::Norwegian),
             "en" | "fast" => Some(Language::English),
-            _ => match meeting::detected(self).ok().as_deref() {
-                Some("no" | "nb" | "nn") => Some(Language::Norwegian),
-                Some("en") => Some(Language::English),
-                _ => None,
-            },
+            _ => crate::reply::spoken_locale(
+                &text,
+                match meeting::detected(self).ok().as_deref() {
+                    Some("no" | "nb" | "nn") => Some(Language::Norwegian),
+                    Some("en") => Some(Language::English),
+                    _ => None,
+                },
+            ),
         };
         Ok(Transcript { text, language })
     }
@@ -1032,6 +1057,51 @@ fn valid_text(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_locale_trusts_a_clear_opening_verb_over_conflicting_audio() {
+        use crate::reply::spoken_locale;
+        use Language::{English, Norwegian};
+        assert_eq!(
+            spoken_locale("Åpne i inboxen og les den siste meldingen.", Some(English)),
+            Some(Norwegian)
+        );
+        assert_eq!(
+            spoken_locale("Open Kalenderen", Some(Norwegian)),
+            Some(English)
+        );
+        assert_eq!(
+            spoken_locale("Send til Åse: Open the link", Some(Norwegian)),
+            Some(Norwegian)
+        );
+        assert_eq!(spoken_locale("Åse Lindvik", None), None);
+    }
+
+    #[test]
+    fn best_installed_skips_unusable_whisper_and_only_falls_back_for_english() {
+        assert!(
+            whisper_modes(None, true)
+                .unwrap()
+                .eq(["turbo-auto", "auto"])
+        );
+        assert!(whisper_modes(None, false).is_none());
+        assert!(allow_vosk(None, true));
+        assert!(!allow_vosk(None, false));
+    }
+
+    #[test]
+    fn explicit_speech_settings_never_switch_engines_or_languages() {
+        for mode in ["auto", "en", "no", "turbo-auto", "turbo-en", "turbo-no"] {
+            assert!(whisper_modes(Some(mode), true).unwrap().eq([mode]));
+            assert!(whisper_modes(Some(mode), false).is_none());
+            assert!(!allow_vosk(Some(mode), true));
+        }
+        assert!(whisper_modes(Some("fast"), true).is_none());
+        assert!(allow_vosk(Some("fast"), false));
+        assert!(whisper_modes(Some("unknown"), true).is_none());
+        assert!(!allow_vosk(Some("unknown"), true));
+    }
+
     #[test]
     fn rejects_noise_and_single_clicks() {
         let mut pcm = vec![0; FRAME * 8];

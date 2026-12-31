@@ -10,6 +10,37 @@ fn desktop(name: &str, path: &str) -> Entry {
     }
 }
 
+pub(crate) fn synthetic_apps(names: &[&str]) -> Catalog {
+    Catalog::index(
+        names
+            .iter()
+            .map(|name| desktop(name, r"C:\Fixture\app.exe"))
+            .collect(),
+        |_| None,
+    )
+}
+
+#[test]
+fn fast_lookup_requires_an_exact_unambiguous_start_entry() {
+    let mut catalog = Catalog::index(
+        vec![
+            desktop("paint.net", r"C:\Fixture\paint.exe"),
+            desktop("Microsoft Edge", r"C:\Fixture\msedge.exe"),
+            desktop("Duplicate.app", r"C:\Fixture\first.exe"),
+            desktop("duplicate.app", r"C:\Fixture\second.exe"),
+        ],
+        |_| None,
+    );
+    assert!(catalog.exact_installed("PAINT.NET"));
+    for name in ["Edge", "browser", "duplicate.app", "notepad", "unknown.app"] {
+        assert!(!catalog.exact_installed(name), "{name}");
+    }
+    catalog.import(&json!({"Favorites":[
+        {"Name":"paint.net", "Path":r"C:\Other\paint.net.exe", "Fingerprint":"A".repeat(64)}
+    ]}));
+    assert!(!catalog.exact_installed("paint.net"));
+}
+
 fn package(name: &str, id: &str) -> Entry {
     Entry {
         name: name.to_owned(),
@@ -628,7 +659,7 @@ fn real_bilingual_desktop_routes() {
 #[ignore = "Read local Start catalog, without launching apps or printing names"]
 fn scan_real_apps() {
     let start = std::time::Instant::now();
-    let catalog = load();
+    let catalog = load().expect("Start catalog scan failed");
     let loaded = start.elapsed();
     assert!(!catalog.apps.is_empty());
     assert!(

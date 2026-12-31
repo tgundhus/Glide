@@ -16,7 +16,7 @@ use windows::core::{BSTR, PWSTR, Result as Read};
 
 type Contact = (String, String, String);
 
-fn full_name(name: &str) -> bool {
+pub(super) fn full_name(name: &str) -> bool {
     static PERSON: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\pL[\pL\pM]*(?:['’-]\pL[\pL\pM]*)*(?: \pL[\pL\pM]*(?:['’-]\pL[\pL\pM]*)*){1,5}$",
@@ -400,13 +400,17 @@ fn read_mattermost(view: &View) -> Read<Option<Contact>> {
 }
 
 pub(super) fn observe(target: &Target) -> Option<Contact> {
+    observe_with_budget(target, 500)
+}
+
+pub(super) fn observe_with_budget(target: &Target, budget_ms: u64) -> Option<Contact> {
     if !matches!(target.process.as_str(), "ms-teams" | "mattermost" | "slack")
         || catalog::foreground().as_ref() != Some(target)
     {
         return None;
     }
     let app = target.process.clone();
-    let found = screen::observe(target.window, target.pid, 500, move |view| {
+    let found = screen::observe(target.window, target.pid, budget_ms, move |view| {
         let Some((pin, path)) = windows_live::image(view.pid) else {
             return Ok(None);
         };

@@ -109,12 +109,12 @@ const FLAGS: &[(&str, &str, &str)] = &[
     (
         "RememberApps",
         "Remember apps I use",
-        "Remember app names when you switch windows, even while Glide is hidden. History is encrypted on this PC for 30 days.",
+        "Save app names as you switch windows, even when Glide is hidden. Whisper can use them for spelling. Encrypted on this PC for 30 days.",
     ),
     (
         "RememberRecent",
         "Remember people and sites",
-        "Save names and website domains only when you interact with Glide. History is encrypted on this PC for 30 days.",
+        "Save names and domains during Glide interactions. Whisper can use names in the same chat workspace. Encrypted on this PC for 30 days.",
     ),
     (
         "Follow",

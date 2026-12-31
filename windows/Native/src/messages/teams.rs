@@ -1,4 +1,4 @@
-//! Read only visible Teams sidebar names and composer IDs. The isolated helper
+//! Read Teams sidebar names, visibility and composer IDs. The isolated helper
 //! independently verifies the selected tab, renderer, full header, row and
 //! editor, and checks the editor text before and after every write.
 use super::{Barrier, Request, same_person};
@@ -13,6 +13,8 @@ use windows::core::Result as ComResult;
 
 #[path = "../../../Executor/src/teams/status.rs"]
 mod status;
+#[path = "../../../Executor/src/teams/view.rs"]
+mod view;
 
 const MISSING: &str = "Open the Chat tab in Teams and scroll to the person's direct chat.";
 const AMBIGUOUS: &str =
@@ -27,27 +29,26 @@ pub(super) fn needs_current(req: &Request) -> bool {
     req.send && !req.recipient.contains(' ')
 }
 
+#[derive(PartialEq, Eq)]
 struct Snapshot {
     workspace: [u8; 32],
     scope: String,
     active: String,
+    in_chat: bool,
+    offscreen: Vec<String>,
     editor: Option<String>,
     rows: Vec<(String, String)>,
 }
 
 impl Snapshot {
     fn new(title: &str, rows: Vec<(String, String)>, editor: Option<String>) -> Option<Self> {
-        let fields = title.split(" | ").collect::<Vec<_>>();
-        let ["Chat", name, org, account, "Microsoft Teams"] = fields.as_slice() else {
-            return None;
-        };
-        if org.trim().is_empty() || account.trim().is_empty() {
-            return None;
-        }
+        let (org, account, chat) = view::parse(title)?;
         Some(Self {
             workspace: Sha256::digest(format!("{org} | {account}")).into(),
             scope: format!("{:X}", Sha256::digest(title.as_bytes())),
-            active: (*name).to_owned(),
+            active: chat.unwrap_or_default().to_owned(),
+            in_chat: chat.is_some(),
+            offscreen: Vec::new(),
             rows,
             editor,
         })
@@ -129,29 +130,43 @@ fn snapshot(view: &screen::View) -> ComResult<Option<Snapshot>> {
         let Some(mut snap) = Snapshot::new(&title, Vec::new(), None) else {
             return Ok(None);
         };
+        if !snap.in_chat {
+            return Ok(Some(snap));
+        }
+        // Search the exposed sidebar tree locally, including rows outside the
+        // viewport. Never type into a search box or enumerate message bodies.
         let query = |kind: UIA_CONTROLTYPE_ID, labels: bool| {
-            let filter = client.CreateAndConditionFromNativeArray(&[
+            let mut conditions = vec![
                 Some(client.CreatePropertyCondition(UIA_ControlTypePropertyId, &kind.0.into())?),
                 Some(client.CreatePropertyCondition(UIA_IsPasswordPropertyId, &false.into())?),
-                Some(client.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?),
                 Some(client.CreatePropertyCondition(UIA_IsEnabledPropertyId, &true.into())?),
-            ])?;
+            ];
+            if !labels {
+                conditions.push(Some(
+                    client.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?,
+                ));
+            }
+            let filter = client.CreateAndConditionFromNativeArray(&conditions)?;
             let cache = client.CreateCacheRequest()?;
             cache.AddProperty(UIA_AutomationIdPropertyId)?;
             if labels {
                 cache.AddProperty(UIA_NamePropertyId)?;
+                cache.AddProperty(UIA_IsOffscreenPropertyId)?;
             }
             root.FindAllBuildCache(TreeScope_Descendants, &filter, &cache)
         };
         let items = query(UIA_TreeItemControlTypeId, true)?;
         let count = items.Length()?;
-        if !(0..=200).contains(&count) {
+        if !(0..=512).contains(&count) {
             return Err(E_FAIL.into());
         }
         for i in 0..count {
             let item = items.GetElement(i)?;
             let id = item.CachedAutomationId()?.to_string();
             if id.starts_with("menur") {
+                if item.CachedIsOffscreen()?.as_bool() {
+                    snap.offscreen.push(id.clone());
+                }
                 snap.rows.push((id, item.CachedName()?.to_string()));
             }
         }
@@ -213,8 +228,13 @@ fn resolve(
     read: &mut impl FnMut() -> Result<Option<Snapshot>, String>,
 ) -> Result<Value, String> {
     let mut workspace = None;
-    let mut selected = None;
+    let mut selected: Option<(String, String)> = None;
+    let mut tab_source = None;
+    let mut in_chat = false;
+    let mut revealed: Option<(String, String, String)> = None;
     let mut current_scope = None;
+    let mut misses = 0;
+    let mut previous_miss = None;
     // Only read() can be retried. Its single deadline covers the shell,
     // partially loaded sidebar, selection transition and missing composer.
     loop {
@@ -231,6 +251,36 @@ fn resolve(
         {
             return Err(CHANGED.into());
         }
+        if !snap.in_chat {
+            if needs_current(req) {
+                return Err(FULL_NAME.into());
+            }
+            if in_chat
+                || tab_source
+                    .as_ref()
+                    .is_some_and(|scope| scope != &snap.scope)
+            {
+                return Err(CHANGED.into());
+            }
+            if tab_source.is_none() {
+                dispatch(json!({"teams_chat_tab":{
+                    "window":target.window, "pid":target.pid, "scope":snap.scope
+                }}))?;
+                tab_source = Some(snap.scope);
+            }
+            continue;
+        }
+        in_chat = true;
+        if selected
+            .as_ref()
+            .is_some_and(|(name, source)| snap.active != *name && snap.scope != *source)
+            || selected.is_none()
+                && revealed
+                    .as_ref()
+                    .is_some_and(|(_, _, scope)| *scope != snap.scope)
+        {
+            return Err(CHANGED.into());
+        }
         let requested = if needs_current(req) {
             if !super::person(&snap.active) || !same_person(&snap.active, &req.recipient) {
                 return Err(FULL_NAME.into());
@@ -241,10 +291,40 @@ fn resolve(
             &req.recipient
         };
         let Some((row, name)) = snap.unique(requested)? else {
+            // A populated, stable chat with no match should not spend the
+            // entire cold-start budget repeatedly scanning the same list.
+            if selected.is_none()
+                && revealed.is_none()
+                && snap.editor.is_some()
+                && !snap.rows.is_empty()
+            {
+                misses = if previous_miss.as_ref() == Some(&snap) {
+                    misses + 1
+                } else {
+                    1
+                };
+                previous_miss = Some(snap);
+                if misses == 4 {
+                    return Err(MISSING.into());
+                }
+            }
             continue;
         };
-        if selected.as_deref().is_some_and(|prior| prior != name) {
+        if selected.as_ref().is_some_and(|(prior, _)| prior != name)
+            || revealed
+                .as_ref()
+                .is_some_and(|(id, prior, _)| prior != name || selected.is_none() && id != row)
+        {
             return Err(CHANGED.into());
+        }
+        if snap.offscreen.iter().any(|id| id == row) {
+            if revealed.is_none() && selected.is_none() {
+                dispatch(json!({"teams_reveal":{
+                    "window":target.window,"pid":target.pid,"recipient":name,"row":row,"scope":snap.scope
+                }}))?;
+                revealed = Some((row.to_owned(), name.to_owned(), snap.scope));
+            }
+            continue;
         }
         if snap.active == name {
             if let Some(editor) = &snap.editor {
@@ -261,7 +341,7 @@ fn resolve(
             dispatch(
                 json!({"teams_select":{"window":target.window,"pid":target.pid,"recipient":name,"row":row,"scope":snap.scope}}),
             )?;
-            selected = Some(name.to_owned());
+            selected = Some((name.to_owned(), snap.scope));
         }
     }
 }
@@ -284,6 +364,150 @@ mod tests {
             window: 11,
             pid: 22,
             process: "ms-teams".into(),
+        }
+    }
+
+    fn calendar() -> Snapshot {
+        Snapshot::new(
+            "Kalender | Organization | A | Microsoft Teams",
+            vec![],
+            None,
+        )
+        .unwrap()
+    }
+
+    fn hidden() -> Snapshot {
+        let mut snap = chat("Another Person", "A", &["Chat Johan Example Borte"]);
+        snap.offscreen.push("menur0".into());
+        snap
+    }
+
+    #[test]
+    fn calendar_opens_chat_once_then_reveals_and_selects_the_exact_row() {
+        let req = intent::parse("Skriv til Johan på Teams: «Hei!»").unwrap();
+        let row = "Chat Johan Example Borte";
+        let mut frames = [
+            calendar(),
+            calendar(),
+            hidden(),
+            hidden(),
+            chat("Another Person", "A", &[row]),
+            chat("Another Person", "A", &[row]),
+            chat("Johan Example", "A", &[row]),
+        ]
+        .into_iter();
+        let mut calls = Vec::new();
+        let bound = resolve(
+            &target(),
+            &req,
+            &mut |action| {
+                calls.push(action);
+                Ok(json!({"seq":1}))
+            },
+            &mut || Ok(frames.next()),
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["teams_chat_tab"]["scope"], calendar().scope);
+        assert_eq!(calls[1]["teams_reveal"]["recipient"], "Johan Example");
+        assert_eq!(calls[1]["teams_reveal"]["row"], "menur0");
+        assert_eq!(calls[1]["teams_reveal"], calls[2]["teams_select"]);
+        assert!(
+            calls
+                .iter()
+                .all(|action| !action.to_string().contains("Hei"))
+        );
+        assert_eq!(bound["recipient"], "Johan Example");
+    }
+
+    #[test]
+    fn offscreen_names_participate_in_ambiguity_before_navigation() {
+        let req = intent::parse("Write to Johan in Teams: Hello").unwrap();
+        let mut snap = hidden();
+        snap.rows
+            .push(("menur1".into(), "Chat Johan Other Available".into()));
+        let mut frame = Some(snap);
+        assert_eq!(
+            resolve(&target(), &req, &mut |_| panic!(), &mut || Ok(frame.take())),
+            Err(AMBIGUOUS.into())
+        );
+    }
+
+    #[test]
+    fn first_name_send_never_opens_a_different_view() {
+        let req = intent::parse("Send til Johan på Teams: Hei").unwrap();
+        assert_eq!(
+            resolve(&target(), &req, &mut |_| panic!(), &mut || Ok(Some(
+                calendar()
+            ))),
+            Err(FULL_NAME.into())
+        );
+    }
+
+    #[test]
+    fn account_or_row_change_after_reveal_aborts_before_selection() {
+        let req = intent::parse("Write to Johan in Teams: Hello").unwrap();
+        let mut remounted = chat("Another Person", "A", &["Chat Johan Example Borte"]);
+        remounted.rows[0].0 = "menur1".into();
+        for (first, changed) in [
+            (
+                calendar(),
+                chat("Another Person", "B", &["Chat Johan Example Borte"]),
+            ),
+            (
+                hidden(),
+                chat("Another Person", "B", &["Chat Johan Example Borte"]),
+            ),
+            (
+                hidden(),
+                chat("Another Person", "A", &["Chat Johan Other Borte"]),
+            ),
+            (hidden(), remounted),
+        ] {
+            let mut frames = [first, changed].into_iter();
+            let mut actions = 0;
+            let result = resolve(
+                &target(),
+                &req,
+                &mut |_| {
+                    actions += 1;
+                    Ok(json!({"seq":1}))
+                },
+                &mut || Ok(Some(frames.next().unwrap())),
+            );
+            assert_eq!(result, Err(CHANGED.into()));
+            assert_eq!(actions, 1);
+        }
+    }
+
+    #[test]
+    fn stable_missing_contact_stops_early_and_uncertain_navigation_is_not_retried() {
+        let req = intent::parse("Write to Johan in Teams: Hello").unwrap();
+        let mut reads = 0;
+        let missing = resolve(&target(), &req, &mut |_| panic!(), &mut || {
+            reads += 1;
+            assert!(reads <= 4);
+            Ok(Some(chat(
+                "Another Person",
+                "A",
+                &["Chat Another Person Available"],
+            )))
+        });
+        assert_eq!(missing, Err(MISSING.into()));
+        for snap in [calendar(), hidden()] {
+            let mut frame = Some(snap);
+            let mut calls = 0;
+            let result = resolve(
+                &target(),
+                &req,
+                &mut |_| {
+                    calls += 1;
+                    Err("uncertain".into())
+                },
+                &mut || Ok(Some(frame.take().unwrap())),
+            );
+            assert_eq!(calls, 1);
+            assert_eq!(result, Err("uncertain".into()));
         }
     }
 

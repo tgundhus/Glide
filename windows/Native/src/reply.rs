@@ -35,6 +35,25 @@ const POLL: Duration = Duration::from_millis(8);
 const RENDER_TIMEOUT: Duration = Duration::from_secs(12);
 const IDLE: Duration = Duration::from_secs(120);
 
+// An unmistakable command verb outweighs the audio language guess. Names
+// and quoted message bodies must never change that decision.
+fn command_prefix(first: &str) -> Option<Language> {
+    match first {
+        "åpne" | "opne" | "bytt" | "pek" | "klikk" | "trykk" | "forklar" => {
+            Some(Language::Norwegian)
+        }
+        "open" | "launch" | "go" | "point" | "click" | "press" | "explain" => {
+            Some(Language::English)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn spoken_locale(text: &str, detected: Option<Language>) -> Option<Language> {
+    let first = text.split_whitespace().next().unwrap_or_default();
+    command_prefix(&first.to_lowercase()).or(detected)
+}
+
 // Keep ReplyLanguage's whole-word rules. Quoted labels and URLs often use
 // another language and the spelling of a person's name isn't a language hint.
 fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
@@ -72,16 +91,10 @@ fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
         let Some(word) = caps.name("word") else {
             continue;
         };
-        if word.start() == 0 {
-            match word.as_str() {
-                "åpne" | "opne" | "bytt" | "pek" | "klikk" | "trykk" | "forklar" => {
-                    return Some(Norwegian);
-                }
-                "open" | "launch" | "go" | "point" | "click" | "press" | "explain" => {
-                    return Some(English);
-                }
-                _ => {}
-            }
+        if word.start() == 0
+            && let Some(lang) = command_prefix(word.as_str())
+        {
+            return Some(lang);
         }
         score += i32::from(NO.contains(word.as_str())) - i32::from(EN.contains(word.as_str()));
     }

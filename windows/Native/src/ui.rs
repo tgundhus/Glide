@@ -1,6 +1,7 @@
 //! Native command bar. All HWNDs, handles and input state stay on this UI thread.
 //! Worker calls go through channels. No model or desktop operations run in the message pump.
 mod appearance;
+mod draft;
 mod setup;
 pub(crate) mod shortcut;
 mod tray;
@@ -124,6 +125,7 @@ struct Panel {
     rx: Receiver<Reply>,
     busy: Cell<bool>,
     review: Cell<Option<Instant>>,
+    voice_draft: RefCell<Option<draft::Transcript>>,
     escape: Cell<bool>,
     preserve_draft: Cell<bool>,
     shortcut_notice: RefCell<Option<String>>,
@@ -224,9 +226,13 @@ impl Panel {
     }
 
     fn remember(&self) {
+        // SAFETY: only take a snapshot of the current foreground HWND.
+        self.remember_window(unsafe { GetForegroundWindow() });
+    }
+
+    fn remember_window(&self, window: HWND) {
         // SAFETY: the target is an opaque window handle. The executor must revalidate it.
         unsafe {
-            let window = GetForegroundWindow();
             if window != self.hwnd {
                 let mut pid = 0;
                 GetWindowThreadProcessId(window, &mut pid);
@@ -344,6 +350,7 @@ impl Panel {
     }
 
     fn dismiss(&self) {
+        self.voice_draft.take();
         self.clear_review();
         self.reset_mic();
         if self.busy.get() && !self.cancelling.replace(true) {
@@ -358,7 +365,7 @@ impl Panel {
     }
 
     fn submit(&self) {
-        if self.busy.get() {
+        if self.busy.get() || self.suspended.get() {
             return;
         }
         let mut buffer = [0u16; 4098];
@@ -378,12 +385,10 @@ impl Panel {
             self.message("The last character is incomplete.");
             return;
         };
-        if !text.trim().is_empty() {
-            self.dispatch(Request::Submit {
-                text,
-                origin: self.origin.get(),
-                pid: self.pid.get(),
-            });
+        if !text.trim().is_empty()
+            && let Some(request) = self.draft_request(text)
+        {
+            self.dispatch(request);
         }
     }
 
@@ -398,7 +403,15 @@ impl Panel {
         // while settings are open. It must never trigger a submission.
         let preserve = settings && unsafe { GetWindowTextLengthW(self.edit) > 0 };
         self.preserve_draft.set(preserve);
-        if !settings && !matches!(request, Request::Submit { .. }) {
+        if !preserve {
+            self.voice_draft.take();
+        }
+        if !settings
+            && !matches!(
+                request,
+                Request::Submit { .. } | Request::ReviewedVoice { .. }
+            )
+        {
             // SAFETY: a voice session cannot reuse a previous draft.
             unsafe {
                 SetWindowTextW(self.edit, w!(""));
@@ -454,6 +467,9 @@ impl Panel {
         let cancelled = self.cancelling.get();
         let restore = finished && self.preserve_draft.take() && !cancelled;
         if finished {
+            if !restore {
+                self.voice_draft.take();
+            }
             self.clear_review();
             self.busy(false);
             self.cancelling.set(false);
@@ -496,18 +512,11 @@ impl Panel {
                 }
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
-        } else if let Reply::Suggest(text) = reply {
-            // A suggestion is an editable draft, never an invocation.
-            if !text.contains('\0') && text.encode_utf16().count() <= 4096 {
-                // SAFETY: the suggestion is null-terminated and copied synchronously.
-                unsafe {
-                    SetWindowTextW(self.edit, wide(&text).as_ptr());
-                }
-                self.message("Review this suggestion, then press Enter to run.");
-                // SAFETY: a suggestion cannot interrupt the user's current typing.
-                unsafe {
-                    ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                }
+        } else if let draft @ (Reply::Suggest(_) | Reply::VoiceReview(..)) = reply {
+            self.stage_draft(draft);
+            // SAFETY: a suggestion cannot interrupt the user's current typing.
+            unsafe {
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
         } else if let Reply::Done(text) | Reply::Status(text) = reply {
             self.voice_answer.take();
@@ -621,7 +630,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         };
         match msg {
             WM_COMMAND if wp >> 16 == EN_CHANGE as usize && lp as HWND == panel.edit => {
-                if matches!(panel.setup_hint.take(), setup::Hint::Visible) {
+                let edited_voice = panel.voice_draft.take().is_some();
+                if matches!(panel.setup_hint.take(), setup::Hint::Visible) || edited_voice {
                     panel.message("");
                 }
                 if panel.clear_review() {
@@ -638,6 +648,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_CLOSE => panel.dismiss(),
             WM_MOUSEACTIVATE => {
                 panel.remember();
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            WM_ACTIVATE if wp & 0xffff == WA_ACTIVE as usize && lp != 0 => {
+                // Alt+Tab does not send WM_MOUSEACTIVATE. Remember the previous
+                // active window before a reviewed command can be accepted.
+                if panel.voice_draft.borrow().is_some() {
+                    panel.remember_window(lp as HWND);
+                }
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_SETFOCUS => {
@@ -831,6 +849,7 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
             rx,
             busy: Cell::new(false),
             review: Cell::new(None),
+            voice_draft: RefCell::default(),
             escape: Cell::new(false),
             preserve_draft: Cell::new(false),
             shortcut_notice: RefCell::new(None),
@@ -884,6 +903,8 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
             let ok = ok && GetWindowLongW(buttons[1], GWL_STYLE) as u32 & WS_VISIBLE == 0;
             #[cfg(test)]
             setup::check_hidden_hint(&panel);
+            #[cfg(test)]
+            draft::check_hidden_voice(&panel);
             #[cfg(test)]
             check_hidden_reviews(&panel);
             if ok {
@@ -1002,6 +1023,20 @@ fn hidden_controls_cancel_stale_reviews_and_can_be_released_twice() {
         assert!(matches!(requests.try_recv(), Ok(Request::StopReply)));
         assert!(matches!(requests.try_recv(), Ok(Request::Setup)));
         assert!(matches!(requests.try_recv(), Ok(Request::Setup)));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Request::ReviewedVoice {
+                text,
+                origin: 41,
+                pid: 7,
+                language: Some(crate::synth::Language::Norwegian),
+            }) if text == "Hva er klokken?"
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Request::Submit { text, .. }) if text == "Typed next"
+        ));
+        assert!(matches!(requests.try_recv(), Ok(Request::StopReply)));
         for _ in 0..4 {
             assert!(matches!(requests.try_recv(), Ok(Request::StopReply)));
         }

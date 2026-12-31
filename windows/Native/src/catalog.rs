@@ -143,13 +143,13 @@ fn scan() -> Option<(Vec<Entry>, HashSet<String>)> {
     Some((entries, duplicates))
 }
 
-pub fn load() -> Catalog {
-    let (entries, duplicates) = scan().unwrap_or_default();
-    let mut catalog = Catalog::index_snapshot(entries, duplicates, roles::default_handler);
-    if let Ok(profile) = crate::profile::Profile::read() {
-        catalog.import(&profile.value);
-    }
-    catalog
+pub fn load() -> Option<Catalog> {
+    let (entries, duplicates) = scan()?;
+    Some(Catalog::index_snapshot(
+        entries,
+        duplicates,
+        roles::default_handler,
+    ))
 }
 
 pub fn favorite(path: &str) -> Result<Value, String> {
@@ -187,6 +187,14 @@ pub fn favorite(path: &str) -> Result<Value, String> {
 }
 
 impl Catalog {
+    // Only the settings owner imports favorites. A background scan must not
+    // lose a recent edit or reintroduce a favorite that the user removed.
+    pub(crate) fn replace_apps(&mut self, mut snapshot: Self) {
+        snapshot.favorites = std::mem::take(&mut self.favorites);
+        snapshot.duplicate_favorites = std::mem::take(&mut self.duplicate_favorites);
+        *self = snapshot;
+    }
+
     pub fn builtins() -> Self {
         Self::index(Vec::new(), |_| None)
     }
@@ -427,6 +435,16 @@ impl Catalog {
             || self.favorites.contains_key(&key)
     }
 
+    // Only installed entries are re-enumerated by the executor before launch.
+    // A role, alias, favorite or duplicate cannot bypass a pending scan.
+    pub(crate) fn exact_installed(&self, name: &str) -> bool {
+        let Some(expected) = self.apps.get(&name.to_lowercase()) else {
+            return false;
+        };
+        self.resolve(name)
+            .is_some_and(|app| app.installed_entry() == Some(expected))
+    }
+
     pub fn resolve(&self, name: &str) -> Option<App> {
         let query = name.trim().to_lowercase();
         if let Some(role) = roles::named(&query)
@@ -501,6 +519,9 @@ fn unique<'a>(mut iter: impl Iterator<Item = &'a Entry>) -> Option<&'a Entry> {
     let first = iter.next()?;
     iter.all(|e| e == first).then_some(first)
 }
+
+#[cfg(test)]
+pub(crate) use tests::synthetic_apps;
 
 #[cfg(test)]
 mod tests;

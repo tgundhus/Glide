@@ -96,6 +96,19 @@ impl Input {
     }
 }
 
+fn voice_review(
+    text: String,
+    language: Option<crate::synth::Language>,
+    scope: Option<(isize, u32)>,
+) -> Reply {
+    match scope {
+        Some(target) if target.0 != 0 && target.1 != 0 => {
+            Reply::VoiceReview(text, language, target)
+        }
+        _ => Reply::Suggest(text),
+    }
+}
+
 enum Review {
     Navigation,
     Question(String, chat::Consent, Input),
@@ -114,7 +127,8 @@ struct Host {
     pointer: Option<pointer::Pointer>,
     catalog: catalog::Catalog,
     pending: Option<Receiver<catalog::Catalog>>,
-    indexed: Instant,
+    next_scan: Instant,
+    scan_failed: bool,
     model: LocalModel<veya::Client>,
     helper: Option<executor::Executor>,
     chat: chat::Chat,
@@ -126,11 +140,16 @@ struct Host {
 fn scan(memory: &Memory) -> Receiver<catalog::Catalog> {
     let (tx, rx) = mpsc::sync_channel(1);
     let index = memory.indexer();
-    thread::spawn(move || {
-        let catalog = catalog::load();
-        index(&catalog);
-        let _ = tx.send(catalog);
-    });
+    // Failed starts and failed scans both disconnect without publishing an
+    // empty index to the foreground watcher or the command queue.
+    let _ = thread::Builder::new()
+        .name("Glide app index".into())
+        .spawn(move || {
+            if let Some(catalog) = catalog::load() {
+                index(&catalog);
+                let _ = tx.send(catalog);
+            }
+        });
     rx
 }
 
@@ -214,7 +233,9 @@ impl Host {
         let model = warm(dir.clone(), prefs.anonymous);
         let helper = open_helper(&dir).ok();
         let mut memory = Memory::default();
+        let mut catalog = catalog::Catalog::builtins();
         if let Ok(profile) = Profile::read() {
+            catalog.import(&profile.value);
             memory.configure(&profile.value);
         }
         let pending = Some(scan(&memory));
@@ -223,9 +244,10 @@ impl Host {
             replies,
             prefs,
             pointer,
-            catalog: catalog::Catalog::builtins(),
+            catalog,
             pending,
-            indexed: Instant::now(),
+            next_scan: Instant::now(),
+            scan_failed: false,
             model: LocalModel::Starting(model),
             helper,
             chat: chat::Chat::default(),
@@ -309,9 +331,11 @@ impl Host {
         if let Ok(current) = Profile::read() {
             self.catalog.import(&current.value);
             self.memory.configure(&current.value);
+        } else {
+            self.catalog.import(&Value::Null);
         }
+        // A pre-settings scan belongs to the old memory session.
         self.pending = Some(scan(&self.memory));
-        self.indexed = Instant::now();
         if self.prefs.anonymous != prefs.anonymous {
             self.model = LocalModel::Released;
         }
@@ -475,22 +499,33 @@ impl Host {
         }
     }
 
+    fn finish_scan(&mut self, snapshot: Option<catalog::Catalog>) -> bool {
+        self.pending = None;
+        self.scan_failed = snapshot.is_none();
+        if let Some(snapshot) = snapshot {
+            self.catalog.replace_apps(snapshot);
+            self.next_scan = Instant::now() + Duration::from_secs(120);
+            true
+        } else {
+            // Keep the last good index. Retry on demand rather than spawning
+            // a new thread for every utterance during a shell outage.
+            self.next_scan = Instant::now() + Duration::from_secs(2);
+            false
+        }
+    }
+
     fn refresh_catalog(&mut self) {
         // Never delay the microphone for a scan. Reuse a completed snapshot
         // even when the first command after launch is spoken.
         if let Some(result) = self.pending.as_ref().map(Receiver::try_recv) {
-            match result {
-                Ok(snapshot) => {
-                    self.catalog = snapshot;
-                    self.pending = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+            let snapshot = match result {
+                Ok(snapshot) => Some(snapshot),
+                Err(mpsc::TryRecvError::Disconnected) => None,
                 Err(mpsc::TryRecvError::Empty) => return,
-            }
-        }
-        if self.indexed.elapsed() > Duration::from_secs(120) {
+            };
+            self.finish_scan(snapshot);
+        } else if Instant::now() >= self.next_scan {
             self.pending = Some(scan(&self.memory));
-            self.indexed = Instant::now();
         }
     }
 
@@ -498,7 +533,7 @@ impl Host {
     // commands whose meaning depends on that index, and remain cancellable.
     fn await_catalog(&mut self, stop: &AtomicBool) -> Result<bool, String> {
         let Some(pending) = &self.pending else {
-            return Ok(true);
+            return Ok(!self.scan_failed);
         };
         let deadline = Instant::now() + Duration::from_millis(600);
         loop {
@@ -510,24 +545,26 @@ impl Host {
                 return Ok(false);
             }
             match pending.recv_timeout(left.min(Duration::from_millis(12))) {
-                Ok(snapshot) => {
-                    self.catalog = snapshot;
-                    self.pending = None;
-                    return Ok(true);
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.pending = None;
-                    return Ok(true);
-                }
+                Ok(snapshot) => return Ok(self.finish_scan(Some(snapshot))),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(self.finish_scan(None)),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
     }
 
     fn parse_plan(&mut self, text: &str, stop: &AtomicBool) -> Result<Vec<plan::Step>, String> {
+        if stop.load(Ordering::Acquire) {
+            return Err(STOPPED.into());
+        }
         let mut ready = Ok(true);
         let steps = plan::parse_with_catalog(text, |label| {
-            if matches!(ready, Ok(true)) && self.pending.is_some() {
+            // Only dotted names reach this callback. A cached exact app
+            // still gets live executor verification. Absence in a stale
+            // index is never evidence that the user meant a website.
+            if matches!(ready, Ok(true)) && (self.pending.is_some() || self.scan_failed) {
+                if self.catalog.exact_installed(label) {
+                    return true;
+                }
                 ready = self.await_catalog(stop);
             }
             self.catalog.has_direct_name(label)
@@ -813,6 +850,21 @@ impl Host {
         .into())
     }
 
+    fn spoken_app_review(
+        &self,
+        text: &str,
+        language: Option<crate::synth::Language>,
+        scope: Option<(isize, u32)>,
+    ) -> Option<Reply> {
+        if !self.prefs.context || self.prefs.anonymous {
+            return None;
+        }
+        let scope = scope?;
+        let app = catalog::foreground().filter(|t| (t.window, t.pid) == scope)?;
+        let edit = messages::review_spoken_app(text, &app.process)?;
+        Some(Reply::VoiceReview(edit, language, scope))
+    }
+
     fn continuous(
         &mut self,
         signals: &Signals,
@@ -837,13 +889,18 @@ impl Host {
                     return Err("Settings changed. Restart listening.".into());
                 }
                 let voice::Transcript { text, language } = command.line;
+                if !command.joined
+                    && let Some(review) = self.spoken_app_review(&text, language, command.scope)
+                {
+                    return Ok(review);
+                }
                 if self.prefs.review_voice
                     || command.scope.is_none()
                     || command.joined
                         && (messages::matches(&text)
                             || mail::matches(&text) && plan::parse(&text).is_none())
                 {
-                    return Ok(Reply::Suggest(text));
+                    return Ok(voice_review(text, language, command.scope));
                 }
                 let Some(target) = catalog::foreground() else {
                     self.replies
@@ -852,7 +909,7 @@ impl Host {
                     continue;
                 };
                 if command.scope != Some((target.window, target.pid)) {
-                    return Ok(Reply::Suggest(text));
+                    return Ok(voice_review(text, language, command.scope));
                 }
                 self.speaker.stop();
                 let reply = self
@@ -901,30 +958,65 @@ impl Host {
             Request::Submit { text, origin, pid } => {
                 self.submit(text, origin, pid, Input::Typed, cancel)
             }
+            Request::ReviewedVoice {
+                text,
+                origin,
+                pid,
+                language,
+            } => {
+                if Profile::read()?.key() != self.prefs.profile_key
+                    || !catalog::foreground().is_some_and(|t| (t.window, t.pid) == (origin, pid))
+                {
+                    mail::clear();
+                    return Err(
+                        "The target or settings changed. Please repeat your request.".into(),
+                    );
+                }
+                self.submit(text, origin, pid, Input::Voice(language), cancel)
+            }
             Request::Voice { origin, pid, hold } => {
                 let pack = voice::installed(&self.dir)
                     .ok_or("Open Settings → Downloads and install a speech model.")?;
                 if self.prefs.context && !self.prefs.anonymous {
                     self.refresh_catalog();
                 }
-                let hints = voice::Hints::for_catalog(&self.catalog, &self.prefs);
+                let hints = if !pack.uses_hints() {
+                    voice::Hints::default()
+                } else {
+                    voice::Hints::for_catalog(&self.catalog, &self.prefs, &self.memory)
+                };
                 if self.prefs.voice_toggle && !hold {
                     return self.continuous(signals, pack, hints);
                 }
-                let voice::Transcript { text, language } =
-                    voice::listen(pack, &signals.stop, cancel, hints, |phase| {
+                let voice::Transcript { text, language } = voice::listen(
+                    pack,
+                    &signals.stop,
+                    cancel,
+                    hints.bound(Some((origin, pid))),
+                    |phase| {
                         self.replies
                             .send(Reply::Microphone(phase))
                             .map_err(|_| STOPPED)
-                    })?;
+                    },
+                )?;
                 if cancel.load(Ordering::Acquire) {
                     return Ok(Reply::Hide);
                 }
                 if natural::thinking(&text) {
                     return Ok(Reply::Hide);
                 }
-                if self.prefs.review_voice || natural::incomplete(&text) {
-                    return Ok(Reply::Suggest(text));
+                if Profile::read()?.key() != self.prefs.profile_key {
+                    mail::clear();
+                    return Err("Settings changed. Restart listening.".into());
+                }
+                if let Some(review) = self.spoken_app_review(&text, language, Some((origin, pid))) {
+                    return Ok(review);
+                }
+                if self.prefs.review_voice
+                    || natural::incomplete(&text)
+                    || !catalog::foreground().is_some_and(|t| (t.window, t.pid) == (origin, pid))
+                {
+                    return Ok(voice_review(text, language, Some((origin, pid))));
                 }
                 self.replies
                     .send(Reply::Status("Working…".into()))
@@ -1195,6 +1287,105 @@ pub fn start() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // No shell scans, model startup, user profile reads or worker processes.
+    fn catalog_host(names: &[&str]) -> Host {
+        Host {
+            dir: PathBuf::new(),
+            replies: ui::ResponseTx::new(mpsc::channel().0),
+            prefs: Prefs::from_settings(None),
+            pointer: None,
+            catalog: catalog::synthetic_apps(names),
+            pending: None,
+            next_scan: Instant::now(),
+            scan_failed: false,
+            model: LocalModel::Released,
+            helper: None,
+            chat: chat::Chat::default(),
+            speaker: reply::Speaker::default(),
+            memory: Memory::default(),
+            meeting: meeting::Assistant::default(),
+            pending_review: None,
+        }
+    }
+
+    #[test]
+    fn failed_scan_keeps_apps_and_blocks_implicit_web_until_recovery() {
+        let stop = AtomicBool::new(false);
+        let mut host = catalog_host(&["paint.net"]);
+        host.pending = Some(mpsc::channel().1);
+        let before = Instant::now();
+        host.refresh_catalog();
+        assert!(host.scan_failed && host.pending.is_none());
+        assert!(host.next_scan >= before + Duration::from_secs(2));
+        assert!(host.next_scan <= Instant::now() + Duration::from_secs(2));
+        assert_eq!(
+            host.parse_plan("open paint.net", &stop).unwrap(),
+            [plan::Step::Launch("paint.net".into())]
+        );
+        assert!(host.parse_plan("open vg.no", &stop).is_err());
+        assert_eq!(
+            host.parse_plan("open vg.no in my browser", &stop).unwrap(),
+            [plan::Step::Website("https://vg.no/".into())]
+        );
+
+        let (tx, rx) = mpsc::channel();
+        host.pending = Some(rx);
+        tx.send(catalog::synthetic_apps(&[])).unwrap();
+        assert_eq!(
+            host.parse_plan("open vg.no", &stop).unwrap(),
+            [plan::Step::Website("https://vg.no/".into())]
+        );
+        assert!(!host.scan_failed && host.pending.is_none());
+        assert_eq!(host.catalog.indexed_count(), 0);
+    }
+
+    #[test]
+    fn exact_installed_name_skips_refresh_but_duplicate_requires_new_evidence() {
+        let stop = AtomicBool::new(false);
+        let mut host = catalog_host(&["paint.net", "battle.net", "Battle.net"]);
+        // A disconnected channel makes an accidental wait observable without
+        // scheduling any sleeps or racing the wall clock.
+        host.pending = Some(mpsc::channel().1);
+        assert_eq!(
+            host.parse_plan("åpne paint.net", &stop).unwrap(),
+            [plan::Step::Launch("paint.net".into())]
+        );
+        assert!(host.pending.is_some());
+        assert!(host.parse_plan("open battle.net", &stop).is_err());
+        assert!(host.scan_failed && host.pending.is_none());
+        assert!(host.catalog.exact_installed("paint.net"));
+    }
+
+    #[test]
+    fn favorites_survive_first_scan_failure_and_cannot_be_restored_by_a_late_scan() {
+        let mut host = catalog_host(&[]);
+        let profile = json!({"Favorites":[
+            {"Name":"Example", "Path":r"C:\Fixture\Example.exe", "Fingerprint":"A".repeat(64)}
+        ]});
+        host.catalog.import(&profile);
+        host.finish_scan(None);
+        assert!(host.catalog.resolve("Example").is_some());
+        host.finish_scan(Some(catalog::synthetic_apps(&["paint.net"])));
+        assert!(host.catalog.resolve("Example").is_some());
+        host.catalog.import(&Value::Null);
+        host.finish_scan(Some(catalog::synthetic_apps(&["battle.net"])));
+        assert!(host.catalog.resolve("Example").is_none());
+        assert!(host.catalog.exact_installed("battle.net"));
+    }
+
+    #[test]
+    fn voice_review_requires_a_bound_window_to_retain_language() {
+        use crate::synth::Language::Norwegian;
+        let draft = |scope| voice_review("Hva nå?".into(), Some(Norwegian), scope);
+        assert!(matches!(
+            draft(Some((11, 12))),
+            Reply::VoiceReview(_, Some(Norwegian), (11, 12))
+        ));
+        for scope in [None, Some((0, 12)), Some((11, 0))] {
+            assert!(matches!(draft(scope), Reply::Suggest(_)));
+        }
+    }
 
     #[test]
     fn warm_worker_survives_repolls_and_recovers_after_exit() {

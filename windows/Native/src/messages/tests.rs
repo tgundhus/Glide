@@ -9,6 +9,37 @@ fn target() -> Target {
 }
 
 #[test]
+fn a_misheard_active_app_can_only_offer_a_draft_for_review() {
+    for (text, process, expected) in [
+        (
+            "Skriv en melding til Åse Lindvik på T-Ams. Kommer du i kveld?",
+            "ms-teams",
+            "Skriv en melding til Åse Lindvik på Teams. Kommer du i kveld?",
+        ),
+        (
+            "Write to Robin on Mattermos: Hi, can we meet on Teans?",
+            "mattermost",
+            "Write to Robin on Mattermost: Hi, can we meet on Teans?",
+        ),
+    ] {
+        assert!(intent::parse(text).is_err());
+        assert_eq!(review_spoken_app(text, process).as_deref(), Some(expected));
+        assert!(!intent::parse(expected).unwrap().send);
+        assert!(review_spoken_app(text, "slack").is_none());
+    }
+    for text in [
+        "Send til Åse Lindvik på T-Ams: Hei",
+        "Write to Johan on Teams: Hi",
+        "Write to Johan: Are you on Teans?",
+        "Write to Johan on Slack: Hi",
+        "Write to Johan on Teans: «Hi",
+        "Tell Johan on Teans to do it",
+    ] {
+        assert!(review_spoken_app(text, "ms-teams").is_none(), "{text}");
+    }
+}
+
+#[test]
 fn bilingual_literal_request_keeps_the_original_words() {
     for (text, recipient, body, send, app) in [
         (
@@ -297,8 +328,153 @@ fn unquoted_send_corrections_cannot_become_message_text() {
 }
 
 #[test]
+fn new_chat_prefixes_are_distinct_from_plain_mail_continuations() {
+    for text in [
+        "And write to Johan on Teams: Hi",
+        "Og skriv til Johan på Teams: Hi",
+    ] {
+        assert!(matches(text) && intent::addressed(text));
+        let req = intent::parse(text).unwrap();
+        assert_eq!(req.app, Some(Channel::Teams));
+        assert_eq!(req.recipient, "Johan");
+        assert_eq!(req.body.as_deref(), Some("Hi"));
+        assert!(!req.send);
+    }
+    for text in [
+        "Write a message to Johan",
+        "Skriv en melding til Johan",
+        "Write to Johan and Alex on Teams: Hi",
+        "Skriv til Johan på Teams: «Hei",
+        "Write Johan a message on Teams: Hi",
+    ] {
+        assert!(intent::addressed(text), "{text}");
+    }
+    for text in [
+        "write hello",
+        "Write Please read the message",
+        "send it",
+        "send to alex at example dot org",
+        "write «Write to Johan on Teams: Hi»",
+    ] {
+        assert!(!intent::addressed(text), "{text}");
+    }
+}
+
+#[test]
+fn conflicting_send_requests_stop_before_the_chat_is_touched() {
+    for text in [
+        "Send to Johan Moen on Teams: Hi, let me approve it first.",
+        "Send til Johan Moen på Teams: Hei, kun forhåndsvisning.",
+        "Send to Johan Moen on Teams: Hi, show me a preview.",
+        "Send to Johan Moen on Teams: Hi, review only.",
+        "Send to Johan Moen on Teams: Hi, for review.",
+        "Send til Johan Moen på Teams: Hei, til gjennomgang.",
+        "Send to Johan Moen on Teams: Hi, hold this.",
+        "Send to Johan Moen on Teams: Hi, let me read it first.",
+        "Send to Johan Moen on Teams: Hi, pending my approval.",
+        "Send til Johan Moen på Teams: Hei, jeg må godkjenne den.",
+        "Send til Johan Moen på Teams: Hei, vis meg teksten først.",
+        "Send til Johan Moen på Teams: Hei, la meg lese gjennom.",
+        "Og send til Johan Moen på Teams: Hei, avvent bekreftelse.",
+        "And send to Johan Moen on Teams: Hi, let me review this.",
+        "Send til Johan Moen på Teams: Hei, bare lag et utkast.",
+        "Send to Johan Moen on Teams: Hi, leave it unsent.",
+        "Send to Johan Moen on Teams: Hi, save for later.",
+        "Send to Johan Moen on Teams: Hi, but skip sending.",
+        "Send to Johan Moen on Teams: Hi, actually just write a draft.",
+        "Send to Johan Moen on Teams: Hi, keep it in drafts for now.",
+        "Send to Johan Moen on Teams: Hi, put this in the drafts.",
+        "Send to Johan Moen on Teams: Hi, UNSENT please!",
+        "Send to Johan Moen on Teams: Hi but hold it until tomorrow.",
+        "Send to Johan Moen on Teams: Hi, draft only.",
+        "Send til Johan Moen på Teams: Hei, ikke send.",
+        "Send til Johan Moen på Teams: Hei, la den stå usendt.",
+        "Send til Johan Moen på Teams: Hei behold den som kladd",
+        "Send til Johan Moen på Teams: Hei, lagre den til senere.",
+        "Send til Johan Moen på Teams: Hei, kun forbered teksten som utkast.",
+        "Send til Johan Moen på Teams: Hei så lenge, uten å sende.",
+        "Send til Johan Moen på Teams og spør om han er ledig, men bare lag et utkast",
+        "Send to Johan Moen on Teams and ask if he is free, but leave it unsent",
+        "Send to Johan Moen: Hi, leave it unsent",
+    ] {
+        assert!(matches(text) && intent::addressed(text), "{text}");
+        for active in [None, Some(Channel::Teams)] {
+            assert!(
+                intent::suggest(text, active, |_| panic!()).is_none(),
+                "{text}"
+            );
+        }
+        let (result, actions) = simulate_teams(text, false);
+        assert!(result.is_err() && actions.is_empty(), "{text}");
+    }
+}
+
+fn simulate_teams(text: &str, fail_draft: bool) -> (Result<String, String>, Vec<Value>) {
+    let mut actions = Vec::new();
+    let result = intent::parse(text).map_err(String::from).and_then(|req| {
+        let chat = json!({"window":41,"pid":72,"recipient":"Johan Moen",
+                          "editor":"new-message-1","scope":"opaque"});
+        direct(&req, chat, true, &mut |action| {
+            let fail = fail_draft && action.get("teams_draft").is_some();
+            actions.push(action);
+            if fail {
+                Err("draft failed".into())
+            } else {
+                Ok(json!({"seq":actions.len()}))
+            }
+        })
+    });
+    (result, actions)
+}
+
+#[test]
+fn clear_send_requires_one_successful_draft_of_the_literal_words() {
+    for (text, expected, send) in [
+        (
+            "Send til Johan Moen på Teams: Kommer du inn?",
+            "Kommer du inn?",
+            true,
+        ),
+        (
+            "Send to Johan Moen on Teams: See you later!",
+            "See you later!",
+            true,
+        ),
+        (
+            "Send to Johan Moen on Teams: “Hi, leave it unsent.”",
+            "Hi, leave it unsent.",
+            true,
+        ),
+        (
+            "Send til Johan Moen på Teams: «Hei, bare lag et utkast.»",
+            "Hei, bare lag et utkast.",
+            true,
+        ),
+        ("Write to Johan Moen on Teams: Hi", "Hi", false),
+        ("Skriv til Johan Moen på Teams: Hei", "Hei", false),
+    ] {
+        let (result, actions) = simulate_teams(text, false);
+        assert!(result.is_ok(), "{text}");
+        assert_eq!(actions.len(), if send { 2 } else { 1 });
+        let draft = &actions[0]["teams_draft"];
+        assert_eq!(draft["body"], expected);
+        if send {
+            assert_eq!(draft, &actions[1]["teams_send"]);
+        }
+        let (result, failed) = simulate_teams(text, true);
+        assert!(result.is_err());
+        assert_eq!(failed.as_slice(), &actions[..1]);
+    }
+}
+
+#[test]
 fn explicit_quotes_and_ordinary_draft_references_preserve_literal_text() {
     for (input, expected) in [
+        (
+            "“Hi, let me approve it first.”",
+            "Hi, let me approve it first.",
+        ),
+        ("«Hei, kun forhåndsvisning.»", "Hei, kun forhåndsvisning."),
         (
             "“I meant Alex Smith. Forget it.”",
             "I meant Alex Smith. Forget it.",

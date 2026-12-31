@@ -52,9 +52,12 @@ fn address(s: &str) -> Option<String> {
 
 fn body(s: &str) -> Option<String> {
     let s = s.trim();
-    let inner = [('"', '"'), ('“', '”'), ('«', '»'), ('\'', '\'')]
+    // Dictation may punctuate the command outside the closing quote.
+    // Keep all punctuation inside a pair or in unquoted text.
+    let quoted = s.strip_suffix(['.', '!', '?']).unwrap_or(s);
+    let inner = [('"', '"'), ('“', '”'), ('«', '»'), ('\'', '\''), ('‘', '’')]
         .iter()
-        .find_map(|(a, b)| s.strip_prefix(*a)?.strip_suffix(*b))
+        .find_map(|(a, b)| quoted.strip_prefix(*a)?.strip_suffix(*b))
         .unwrap_or(s);
     if inner.trim().is_empty()
         || inner.encode_utf16().count() > 1000
@@ -116,9 +119,20 @@ fn next(text: &str) -> Option<Next> {
     }
     if let Some(m)=re!(r"^(?:and |og )?(?:send (?:it |this |that |the (?:e-?mail|mail) )?to|to|the recipient is|recipient is|recipient|address it to|it(?:'s| is) for|",
         r"send (?:den |det )?til|til|mottaker(?:en)? er) (.+)$").captures(s) {
-        return Some(address(&m[1]).map_or(Next::Invalid,Next::Address));
+        return match address(&m[1]) {
+            Some(to) => Some(Next::Address(to)),
+            None if crate::messages::addressed(text) => None,
+            None => Some(Next::Invalid),
+        };
     }
     if let Some(m)=re!(r"^(?:and |og )?(?:write|right|say|type|put|the (?:message|text|body) (?:is|should be|should say|says)|it should say|skriv|si|teksten er)[,:]? (.+)$").captures(text) {
+        // Check the command envelope only. A quoted email body can itself
+        // contain a complete instruction addressed to someone else.
+        if !m[1].trim_start().starts_with(['"', '“', '«', '\'', '‘'])
+            && crate::messages::addressed(text)
+        {
+            return None;
+        }
         return Some(body(&m[1]).map_or(Next::Invalid,Next::Body));
     }
     None
@@ -133,6 +147,10 @@ pub fn continuing(text: &str) -> bool {
     let Ok(mut pending) = PENDING.lock() else {
         return false;
     };
+    continue_draft(&mut pending, text)
+}
+
+fn continue_draft(pending: &mut Option<Pending>, text: &str) -> bool {
     let Some(previous) = pending.as_ref() else {
         return false;
     };
@@ -316,6 +334,97 @@ fn finish(run: &mut Run<'_>, draft: Draft, send: bool) -> Result<String, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_chat_destination_retires_the_email_before_routing() {
+        for text in [
+            "And write to Johan on Teams: Hi",
+            "Og skriv til Johan på Teams: Hei",
+            "And send to Johan on Teams: Hi",
+            "Og send til Johan på Teams: Hei",
+            "Write to Johan on Teams: Hi",
+            "Skriv til Johan på Teams: Hei",
+            "Write a message to Lars Christian in Mattermost: Hi",
+            "Skriv en melding til Håkon Østby i Mattermost: Hei",
+            "Send to Johan on Teams: Hi",
+            "Send til Johan på Teams: Hei",
+        ] {
+            let mut pending = Some(Pending {
+                draft: start("Draft an email to alex@example.org").unwrap(),
+                origin: (1, 2),
+                profile: String::new(),
+                updated: Instant::now(),
+                no: false,
+            });
+            assert!(crate::messages::matches(text), "{text}");
+            assert!(!continue_draft(&mut pending, text), "{text}");
+            assert!(pending.is_none(), "{text}");
+            assert!(!continue_draft(&mut pending, "yes, send"));
+        }
+    }
+
+    #[test]
+    fn address_and_literal_draft_followups_stay_in_email() {
+        for text in [
+            "send to alex@example.org",
+            "send til alex alfakrøll example punktum org",
+        ] {
+            assert_eq!(next(text), Some(Next::Address("alex@example.org".into())));
+        }
+        for (text, expected) in [
+            ("write hello", "hello"),
+            ("And write hello", "hello"),
+            ("Og skriv hei", "hei"),
+            (
+                "And write “Write to Johan on Teams: Hi”",
+                "Write to Johan on Teams: Hi",
+            ),
+            (
+                "Og skriv «Skriv til Johan på Teams: Hei»",
+                "Skriv til Johan på Teams: Hei",
+            ),
+            ("skriv Hei, Johan!", "Hei, Johan!"),
+            ("Write Please read the message", "Please read the message"),
+            (
+                "write “Write to Johan on Teams: Hi”",
+                "Write to Johan on Teams: Hi",
+            ),
+            (
+                "skriv «Skriv til Johan på Teams: Hei»",
+                "Skriv til Johan på Teams: Hei",
+            ),
+            (
+                "The body is Write to Johan on Teams: Hi",
+                "Write to Johan on Teams: Hi",
+            ),
+        ] {
+            assert_eq!(next(text), Some(Next::Body(expected.into())), "{text}");
+        }
+    }
+
+    #[test]
+    fn punctuation_after_quoted_mail_is_outside_the_initial_or_followup_body() {
+        for (input, expected) in [
+            (r#""Hi"."#, "Hi"),
+            ("«Hei».", "Hei"),
+            ("«Kommer du?»!", "Kommer du?"),
+            ("“Yes!”?", "Yes!"),
+            ("‘Hello.’.", "Hello."),
+            ("'Great!'.", "Great!"),
+            ("Hei!", "Hei!"),
+        ] {
+            let draft = start(&format!("Draft an email to alex@example.org: {input}")).unwrap();
+            assert_eq!(draft.to, "alex@example.org");
+            assert_eq!(draft.body, expected, "{input}");
+            for verb in ["write", "skriv"] {
+                let text = format!("{verb} {input}");
+                assert_eq!(next(&text), Some(Next::Body(expected.into())), "{text}");
+            }
+        }
+        assert_eq!(next(r#"write "Hi" and send."#), Some(Next::Invalid));
+        assert_eq!(next("skriv «»."), Some(Next::Invalid));
+    }
+
     #[test]
     fn preserves_literal_mail_and_requires_explicit_confirmation() {
         let draft =
