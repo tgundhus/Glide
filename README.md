@@ -1,181 +1,57 @@
-## Glide for Windows
+<img src="windows/Native/assets/Glide.png" width="80" alt="" align="right">
 
-This fork adds [Glide](windows/README.md), a Windows companion with on-device voice recognition, Veya suggestions and a small animated pointer. Use **Ctrl + Space** to open it. For unanswered questions, choose a signed-in client, a local server or the optional [Windows gateway](windows/Gateway/README.md) in **Settings → AI provider**. The gateway uses its own [Worker configuration](windows/Gateway/wrangler.toml).
+# Glide for Windows
 
-The original macOS project and upstream download information follow.
+A small companion that follows your cursor. Press **Ctrl + Space** to type a request or hold **Ctrl + Shift + Space** to speak in English or Norwegian.
 
-## Get HeyClicky for Mac and Windows
+[Windows guide](windows/README.md) · [Build from source](windows/README.md#build-and-verify) · [Releases](https://github.com/tgundhus/Glide/releases) · [Clicky for macOS](MACOS.md)
 
-The official app is **[HeyClicky](https://www.heyclicky.com/)**, an AI buddy for Mac and Windows, made by me and the team.
+## Why I’m building Glide
 
-- **Mac:** [download HeyClicky for Mac](https://www.heyclicky.com/for-mac) (macOS 14.2 or later)
-- **Windows:** [download HeyClicky for Windows](https://www.heyclicky.com/for-windows) (Windows 10 and 11)
+I switch between Norwegian and English throughout the day. My apps don’t always switch with me. I want to be able to say *“Åpne e-posten min og sjekk kalenderen min i dag”* and have Glide figure out which app to open, even when the buttons say *Mail* and *Calendar*.
 
-Those are the only official downloads. Other Windows apps built from this repo are community ports, not made by us.
+I also want “write” and “send” to mean different things. If I ask for a draft, I want to find it in the right conversation, ready to edit. If Glide can’t tell which person I mean, I want it to stop there.
 
----
+That’s the standard I’m building toward. The everyday commands run on your PC. You choose whether to connect an AI provider for the questions Glide can’t answer locally.
 
-Update: April 27, 2026.
+— [Tobias Gundhus](https://github.com/tgundhus)
 
-Hi there! I'm Farza, the guy that made Clicky.
+## Try it
 
-The existing codebase remains open source. Tinker with it, make it yours, start a company out of it, do whatever you want I don't mind. But, for all the new stuff I'm hacking on, gonna keep it private. To get the latest version, HeyClicky for Mac or Windows, go to [heyclicky.com](https://www.heyclicky.com/).
+**Windows 11 x64 · Release candidate.** The [public RC 5 release](https://github.com/tgundhus/Glide/releases/tag/glide-v0.9.0-rc.5) contains source code. To run Glide, [build the Windows package](windows/README.md#build-and-verify) or use a test ZIP you’ve received.
 
-I also tweeted about this [here](https://x.com/FarzaTV/status/2043402737828962489).
+1. Extract the entire `Glide-Windows-x64.zip` into a new folder. Keep `runtime` beside `Glide.exe`, then open `Glide.exe`.
+2. Press **Ctrl + Space**, type `Open Calculator` and press **Enter**. This works without an account or a model download.
+3. For voice, press **Ctrl + ,** in the bar and open **Downloads** in Settings. Install a Whisper model. For local suggestions in Norwegian, install **Veya multilingual** as well.
 
-Go crazy with this repo!! It's an MIT license.
+Hold **Ctrl + Shift + Space** while speaking and release to finish. Prefer a toggle? Change it in **Shortcuts**. Press **Esc** to stop a task. Steps that already finished stay in place.
 
-# Hi, this is Clicky.
-It's an AI teacher that lives as a buddy next to your cursor. It can see your screen, talk to you, and even point at stuff. Kinda like having a real teacher next to you.
+## A few requests to try
 
-Download HeyClicky for free for [Mac](https://www.heyclicky.com/for-mac) or [Windows](https://www.heyclicky.com/for-windows).
+| Ask Glide | What to expect |
+|---|---|
+| “Hva er klokka?” | Get the local time in Norwegian. |
+| “Next tab then zoom in” | Switch tabs and zoom in with a supported browser in front. |
+| `Open Calculator, then open Notepad and type “Call Sam”` | Glide checks for an empty editor, verifies the text and leaves the file unsaved. |
+| “Open my email and check my calendar for today” | Open your configured mail and calendar views. Choose the destination under **Apps → Mail and calendar**. |
+| “Skriv til Johan på Teams: «Hei, hvordan går det?»” | Prepare a draft if Glide can verify the chat and draft placement is enabled. Sending requires an explicit request. |
 
-Here's the [original tweet](https://x.com/FarzaTV/status/2041314633978659092) that kinda blew up for a demo for more context.
+## What stays on your PC
 
-![Clicky — an ai buddy that lives on your mac](clicky-demo.gif)
+**Voice and actions.** Glide transcribes speech locally. For familiar commands it can go straight to the task. For less obvious choices, [Veya](https://github.com/tgundhus/Veya) ranks candidates from installed apps or visible controls. A separate Rust helper checks the target before acting. A suggested navigation plan needs your review.
 
-This is the open-source version of Clicky for those that want to hack on it, build their own features, or just see how it works under the hood.
+**Questions.** You can use Glide without a provider. If you enable **Ask automatically**, eligible unanswered questions can go to your selected provider. Options include ChatGPT through Codex, Claude, a local server such as Ollama or LM Studio, and an [optional gateway](windows/Gateway/README.md). A signed-in desktop client can still send data to its online service.
 
-## Get started with Claude Code
+**Screen and memory.** Window sharing and recent chat have separate controls. With sharing enabled, a visual question can include one fresh image of the active window. Verified games can qualify for automatic sharing. Other eligible windows require review. Personal history is opt-in. **Anonymous mode** pauses personal memory and keeps existing records intact.
 
-The fastest way to get this running is with [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
+**Meetings.** Install [Meeting Assistant](windows/README.md#meeting-assistant) separately. With everyone’s consent, Glide can record a supported call and transcribe it locally. Review speaker names before saving a named copy. Meeting audio and transcripts stay out of provider requests.
 
-Once you get Claude running, paste this:
+## Help improve Glide
 
-```
-Hi Claude.
+The most useful report is a command that should have worked. Include the exact words with private details replaced, the app in front, the language, whether you typed or spoke, and what Glide did. For a voice issue, include what Glide heard. Type `Glide status` to check your version and local setup.
 
-Clone https://github.com/farzaa/clicky.git into my current directory.
+[Product direction](windows/PRODUCT.md) · [Testing checklist](windows/GLIDE-REVIEW.md)
 
-Then read the CLAUDE.md. I want to get Clicky running locally on my Mac.
+Glide grew out of [Farza’s Clicky](https://github.com/farzaa/clicky). The original Swift app and its setup instructions are in the [macOS guide](MACOS.md). The Windows companion, decision worker and action helper use Rust.
 
-Help me set up everything — the Cloudflare Worker with my own API keys, the proxy URLs, and getting it building in Xcode. Walk me through it.
-```
-
-That's it. It'll clone the repo, read the docs, and walk you through the whole setup. Once you're running you can just keep talking to it — build features, fix bugs, whatever. Go crazy.
-
-## Manual setup
-
-If you want to do it yourself, here's the deal.
-
-### Prerequisites
-
-- macOS 14.2+ (for ScreenCaptureKit)
-- Xcode 15+
-- Node.js 18+ (for the Cloudflare Worker)
-- A [Cloudflare](https://cloudflare.com) account (free tier works)
-- API keys for: [Anthropic](https://console.anthropic.com), [AssemblyAI](https://www.assemblyai.com), [ElevenLabs](https://elevenlabs.io)
-
-### 1. Set up the Cloudflare Worker
-
-These instructions cover the original macOS app. For Glide, follow the [Windows gateway guide](windows/Gateway/README.md) to deploy a separate authenticated route.
-
-The Worker is a tiny proxy that holds your API keys. The app talks to the Worker, the Worker talks to the APIs. This way your keys never ship in the app binary.
-
-```bash
-cd worker
-npm install
-```
-
-Now add your secrets. Wrangler will prompt you to paste each one:
-
-```bash
-npx wrangler secret put ANTHROPIC_API_KEY
-npx wrangler secret put ASSEMBLYAI_API_KEY
-npx wrangler secret put ELEVENLABS_API_KEY
-```
-
-For the ElevenLabs voice ID, open `wrangler.toml` and set it there (it's not sensitive):
-
-```toml
-[vars]
-ELEVENLABS_VOICE_ID = "your-voice-id-here"
-```
-
-Deploy it:
-
-```bash
-npx wrangler deploy
-```
-
-It'll give you a URL like `https://your-worker-name.your-subdomain.workers.dev`. Copy that.
-
-### 2. Run the Worker locally (for development)
-
-If you want to test changes to the Worker without deploying:
-
-```bash
-cd worker
-npx wrangler dev
-```
-
-This starts a local server (usually `http://localhost:8787`) that behaves exactly like the deployed Worker. You'll need to create a `.dev.vars` file in the `worker/` directory with your keys:
-
-```
-ANTHROPIC_API_KEY=sk-ant-...
-ASSEMBLYAI_API_KEY=...
-ELEVENLABS_API_KEY=...
-ELEVENLABS_VOICE_ID=...
-```
-
-Then update the proxy URLs in the Swift code to point to `http://localhost:8787` instead of the deployed Worker URL while developing. Grep for `clicky-proxy` to find them all.
-
-### 3. Update the proxy URLs in the app
-
-The app has the Worker URL hardcoded in a few places. Search for `your-worker-name.your-subdomain.workers.dev` and replace it with your Worker URL:
-
-```bash
-grep -r "clicky-proxy" leanring-buddy/
-```
-
-You'll find it in:
-- `CompanionManager.swift` — Claude chat + ElevenLabs TTS
-- `AssemblyAIStreamingTranscriptionProvider.swift` — AssemblyAI token endpoint
-
-### 4. Open in Xcode and run
-
-```bash
-open leanring-buddy.xcodeproj
-```
-
-In Xcode:
-1. Select the `leanring-buddy` scheme (yes, the typo is intentional, long story)
-2. Set your signing team under Signing & Capabilities
-3. Hit **Cmd + R** to build and run
-
-The app will appear in your menu bar (not the dock). Click the icon to open the panel, grant the permissions it asks for, and you're good.
-
-### Permissions the app needs
-
-- **Microphone** — for push-to-talk voice capture
-- **Accessibility** — for the global keyboard shortcut (Control + Option)
-- **Screen Recording** — for taking screenshots when you use the hotkey
-- **Screen Content** — for ScreenCaptureKit access
-
-## Architecture
-
-If you want the full technical breakdown, read `CLAUDE.md`. But here's the short version:
-
-**Menu bar app** (no dock icon) with two `NSPanel` windows — one for the control panel dropdown, one for the full-screen transparent cursor overlay. Push-to-talk streams audio over a websocket to AssemblyAI, sends the transcript + screenshot to Claude via streaming SSE, and plays the response through ElevenLabs TTS. Claude can embed `[POINT:x,y:label:screenN]` tags in its responses to make the cursor fly to specific UI elements across multiple monitors. All three APIs are proxied through a Cloudflare Worker.
-
-## Project structure
-
-```
-leanring-buddy/          # Swift source (yes, the typo stays)
-  CompanionManager.swift    # Central state machine
-  CompanionPanelView.swift  # Menu bar panel UI
-  ClaudeAPI.swift           # Claude streaming client
-  ElevenLabsTTSClient.swift # Text-to-speech playback
-  OverlayWindow.swift       # Blue cursor overlay
-  AssemblyAI*.swift         # Real-time transcription
-  BuddyDictation*.swift     # Push-to-talk pipeline
-worker/                  # Cloudflare Worker proxy
-  src/index.ts              # Three routes: /chat, /tts, /transcribe-token
-CLAUDE.md                # Full architecture doc (agents read this)
-```
-
-## Contributing
-
-PRs welcome. If you're using Claude Code, it already knows the codebase — just tell it what you want to build and point it at `CLAUDE.md`.
-
-Got feedback? DM me on X [@farzatv](https://x.com/farzatv).
+[MIT license](LICENSE) · [Windows third-party notices](windows/Notices/README.txt)
