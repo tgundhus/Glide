@@ -2,7 +2,7 @@
 use super::{
     Pack, REPLY,
     audit::{self, Status},
-    checkpoint, voice, whisper,
+    checkpoint, whisper,
 };
 use Pack::{English, Multilingual, ReplyVoices, Vosk, WhisperSmall, WhisperTurbo};
 use std::{path::Path, thread};
@@ -110,7 +110,7 @@ enum State {
 }
 
 // Use the independent audit results, including a failed digest on a file of
-// the expected size. Only probe local installation sources and speech DLLs.
+// the expected size. Only probe the local installation sources here.
 fn status(
     dir: &Path,
     pack: Pack,
@@ -118,10 +118,10 @@ fn status(
     file_size: impl Fn(&Path) -> Option<u64>,
 ) -> State {
     let needed = match checked.iter().find(|(p, _)| *p == pack).map(|v| v.1) {
-        Some(Status::Ready) if matches!(pack, English | Multilingual) => return State::Ready,
-        Some(Status::Ready) => State::Ready,
+        Some(Status::Ready) => return State::Ready,
         Some(Status::Missing) => State::Missing,
         Some(Status::Repair) => State::Repair,
+        Some(Status::BrokenRuntime) => return State::Blocked(super::RUNTIME_REPAIR),
         Some(Status::Unavailable) => {
             return State::Blocked("Check the model location in Downloads.");
         }
@@ -135,22 +135,7 @@ fn status(
             _ => return State::Blocked("Extract the full Glide ZIP to install or repair Veya."),
         }
     }
-    if pack == ReplyVoices && file_size(&dir.join("onnxruntime.dll")) != Some(16_462_648) {
-        return State::Blocked("Run Glide Setup again to restore the voice runtime.");
-    }
-    let (library, files) = match pack {
-        Vosk => (dir.to_owned(), voice::VOSK_DLLS),
-        WhisperSmall | WhisperTurbo => (dir.join(r"runtimes\win-x64"), voice::WHISPER_DLLS),
-        _ => return needed,
-    };
-    if files
-        .iter()
-        .all(|(name, _)| file_size(&library.join(name)).is_some_and(|n| n > 0))
-    {
-        needed
-    } else {
-        State::Blocked("Run Glide Setup again to restore the speech runtime.")
-    }
+    needed
 }
 
 fn expanded(pack: Pack) -> u64 {
@@ -246,6 +231,7 @@ pub fn plan(dir: &Path, voice_mode: &str, checked: &[(Pack, Status)]) -> Plan {
     // Individual buttons must respect the same prerequisites as guided setup.
     for &(pack, state) in &components {
         let why = match pack {
+            _ if checked.contains(&(pack, Status::BrokenRuntime)) => "Run Glide Setup again",
             WhisperSmall | WhisperTurbo | Pack::Meeting if !device.whisper => "Unsupported CPU",
             Multilingual if matches!(get(English), State::Blocked(_)) => "Needs Veya English",
             Pack::Meeting if matches!(get(WhisperTurbo), State::Blocked(_)) => {
@@ -344,15 +330,21 @@ mod tests {
     }
 
     #[test]
-    fn speech_repairs_require_local_dlls() {
-        let dir = Path::new(r"C:\Glide\runtime");
-        let checked = [(WhisperTurbo, Status::Repair), (Vosk, Status::Missing)];
-        let repair = status(dir, WhisperTurbo, &checked, |file| {
-            assert_eq!(file.parent().unwrap(), dir.join(r"runtimes\win-x64"));
-            Some(1)
-        });
-        assert_eq!(repair, State::Repair);
-        assert!(matches!(status(dir, Vosk, &checked, |_| None), Blocked(_)));
+    fn broken_runtimes_need_setup_instead_of_model_downloads() {
+        let checked: Vec<_> = super::super::packs()
+            .iter()
+            .map(|&p| (p, Status::BrokenRuntime))
+            .collect();
+        let plan = plan(Path::new("unused"), "fast", &checked);
+        assert!(plan.packs.is_empty());
+        assert_eq!((plan.network_bytes, plan.local_bytes), (0, 0));
+        assert_eq!(
+            plan.unavailable.as_deref(),
+            Some(super::super::RUNTIME_REPAIR)
+        );
+        for (pack, _) in checked {
+            assert!(plan.blocked.contains(&(pack, "Run Glide Setup again")));
+        }
     }
 
     #[test]

@@ -78,6 +78,7 @@ impl State {
             _ => return Some(own),
         };
         match (own, self.component(prerequisite)?) {
+            (Status::BrokenRuntime, _) | (_, Status::BrokenRuntime) => Some(Status::BrokenRuntime),
             (Status::Unavailable, _) | (_, Status::Unavailable) => Some(Status::Unavailable),
             (_, Status::Ready) => Some(own),
             (Status::Missing, Status::Missing) => Some(Status::Missing),
@@ -148,6 +149,7 @@ impl State {
             None => String::new(),
             Some(Status::Ready) => "Verified".into(),
             Some(Status::Unavailable) => self.blocked(pack).unwrap_or("Check location").into(),
+            Some(Status::BrokenRuntime) => "Run Glide Setup again".into(),
             Some(Status::Repair | Status::Missing) => {
                 let size = self.size(pack);
                 let label = if self.included(pack) {
@@ -271,7 +273,9 @@ impl Panel<'_> {
                 continue;
             }
             let (title, tip) = match state.status(pack) {
-                None | Some(Status::Ready | Status::Unavailable) => continue,
+                None | Some(Status::Ready | Status::Unavailable | Status::BrokenRuntime) => {
+                    continue;
+                }
                 Some(Status::Repair) => {
                     ("Repair", "Check and replace damaged files for this pack.")
                 }

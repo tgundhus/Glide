@@ -31,6 +31,7 @@ const LOCAL: &str = "Choose a local folder without shortcuts or linked directori
 const CANCELLED: &str = "Installation cancelled.";
 const NETWORK: &str = "Download interrupted. Check your connection and try again.";
 const BUNDLED: &str = "Run Glide Setup again to repair the bundled model.";
+const RUNTIME_REPAIR: &str = "Run Glide Setup again to restore the required runtime.";
 const CUSTOM: &str = "Check the custom model path and restart Glide.";
 const SPEAKER_REPAIR: &str = "Repair Meeting Assistant in Downloads.";
 type Result<T> = std::result::Result<T, String>;
@@ -230,6 +231,15 @@ pub fn install(
     cancel: &AtomicBool,
     mut progress: impl FnMut(String, Option<u8>),
 ) -> Result<()> {
+    // The bundle can change between opening Downloads and clicking Install.
+    if !audit::runtime_ready(pack, dir, cancel) {
+        return Err(if cancel.load(Ordering::Acquire) {
+            CANCELLED
+        } else {
+            RUNTIME_REPAIR
+        }
+        .into());
+    }
     install_pack(pack, dir, cancel, &mut progress, true)
 }
 

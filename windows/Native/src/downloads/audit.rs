@@ -3,14 +3,17 @@
 use super::{
     Pack, REPLIES, VOSK, assets, checkpoint, location, models, speaker_directory, whisper,
 };
-use crate::{catalog::fixed_drive, synth::voices, voice};
+use crate::{catalog::fixed_drive, synth::voices, veya, voice};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -24,6 +27,7 @@ pub enum Status {
     Ready,
     Repair,
     Unavailable,
+    BrokenRuntime,
 }
 
 use Status::*;
@@ -316,7 +320,7 @@ impl Tree {
     }
 }
 
-/// Probe a local runtime or archive without following a redirected ancestor.
+/// Probe a local archive without following a redirected ancestor.
 pub(super) fn local_file_size(path: &Path) -> Option<u64> {
     if !valid_part(path.file_name()?.to_str()?) {
         return None;
@@ -327,11 +331,43 @@ pub(super) fn local_file_size(path: &Path) -> Option<u64> {
     Some(local(path, false).ok()?.1)
 }
 
-/// Run on a background thread. Prerequisites are checked separately so the
-/// setup plan can count each component once. Cancellation publishes no status.
-fn check_component(pack: Pack, dir: &Path, cancel: &AtomicBool) -> Option<Status> {
-    let result = Scan::new(cancel).inspect(pack, dir);
-    (!cancel.load(Ordering::Acquire)).then_some(result.err().unwrap_or(Ready))
+// All seven packs share just three required runtimes. Check each once per
+// background scan, before hashing the much larger models that depend on it.
+#[derive(Default)]
+struct Runtimes {
+    onnx: OnceLock<bool>,
+    whisper: OnceLock<bool>,
+    vosk: OnceLock<bool>,
+}
+
+impl Runtimes {
+    fn ready(&self, pack: Pack, dir: &Path, scan: &mut Scan<'_>) -> bool {
+        let (slot, base, files) = match pack {
+            Pack::English | Pack::Multilingual | Pack::ReplyVoices => {
+                return *self.onnx.get_or_init(|| {
+                    scan.manifest(
+                        dir,
+                        std::iter::once(("onnxruntime.dll", Some(16_462_648), veya::RUNTIME)),
+                    )
+                    .is_ok()
+                });
+            }
+            Pack::WhisperSmall | Pack::WhisperTurbo | Pack::Meeting => (
+                &self.whisper,
+                dir.join(r"runtimes\win-x64"),
+                voice::WHISPER_DLLS,
+            ),
+            Pack::Vosk => (&self.vosk, dir.to_owned(), voice::VOSK_DLLS),
+        };
+        *slot.get_or_init(|| {
+            scan.manifest(&base, files.iter().map(|&(name, hash)| (name, None, hash)))
+                .is_ok()
+        })
+    }
+}
+
+pub(super) fn runtime_ready(pack: Pack, dir: &Path, cancel: &AtomicBool) -> bool {
+    Runtimes::default().ready(pack, dir, &mut Scan::new(cancel))
 }
 
 /// Run from the Downloads worker. Reports may arrive concurrently. Only a
@@ -341,7 +377,20 @@ pub fn scan(
     cancel: &AtomicBool,
     report: impl Fn(Pack, Status) + Sync,
 ) -> Option<Vec<(Pack, Status)>> {
-    scan_with(cancel, |pack| check_component(pack, dir, cancel), report)
+    let runtimes = Runtimes::default();
+    scan_with(
+        cancel,
+        |pack| {
+            let mut scan = Scan::new(cancel);
+            let status = if runtimes.ready(pack, dir, &mut scan) {
+                scan.inspect(pack, dir).err().unwrap_or(Ready)
+            } else {
+                BrokenRuntime
+            };
+            (!cancel.load(Ordering::Acquire)).then_some(status)
+        },
+        report,
+    )
 }
 
 fn scan_with(

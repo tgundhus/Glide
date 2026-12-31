@@ -6,6 +6,47 @@ const ABC: &str = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F2001
 const FILES: &[Pin] = &[("tokenizer/sample.json", 3, ABC)];
 
 #[test]
+fn corrupt_runtime_files_cannot_offer_a_download_or_claim_readiness() {
+    let root = fixture();
+    let library = root.join(r"runtimes\win-x64");
+    fs::create_dir_all(&library).unwrap();
+    for (base, files) in [(&root, voice::VOSK_DLLS), (&library, voice::WHISPER_DLLS)] {
+        for (name, _) in files {
+            fs::write(base.join(name), b"truncated").unwrap();
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    // First remove the ONNX runtime from consideration, then offer a file
+    // with the correct length but the wrong contents.
+    for populated in [false, true] {
+        if populated {
+            File::create(root.join("onnxruntime.dll"))
+                .unwrap()
+                .set_len(16_462_648)
+                .unwrap();
+        }
+        let results = audit::scan(&root, &cancel, |_, status| {
+            assert_eq!(status, audit::Status::BrokenRuntime);
+        })
+        .unwrap();
+        assert_eq!(results.len(), packs().len());
+        for &pack in packs() {
+            assert!(results.contains(&(pack, audit::Status::BrokenRuntime)));
+        }
+    }
+    assert_eq!(
+        install(Pack::English, &root, &cancel, |_, _| panic!()).unwrap_err(),
+        RUNTIME_REPAIR
+    );
+    cancel.store(true, Ordering::Release);
+    assert_eq!(
+        install(Pack::Meeting, &root, &cancel, |_, _| panic!()).unwrap_err(),
+        CANCELLED
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn bilingual_install_never_replaces_a_damaged_existing_model_without_repair() {
     let cancel = AtomicBool::new(false);
     let dir = fixture();
