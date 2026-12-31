@@ -1,6 +1,7 @@
 //! Native command bar. All HWNDs, handles and input state stay on this UI thread.
 //! Worker calls go through channels. No model or desktop operations run in the message pump.
 mod appearance;
+mod setup;
 pub(crate) mod shortcut;
 mod tray;
 
@@ -42,6 +43,11 @@ impl ResponseTx {
 
     pub fn send(&self, reply: Reply) -> Result<(), mpsc::SendError<Reply>> {
         self.0.send(reply)?;
+        Self::wake();
+        Ok(())
+    }
+
+    fn wake() {
         let hwnd = ACTIVE_PANEL.load(Ordering::Acquire) as HWND;
         if !hwnd.is_null() {
             // SAFETY: Windows checks the opaque handle and both message parameters
@@ -50,7 +56,6 @@ impl ResponseTx {
                 PostMessageW(hwnd, RESPONSE, 0, 0);
             }
         }
-        Ok(())
     }
 }
 const KEY_TYPE: i32 = 1;
@@ -110,6 +115,7 @@ struct Panel {
     edit: HWND,
     result: HWND,
     buttons: [HWND; 4],
+    tips: Cell<HWND>,
     icon: HICON,
     dpi: Cell<i32>,
     fonts: Cell<[HFONT; 3]>,
@@ -121,6 +127,7 @@ struct Panel {
     escape: Cell<bool>,
     preserve_draft: Cell<bool>,
     shortcut_notice: RefCell<Option<String>>,
+    setup_hint: RefCell<setup::Hint>,
     cancelling: Cell<bool>,
     origin: Cell<isize>,
     pid: Cell<u32>,
@@ -311,10 +318,8 @@ impl Panel {
         // SAFETY: all controls and registrations have this panel's lifetime.
         unsafe {
             SendMessageW(self.edit, EM_SETREADONLY, working as usize, 0);
-            let run = self.buttons[1];
-            SetWindowTextW(run, if working { w!("Stop") } else { w!("Run") });
-            self.layout_input(false);
-            InvalidateRect(run, null(), 0);
+            self.layout_input(true);
+            InvalidateRect(self.buttons[1], null(), 0);
         }
         self.update_interrupts();
     }
@@ -324,11 +329,7 @@ impl Panel {
             return false;
         }
         self.update_interrupts();
-        // SAFETY: return the single-use approval button to its ordinary state.
-        unsafe {
-            SetWindowTextW(self.buttons[1], w!("Run"));
-            self.layout_input(true);
-        }
+        self.layout_input(true);
         true
     }
 
@@ -364,6 +365,9 @@ impl Panel {
         // SAFETY: the edit limit is 4097 UTF-16 units, plus a terminating null.
         let len = unsafe { GetWindowTextW(self.edit, buffer.as_mut_ptr(), buffer.len() as i32) };
         if len <= 0 {
+            if len == 0 && self.review.get().is_none() && self.setup_visible() {
+                self.dispatch(Request::Setup);
+            }
             return;
         }
         if len > 4096 {
@@ -389,12 +393,12 @@ impl Panel {
         }
         self.clear_review();
         self.hide();
+        let settings = matches!(request, Request::Settings | Request::Setup);
         // SAFETY: leave the original draft in the hidden, read-only edit
         // while settings are open. It must never trigger a submission.
-        self.preserve_draft.set(
-            matches!(request, Request::Settings) && unsafe { GetWindowTextLengthW(self.edit) > 0 },
-        );
-        if !matches!(request, Request::Submit { .. } | Request::Settings) {
+        let preserve = settings && unsafe { GetWindowTextLengthW(self.edit) > 0 };
+        self.preserve_draft.set(preserve);
+        if !settings && !matches!(request, Request::Submit { .. }) {
             // SAFETY: a voice session cannot reuse a previous draft.
             unsafe {
                 SetWindowTextW(self.edit, w!(""));
@@ -488,7 +492,6 @@ impl Panel {
             // SAFETY: The same native run button becomes a single-use review control.
             unsafe {
                 if self.review.get().is_some() {
-                    SetWindowTextW(self.buttons[1], w!("Continue"));
                     self.layout_input(true);
                 }
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -535,6 +538,7 @@ impl Panel {
                 }
             }
         }
+        self.poll_setup_hint();
     }
 
     fn command(&self, id: usize) {
@@ -567,7 +571,9 @@ impl Panel {
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             match msg.wParam as u16 {
                 VK_ESCAPE => self.dismiss(),
+                VK_RETURN if msg.lParam & (1 << 30) != 0 => {}
                 VK_RETURN if msg.hwnd == self.edit => self.submit(),
+                VK_RETURN if msg.hwnd == self.result && self.setup_visible() => self.submit(),
                 VK_RETURN if self.buttons.contains(&msg.hwnd) => {
                     SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
                 }
@@ -615,6 +621,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         };
         match msg {
             WM_COMMAND if wp >> 16 == EN_CHANGE as usize && lp as HWND == panel.edit => {
+                if matches!(panel.setup_hint.take(), setup::Hint::Visible) {
+                    panel.message("");
+                }
                 if panel.clear_review() {
                     let _ = panel.tx.send(Request::StopReply);
                     panel.message("");
@@ -813,6 +822,7 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
             edit,
             result,
             buttons,
+            tips: Cell::new(null_mut()),
             icon: window.icon,
             dpi: Cell::new(GetDpiForWindow(hwnd).max(96) as i32),
             fonts: Cell::new([null_mut(); 3]),
@@ -824,6 +834,7 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
             escape: Cell::new(false),
             preserve_draft: Cell::new(false),
             shortcut_notice: RefCell::new(None),
+            setup_hint: RefCell::default(),
             cancelling: Cell::new(false),
             origin: Cell::new(0),
             pid: Cell::new(0),
@@ -852,6 +863,8 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             if let Some(notice) = panel.shortcut_notice.take() {
                 panel.message(&notice);
+            } else if prefs.profile_key.is_empty() {
+                panel.check_setup_hint();
             }
             panel.poll();
             let r = panel.pump();
@@ -869,6 +882,8 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
                 && GetWindowLongW(buttons[1], GWL_STYLE) as u32 & WS_VISIBLE != 0;
             SetWindowTextW(edit, w!(""));
             let ok = ok && GetWindowLongW(buttons[1], GWL_STYLE) as u32 & WS_VISIBLE == 0;
+            #[cfg(test)]
+            setup::check_hidden_hint(&panel);
             #[cfg(test)]
             check_hidden_reviews(&panel);
             if ok {
@@ -891,7 +906,8 @@ pub fn run(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Prefs) -> Result<(),
 }
 
 pub fn smoke() -> Result<(), String> {
-    window(mpsc::channel().0, mpsc::channel().1, None)
+    let (tx, _requests) = mpsc::channel();
+    window(tx, mpsc::channel().1, None)
 }
 
 #[cfg(test)]
@@ -982,6 +998,10 @@ fn hidden_controls_cancel_stale_reviews_and_can_be_released_twice() {
     for _ in 0..2 {
         let (tx, requests) = mpsc::channel();
         window(tx, mpsc::channel().1, None).unwrap();
+        // Dismiss, then exactly one setup action each for Enter and click.
+        assert!(matches!(requests.try_recv(), Ok(Request::StopReply)));
+        assert!(matches!(requests.try_recv(), Ok(Request::Setup)));
+        assert!(matches!(requests.try_recv(), Ok(Request::Setup)));
         for _ in 0..4 {
             assert!(matches!(requests.try_recv(), Ok(Request::StopReply)));
         }

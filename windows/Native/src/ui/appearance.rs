@@ -99,9 +99,10 @@ impl Panel {
             if tips.is_null() {
                 return;
             }
+            self.tips.set(tips);
             let labels = [
                 w!("Talk or finish recording"),
-                w!("Run, approve the preview or stop a request"),
+                w!("Run"),
                 w!("Settings (Ctrl + ,)"),
                 w!("Hide (Esc)"),
             ];
@@ -224,12 +225,40 @@ impl Panel {
         // style even when the entire bar is hidden between requests.
         unsafe {
             let run = self.buttons[1];
+            let setup = self.setup_visible();
             let needed = self.busy.get()
                 || self.review.get().is_some()
+                || setup
                 || GetWindowTextLengthW(self.edit) > 0;
             let visible = GetWindowLongW(run, GWL_STYLE) as u32 & WS_VISIBLE != 0;
             if !force && needed == visible {
                 return;
+            }
+            let action = if self.busy.get() {
+                w!("Stop")
+            } else if self.review.get().is_some() {
+                w!("Continue")
+            } else if setup {
+                w!("Set up voice and Veya")
+            } else {
+                w!("Run")
+            };
+            SetWindowTextW(run, action);
+            if !self.tips.get().is_null() {
+                let info = TTTOOLINFOW {
+                    cbSize: size_of::<TTTOOLINFOW>() as u32,
+                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                    hwnd: self.hwnd,
+                    uId: run as usize,
+                    lpszText: action.cast_mut(),
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.tips.get(),
+                    TTM_UPDATETIPTEXTW,
+                    0,
+                    (&info as *const _) as isize,
+                );
             }
             let extra = if needed { 0 } else { 36 };
             ShowWindow(run, if needed { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -320,6 +349,12 @@ impl Panel {
     }
 
     pub(super) fn message(&self, text: &str) {
+        // Replies, dismissals and new requests supersede even a late startup hint.
+        self.setup_hint.take();
+        self.display_result(text);
+    }
+
+    pub(super) fn display_result(&self, text: &str) {
         let content = wide(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
         // SAFETY: text stays valid for SetWindowTextW. Keep the draft and result
         // separate so a model response can be selected but never submitted as a command.

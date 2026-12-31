@@ -1,5 +1,5 @@
-//! Temporary, thread-local settings window. Only an explicit Save (or All settings)
-//! commits the controls to a copy. Persistence belongs to the controller.
+//! Temporary, thread-local settings window. Save, All settings and Downloads
+//! apply the controls to a copy. Persistence belongs to the controller.
 mod paint;
 
 use crate::Prefs;
@@ -27,6 +27,7 @@ pub enum Outcome {
     Cancel,
     Save(Prefs),
     More(Prefs),
+    Downloads(Prefs),
 }
 
 pub(crate) const CLASS: PCWSTR = w!("Glide.Native.QuickSettings");
@@ -51,6 +52,7 @@ enum Item {
     Recent,
     Share,
     More,
+    Downloads,
     Cancel,
     Save,
 }
@@ -111,9 +113,7 @@ const ROWS: &[Row] = &[
         Spoken,
         228,
         "Read answers aloud",
-        w!(
-            "Read spoken answers in Norwegian or English. Install Reply voices in All settings and downloads."
-        ),
+        w!("Read spoken answers in Norwegian or English. Install Reply voices in Downloads."),
     ),
     Row(
         Provider,
@@ -148,10 +148,14 @@ const ROWS: &[Row] = &[
     Row(
         More,
         404,
-        "All settings and downloads",
-        w!(
-            "Save these changes and open all settings, including shortcuts, providers and model downloads."
-        ),
+        "All settings",
+        w!("Save these changes and open all settings, including shortcuts and providers."),
+    ),
+    Row(
+        Downloads,
+        404,
+        "Downloads",
+        w!("Save these changes and open Downloads to manage local models and voices."),
     ),
     Row(Cancel, 404, "Cancel", w!("Discard changes (Esc)")),
     Row(Save, 404, "Save", w!("Save changes and close")),
@@ -163,7 +167,7 @@ impl Item {
     }
 
     fn command(self) -> bool {
-        matches!(self, More | Cancel | Save)
+        matches!(self, More | Downloads | Cancel | Save)
     }
 
     fn id(self) -> i32 {
@@ -203,9 +207,12 @@ impl Panel<'_> {
     }
 
     fn outcome(&self) -> Outcome {
-        if !matches!(self.exit.get(), Some(Save | More)) {
-            return Outcome::Cancel;
-        }
+        let apply = match self.exit.get() {
+            Some(Save) => Outcome::Save,
+            Some(More) => Outcome::More,
+            Some(Downloads) => Outcome::Downloads,
+            _ => return Outcome::Cancel,
+        };
         let mut p = self.prefs.clone();
         p.follow = self.checked(Follow);
         p.context = self.checked(Context);
@@ -217,11 +224,7 @@ impl Panel<'_> {
         // Disabling a control pauses its effect without changing the saved choice.
         p.recent_chat = self.checked(Recent);
         p.share_window = self.checked(Share);
-        if self.exit.get() == Some(More) {
-            Outcome::More(p)
-        } else {
-            Outcome::Save(p)
-        }
+        apply(p)
     }
 
     fn availability(&self) {
@@ -594,6 +597,54 @@ fn missing_reply_pack_pauses_playback_without_forgetting_the_preference() {
 }
 
 #[test]
+fn settings_navigation_has_distinct_keyboard_buttons_with_full_labels() {
+    with_panel(&Prefs::from_settings(None), true, |panel| {
+        // SAFETY: inspect only this test's hidden buttons and measure their
+        // labels in a memory DC. No physical input or focus changes.
+        unsafe {
+            let mut frame = RECT::default();
+            assert_ne!(GetWindowRect(panel.hwnd, &mut frame), 0);
+            for dpi in [96, 144] {
+                panel.dpi.set(dpi);
+                panel.layout(frame, false);
+                let dc = CreateCompatibleDC(null_mut());
+                assert!(!dc.is_null());
+                let previous = SelectObject(dc, panel.fonts.get()[1]);
+                let mut right = None;
+                for (item, label) in [
+                    (More, "All settings"),
+                    (Downloads, "Downloads"),
+                    (Cancel, "Cancel"),
+                    (Save, "Save"),
+                ] {
+                    let child = panel.child(item);
+                    assert_ne!(GetWindowLongW(child, GWL_STYLE) as u32 & WS_TABSTOP, 0);
+                    let code = SendMessageW(child, WM_GETDLGCODE, 0, 0) as u32;
+                    assert_ne!(code & DLGC_UNDEFPUSHBUTTON, 0);
+                    let mut text = [0; 40];
+                    let n = GetWindowTextW(child, text.as_mut_ptr(), text.len() as i32);
+                    assert_eq!(String::from_utf16_lossy(&text[..n as usize]), label);
+                    let mut bounds = RECT::default();
+                    assert_ne!(GetWindowRect(child, &mut bounds), 0);
+                    assert!(right.is_none_or(|edge| edge < bounds.left));
+                    right = Some(bounds.right);
+                    let mut size = SIZE::default();
+                    assert_ne!(GetTextExtentPoint32W(dc, text.as_ptr(), n, &mut size), 0);
+                    assert!(
+                        size.cx + 2 * panel.px(8) <= bounds.right - bounds.left,
+                        "{label} at {dpi} DPI"
+                    );
+                }
+                SelectObject(dc, previous);
+                DeleteDC(dc);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn hidden_settings_keep_changes_local_until_saved() {
     let p = Prefs {
         type_shortcut: "Ctrl + Space".into(),
@@ -611,7 +662,8 @@ fn hidden_settings_keep_changes_local_until_saved() {
         share_window: false,
         ..Prefs::from_settings(None)
     };
-    for command in [Cancel, Save, More] {
+    for command in [Cancel, Save, More, Downloads] {
+        let opens_settings = matches!(command, More | Downloads);
         let result = with_panel(&p, true, |panel| {
             // SAFETY: use only our hidden, unregistered controls. No message loop,
             // physical input, disk or provider access is needed.
@@ -628,12 +680,12 @@ fn hidden_settings_keep_changes_local_until_saved() {
                 click(Anonymous);
                 assert_ne!(IsWindowEnabled(panel.child(Recent)), 0);
                 assert!(!panel.checked(Share));
-                if command == More {
+                if opens_settings {
                     click(Share);
                 }
                 click(Context);
                 assert_eq!(IsWindowEnabled(panel.child(Share)), 0);
-                assert_eq!(panel.checked(Share), command == More);
+                assert_eq!(panel.checked(Share), opens_settings);
                 click(Context);
                 assert_ne!(IsWindowEnabled(panel.child(Share)), 0);
                 for item in [Follow, Context, Toggle, Review, Spoken, Anonymous, command] {
@@ -647,12 +699,14 @@ fn hidden_settings_keep_changes_local_until_saved() {
         .unwrap();
         let saved = match (command, result) {
             (Cancel, Outcome::Cancel) => continue,
-            (More, Outcome::More(saved)) | (Save, Outcome::Save(saved)) => saved,
+            (More, Outcome::More(saved))
+            | (Downloads, Outcome::Downloads(saved))
+            | (Save, Outcome::Save(saved)) => saved,
             _ => panic!("wrong settings outcome"),
         };
         assert!(saved.anonymous && saved.recent_chat && saved.voice_toggle && saved.review_voice);
         assert!(!saved.follow && !saved.context && !saved.auto_ask && saved.spoken);
-        assert_eq!(saved.share_window, command == More);
+        assert_eq!(saved.share_window, opens_settings);
         assert!(saved.desktop_mail && saved.provider_name == p.provider_name);
     }
     assert!(!p.anonymous && !p.voice_toggle && !p.review_voice && p.follow && p.context);

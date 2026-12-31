@@ -8,23 +8,31 @@ First launch
    For a Start menu shortcut, run Glide-Native-Setup-x64.exe if included.
    Leave Setup beside runtime so it can copy the offline language packs.
 3. Open Glide.exe. Press Ctrl + Space or click the Glide icon in the
-   notification area. Type “Open Calculator” and press Enter.
+   notification area. If the setup hint appears, click the arrow or press
+   Enter in the empty bar to open Downloads. To try Glide without setup,
+   type “Open Calculator” and press Enter.
 4. Press Ctrl + comma in the bar to open Settings. You can also right-click
-   the Glide icon and choose Settings. Saved shortcuts take priority.
+   the Glide icon and choose Settings. Both Downloads and All settings save
+   your quick settings before opening the next window.
 
 Voice and downloads
 
-Choose All settings & downloads. This saves the quick settings first.
-In Downloads, select Install next to a pack you want. Veya uses the model
-archives supplied with your edition. Choose Veya multilingual to install
-both English and multilingual Veya. Type “Glide status” to see which models
-are ready. Speech models and reply voices are separate.
+Type “Set up Glide” or “Sett opp Glide” in the bar, or choose Settings →
+Downloads. Glide checks local files first.
+Review the packs marked Setup and the download size. Veya uses the supplied
+archives. Speech models and reply voices download separately.
 
-For English and Norwegian, install Whisper Large v3 Turbo, then choose
-Voice and set Spoken language to Automatic. Use Ctrl + Shift + Space to
-talk. Hold the keys and release to finish, or turn on Toggle recording in
-Shortcuts. In toggle mode, pause between commands and press again to stop.
-Turn on Show transcript first if you want to edit speech before it runs.
+Choose Set up Glide or Set up & repair to install the recommended packs.
+You can also choose Install or Repair beside an individual pack. Stop keeps
+completed installs. Look for Verified beside each pack. Check again repeats
+the local check. Type “Glide status” to see which Veya languages are loaded.
+
+For English and Norwegian, choose Veya multilingual and a Whisper model.
+In All settings → Voice, set Spoken language to Automatic. Hold
+Ctrl + Shift + Space to talk and release to finish. To keep listening, turn
+on Toggle recording in Shortcuts. Press once, pause between commands and
+press again to stop. Turn on Show transcript first to edit speech before
+it runs.
 
 Try “Open my email and check my calendar for today”. Choose Apps to set a
 mail destination or add an inbox. Calendar counts cover visible entries only.

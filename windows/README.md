@@ -10,8 +10,8 @@ This guide follows the RC 5 source under development. Earlier ZIPs with the same
 
 1. Quit the previous copy from the notification area. Extract the entire `Glide-Windows-x64.zip` into a fresh folder. Keep `Glide.exe`, its accompanying files and `runtime/` together.
 2. For a portable session, open `Glide.exe`. For a Start menu shortcut, run `Glide-Native-Setup-x64.exe` if included. Leave Setup beside `runtime/` so it can copy the offline Veya packs.
-3. Press **Ctrl + Space** or click the Glide tray icon. Type **Open Calculator** and press Enter. This works without a model or account.
-4. Press **Ctrl + comma** in the bar or right-click the tray icon and choose **Settings**. **All settings & downloads** saves the quick settings and opens the full window. **Cancel** discards unsaved edits in the current window. An explicit install, sign-in or history deletion takes effect separately.
+3. Press **Ctrl + Space** or click the Glide tray icon. If the setup hint appears, click the arrow or press Enter in the empty bar to open **Downloads**. To try a command without a model or account, type **Open Calculator** and press Enter.
+4. Press **Ctrl + comma** in the bar or right-click the tray icon and choose **Settings**. Choose **Downloads** for local models or **All settings** for shortcuts, providers and other options. Both buttons save your quick settings first. **Cancel** discards unsaved edits in the current window. An explicit install, sign-in or history deletion takes effect separately.
 
 The [quick guide](Native/START%20HERE.txt) is included in the ZIP. For an update, quit Glide first. Run the new installer or extract the new portable release into a different folder. Mixing helper versions can prevent startup. Your profile and downloaded packs live under `%LOCALAPPDATA%\Clicky`. Check that folder for meeting files and other data you want to keep before removing it.
 
@@ -30,7 +30,11 @@ If you have the previous Windows edition, keep the default **Glide Native** fold
 
 ### Local models
 
-Choose **All settings & downloads → Downloads**. Pick **Install** for a new pack or **Repair** to check an existing installation. Allow enough disk space for the download and extraction. Keep the package folder intact during installation.
+Type **Set up Glide** or **Sett opp Glide** in the bar, or choose **Settings → Downloads**. Glide checks local files and waits for you to choose what to install.
+
+1. Review the packs marked **Setup** and the amounts to download or extract from the bundle. Glide uses your speech selection when available. Otherwise it considers installed models, processor support, memory and the Windows display language. Meeting Assistant is separate.
+2. Choose **Set up Glide** to install the recommended packs, or **Set up & repair** if any of them need repair. For just one pack, choose its **Install** or **Repair** button. **Stop** skips the remaining packs and keeps completed installs.
+3. Look for **Verified** beside each pack. **Check again** repeats the local check when no setup is pending. Type **Glide status** in the bar to see which Veya languages are loaded.
 
 | Pack | What to choose |
 |---|---|
@@ -61,7 +65,7 @@ For eligible unfamiliar navigation, Glide can offer a provider-assisted plan for
 
 ### Names and inboxes
 
-In **All settings & downloads → Apps**, choose **Spelling hints**. Select **Contact** or **App**, enter what Glide heard and the preferred spelling, then choose **Add spelling → Save**. Use **Edit a saved spelling** to update or remove one. Whisper can use a limited set of preferred spellings, with recent edits first. A hint cannot select a recipient, rewrite your message or authorize an action.
+In **All settings → Apps**, choose **Spelling hints**. Select **Contact** or **App**, enter what Glide heard and the preferred spelling, then choose **Add spelling → Save**. Use **Edit a saved spelling** to update or remove one. Whisper can use a limited set of preferred spellings, with recent edits first. A hint cannot select a recipient, rewrite your message or authorize an action.
 
 To add several entries, choose **Import names and inboxes**. **Copy prompt** gives you a generic request to paste into an assistant yourself. You can also prepare the JSON directly. This example uses fictional data.
 

@@ -55,7 +55,7 @@ pub(crate) const SMALL: (&str, u64, &str) = (
     264464607,
     "49C8FB02B65E6049D5FA6C04F81F53B867B5EC9540406812C643F177317F779F",
 );
-const WHISPER_DLLS: &[(&str, &str)] = &[
+pub(crate) const WHISPER_DLLS: &[(&str, &str)] = &[
     (
         "ggml-base-whisper.dll",
         "E6C362421B6D5A5C1B52341F88D3D72764DE29F05141748CC3FAAD2F6348063F",
@@ -73,7 +73,7 @@ const WHISPER_DLLS: &[(&str, &str)] = &[
         "07EC2FAC4946005BA7380F2C2E9CCFA3AD23007592D074AA698ED5DF6BFB4938",
     ),
 ];
-const VOSK_DLLS: &[(&str, &str)] = &[
+pub(crate) const VOSK_DLLS: &[(&str, &str)] = &[
     (
         "libgcc_s_seh-1.dll",
         "E16DE83D48247CDE2581EC36279102DDA00B7D7B36558CAD72164E3C4CAAE0A4",
@@ -730,10 +730,7 @@ impl Model {
         let _files = if fast {
             pin(&pack.model, VOSK_FILES)?
         } else {
-            if !(std::is_x86_feature_detected!("avx2")
-                && std::is_x86_feature_detected!("fma")
-                && std::is_x86_feature_detected!("f16c"))
-            {
+            if !crate::downloads::recommend::whisper_supported() {
                 return Err("Whisper requires AVX2, FMA and F16C.");
             }
             let (name, size, digest) = if pack.mode.starts_with("turbo-") {

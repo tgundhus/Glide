@@ -236,19 +236,23 @@ impl Host {
         }
     }
 
-    fn panel(&mut self) -> Result<(), String> {
-        let profile = Profile::read()?;
-        let before = Prefs::from_settings(Some(&profile.value));
-        match settings_ui::show(&before, &self.dir)? {
-            settings_ui::Outcome::Cancel => return Ok(()),
-            settings_ui::Outcome::Save(p) => return profile.save(&p),
-            settings_ui::Outcome::More(p) => {
-                profile.save(&p)?;
-                if p.anonymous {
-                    self.chat.clear();
-                    self.meeting.anonymous();
-                    if !self.prefs.anonymous {
-                        self.model = LocalModel::Released;
+    fn panel(&mut self, mut downloads: bool) -> Result<(), String> {
+        if !downloads {
+            let profile = Profile::read()?;
+            let before = Prefs::from_settings(Some(&profile.value));
+            let outcome = settings_ui::show(&before, &self.dir)?;
+            downloads = matches!(outcome, settings_ui::Outcome::Downloads(_));
+            match outcome {
+                settings_ui::Outcome::Cancel => return Ok(()),
+                settings_ui::Outcome::Save(p) => return profile.save(&p),
+                settings_ui::Outcome::More(p) | settings_ui::Outcome::Downloads(p) => {
+                    profile.save(&p)?;
+                    if p.anonymous {
+                        self.chat.clear();
+                        self.meeting.anonymous();
+                        if !self.prefs.anonymous {
+                            self.model = LocalModel::Released;
+                        }
                     }
                 }
             }
@@ -257,20 +261,25 @@ impl Host {
         let original = profile.value.clone();
         // Release the affected leases immediately before a pack mutation.
         // Browsing settings must not re-hash and reload both local models.
-        if advanced::show(&mut profile.value, &self.dir, |pack| match pack {
-            crate::downloads::Pack::English | crate::downloads::Pack::Multilingual => {
-                self.model = LocalModel::Released;
-            }
-            crate::downloads::Pack::ReplyVoices => self.speaker = reply::Speaker::default(),
-            _ => {}
-        })? && original != profile.value
+        if advanced::show(
+            &mut profile.value,
+            &self.dir,
+            downloads,
+            |pack| match pack {
+                crate::downloads::Pack::English | crate::downloads::Pack::Multilingual => {
+                    self.model = LocalModel::Released;
+                }
+                crate::downloads::Pack::ReplyVoices => self.speaker = reply::Speaker::default(),
+                _ => {}
+            },
+        )? && original != profile.value
         {
             profile.commit()?;
         }
         Ok(())
     }
 
-    fn settings(&mut self, stop: &AtomicBool) -> Result<Reply, String> {
+    fn settings(&mut self, stop: &AtomicBool, downloads: bool) -> Result<Reply, String> {
         if stop.load(Ordering::Acquire) {
             return Ok(Reply::Hide);
         }
@@ -288,7 +297,7 @@ impl Host {
         let result = if stop.load(Ordering::Acquire) {
             Ok(())
         } else {
-            self.panel()
+            self.panel(downloads)
         };
         let prefs = Prefs::load();
         if prefs.anonymous {
@@ -606,19 +615,29 @@ impl Host {
         if status::matches(&command) {
             return Ok(self.status());
         }
-        if matches!(
+        let downloads = matches!(
             command.as_str(),
-            "settings"
-                | "glide settings"
-                | "innstillinger"
-                | "open glide settings"
-                | "åpne glide-innstillinger"
-        ) {
+            "set up glide"
+                | "glide setup"
+                | "glide downloads"
+                | "sett opp glide"
+                | "glide-nedlastinger"
+        );
+        if downloads
+            || matches!(
+                command.as_str(),
+                "settings"
+                    | "glide settings"
+                    | "innstillinger"
+                    | "open glide settings"
+                    | "åpne glide-innstillinger"
+            )
+        {
             mail::clear();
             if let Some(gate) = &self.speaker.gate {
                 gate.stop();
             }
-            return self.settings(stop);
+            return self.settings(stop, downloads);
         }
         if matches!(command.as_str(), "clear session" | "tøm økten" | "tøm økt") {
             self.chat.clear();
@@ -874,9 +893,9 @@ impl Host {
         }
         match request {
             Request::Status => Ok(self.status()),
-            Request::Settings => {
+            Request::Settings | Request::Setup => {
                 mail::clear();
-                self.settings(cancel)
+                self.settings(cancel, matches!(request, Request::Setup))
             }
             Request::Approve { origin, pid } => self.approve((origin, pid), cancel),
             Request::Submit { text, origin, pid } => {
