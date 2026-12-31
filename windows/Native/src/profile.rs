@@ -44,6 +44,7 @@ impl Profile {
             "ReviewVoice",
             "VoiceToggle",
             "Spoken",
+            "AutoDraft",
             "AutoAsk",
             "ShareWindow",
             "ShareScreen",
@@ -168,6 +169,29 @@ fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_automatic_draft_settings_cannot_enable_chat_writes() {
+        let folder = std::env::temp_dir().join(format!("glide-draft-prefs-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("glide.json");
+        for value in [json!("false"), json!(null), json!(0), json!({})] {
+            let input = json!({"AutoDraft":value}).to_string();
+            fs::write(&path, &input).unwrap();
+            assert!(Profile::at(path.clone()).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), input);
+        }
+        for enabled in [false, true] {
+            fs::write(&path, json!({"AutoDraft":enabled}).to_string()).unwrap();
+            let profile = Profile::at(path.clone()).unwrap();
+            assert_eq!(
+                Prefs::from_settings(Some(&profile.value)).auto_draft,
+                enabled
+            );
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
 
     #[test]
     fn shared_profile_preserves_unrelated_keys_and_refuses_stale_writes() {
