@@ -819,22 +819,29 @@ impl Host {
                 return result.map(Reply::Done);
             }
         }
-        self.refresh_catalog();
         let binding = (origin, pid);
-        if self.prefs.context
-            && !self.prefs.anonymous
-            && self.memory.observing_enabled()
-            && let Some(target) = catalog::foreground().filter(|t| (t.window, t.pid) == binding)
-        {
-            self.memory.observe(&target);
+        let fact = if quick.is_none() {
+            facts::request(exact)
+        } else {
+            None
+        };
+        // Reading the local clock never requires an app scan or foreground evidence.
+        if !matches!(fact, Some((facts::Fact::Clock | facts::Fact::Date, _))) {
+            self.refresh_catalog();
+            if self.prefs.context
+                && !self.prefs.anonymous
+                && self.memory.observing_enabled()
+                && let Some(target) = catalog::foreground().filter(|t| (t.window, t.pid) == binding)
+            {
+                self.memory.observe(&target);
+            }
         }
         if let Some(steps) = quick {
             return self.run_steps(&steps, text, binding, input, stop)?.ok_or_else(|| {
                 "I couldn’t verify the destination. Check the app and Glide's active window settings.".into()
             });
         }
-        if let Some(answer) =
-            facts::answer(exact, binding, &self.catalog, &self.prefs, &mut subject)
+        if let Some(answer) = facts::answer(fact, binding, &self.catalog, &self.prefs, &mut subject)
         {
             self.app_subject = subject;
             self.chat.clear();
@@ -1438,6 +1445,28 @@ mod tests {
             memory: Memory::default(),
             meeting: meeting::Assistant::default(),
             pending_review: None,
+        }
+    }
+
+    #[test]
+    fn date_and_time_answers_skip_app_discovery_even_with_wake_words() {
+        let mut host = catalog_host(&[]);
+        let stop = AtomicBool::new(false);
+        for (request, expected) in [
+            ("Glide, what's the date today?", ", "),
+            ("Hei Glide, hva er klokka?", "Klokka er "),
+            ("Hey, Glide: what time is it?", "It’s "),
+            ("Kan du si meg hvilken dato det er, takk?", "Det er "),
+            ("What is the date?", ", "),
+        ] {
+            host.chat = chat::Chat::awaiting_choice();
+            let result = host.submit(request.into(), 11, 22, Input::Typed, &stop);
+            assert!(
+                matches!(result, Ok(Reply::Done(text)) if text.contains(expected)),
+                "{request}"
+            );
+            assert!(host.chat.expires_in().is_none());
+            assert!(host.pending.is_none(), "{request}");
         }
     }
 

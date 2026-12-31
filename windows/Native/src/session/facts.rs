@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
 
 #[derive(Debug, PartialEq, Eq)]
-enum Fact {
+pub(super) enum Fact {
     Clock,
     Date,
     App,
@@ -13,7 +13,17 @@ enum Fact {
     FollowUp,
 }
 
-fn request(phrase: &str) -> Option<(Fact, bool)> {
+pub(super) fn request(phrase: &str) -> Option<(Fact, bool)> {
+    let phrase = crate::natural::without_wake(phrase);
+    let phrase = phrase
+        .strip_prefix("please ")
+        .or_else(|| phrase.strip_prefix("vennligst "))
+        .unwrap_or(phrase);
+    let phrase = phrase
+        .strip_suffix(" please")
+        .or_else(|| phrase.strip_suffix(" takk"))
+        .unwrap_or(phrase)
+        .trim_end_matches(',');
     // Typed text and speech can use different apostrophes in the same question.
     let normalized;
     let phrase = if phrase.contains('’') {
@@ -54,6 +64,7 @@ fn request(phrase: &str) -> Option<(Fact, bool)> {
         | "what the date is"
         | "what date is it"
         | "what is the date today"
+        | "what's the date today"
         | "what's the date"
         | "today's date" => (Fact::Date, false),
         "hva er datoen"
@@ -228,14 +239,14 @@ fn version_answer(version: Option<String>, no: bool) -> String {
 }
 
 pub(super) fn answer(
-    phrase: &str,
+    requested: Option<(Fact, bool)>,
     origin: (isize, u32),
     apps: &catalog::Catalog,
     prefs: &Prefs,
     subject: &mut Subject,
 ) -> Option<String> {
     let previous = std::mem::take(subject);
-    let (fact, no) = request(phrase)?;
+    let (fact, no) = requested?;
     if matches!(fact, Fact::FollowUp) && matches!(previous, Subject::None) {
         // Without a local antecedent, leave game and provider threads intact.
         return None;
@@ -438,11 +449,20 @@ mod tests {
         let prefs = Prefs::from_settings(Some(&json!({})));
         for phrase in ["what version is it", "hvilken versjon er det"] {
             let mut subject = Subject::Unavailable;
-            assert!(answer(phrase, (0, 0), &apps, &prefs, &mut subject).is_some());
-            assert!(answer(phrase, (0, 0), &apps, &prefs, &mut subject).is_none());
+            assert!(answer(request(phrase), (0, 0), &apps, &prefs, &mut subject).is_some());
+            assert!(answer(request(phrase), (0, 0), &apps, &prefs, &mut subject).is_none());
         }
         let mut subject = Subject::remember([1; 32], &prefs);
-        assert!(answer("open calculator", (0, 0), &apps, &prefs, &mut subject).is_none());
+        assert!(
+            answer(
+                request("open calculator"),
+                (0, 0),
+                &apps,
+                &prefs,
+                &mut subject
+            )
+            .is_none()
+        );
         assert!(matches!(subject, Subject::None));
     }
 
@@ -462,6 +482,9 @@ mod tests {
             "what time is my flight",
             "hva er klokka i tokyo",
             "ask claude what day is it",
+            "glide, what time is it in paris, please",
+            "hei glide, hva er klokka og åpne teams",
+            "glide, ikke si meg hva klokken er",
         ] {
             assert!(request(s).is_none());
         }
@@ -477,7 +500,7 @@ mod tests {
         let prefs = Prefs::from_settings(None);
         assert_eq!(
             answer(
-                "which app am i in",
+                request("which app am i in"),
                 (0, 0),
                 &catalog::Catalog::builtins(),
                 &prefs,
