@@ -153,7 +153,14 @@ impl Panel<'_> {
             return;
         }
         match event {
-            Ok(Event::Text(text)) | Err(text) => self.note(&text),
+            Ok(Event::Text(text)) => self.note(&text),
+            Err(text) => {
+                if !installing && self.page.get() == DOWNLOADS {
+                    // Progress alone never establishes the install prerequisites.
+                    self.setup.replace(setup::State::default());
+                }
+                self.note(&text);
+            }
             Ok(Event::Checked(results)) => self.checked(results),
             Ok(Event::Installed) => {
                 self.continue_install(stopping);
@@ -180,6 +187,48 @@ impl Panel<'_> {
             self.refresh();
         }
     }
+}
+
+#[test]
+fn failed_or_disconnected_checks_cannot_verify_or_offer_partial_results() {
+    use downloads::{Pack, audit::Status};
+
+    with_panel(&mut json!({}), Path::new("unused"), |ui| {
+        ui.page.set(DOWNLOADS);
+        for disconnect in [false, true] {
+            let (tx, receiver) = mpsc::channel();
+            ui.job.replace(Some(Job {
+                receiver,
+                cancel: Arc::new(AtomicBool::new(false)),
+                pack: None,
+                begin: None,
+            }));
+            tx.send(Ok(Event::Scanned(Pack::English, Status::Missing)))
+                .unwrap();
+            ui.poll();
+            assert_eq!(ui.setup.borrow().results.len(), 1);
+            if !disconnect {
+                tx.send(Err("Check stopped.".into())).unwrap();
+            }
+            drop(tx);
+            ui.poll();
+            assert!(ui.job.borrow().is_none());
+            assert_eq!(ui.text(SETUP + 1000), "Local models");
+            assert_eq!(ui.text(SETUP), "Check again");
+            assert!(!ui.status.borrow().is_empty());
+            assert!(ui.setup.borrow().results.is_empty());
+            for index in 0..downloads::packs().len() {
+                assert!(
+                    !ui.controls
+                        .borrow()
+                        .get(&(INSTALL + index))
+                        .is_some_and(|c| c.active)
+                );
+            }
+        }
+        Ok(false)
+    })
+    .unwrap();
 }
 
 #[test]
