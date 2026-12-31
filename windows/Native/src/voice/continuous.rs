@@ -108,6 +108,10 @@ impl Gate {
     pub fn stop(&self) {
         self.finish(None);
     }
+    #[cfg(test)]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.state().stopped
+    }
     pub fn pause(&self, paused: bool) {
         let mut s = self.state();
         if s.stopped {

@@ -109,6 +109,41 @@ fn voice_review(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SessionCommand {
+    Status,
+    Downloads,
+    Settings,
+    Clear,
+}
+
+fn session_command(lower: &str) -> Option<SessionCommand> {
+    // Speech recognizers add terminal punctuation. Do not strip text after a
+    // command or accept a question as a request to discard the session.
+    let phrase = lower.trim_end_matches(['.', '!', ' ']);
+    if status::matches(phrase) {
+        return Some(SessionCommand::Status);
+    }
+    match phrase {
+        "set up glide"
+        | "glide setup"
+        | "glide downloads"
+        | "sett opp glide"
+        | "glide-nedlastinger"
+        | "åpne glide-nedlastinger" => Some(SessionCommand::Downloads),
+        "settings"
+        | "glide settings"
+        | "innstillinger"
+        | "open glide settings"
+        | "åpne glide-innstillinger"
+        | "åpne glide innstillinger" => Some(SessionCommand::Settings),
+        "clear session" | "clear the session" | "tøm økten" | "tøm økt" => {
+            Some(SessionCommand::Clear)
+        }
+        _ => None,
+    }
+}
+
 enum Review {
     Navigation,
     Question(String, chat::Consent, Input),
@@ -672,9 +707,14 @@ impl Host {
                 ) || ((self.prefs.desktop_mail || self.prefs.anonymous)
                     && step.mail_view().is_some())
             })
-            && self.await_catalog(stop)?
         {
-            actions = workflow::resolve(steps, &self.catalog, &self.prefs);
+            if self.await_catalog(stop)? {
+                actions = workflow::resolve(steps, &self.catalog, &self.prefs);
+            } else if app_purpose(text) {
+                // The role fallback would otherwise wait on the same pending
+                // index a second time, doubling the scan budget.
+                return Err("I couldn’t verify the installed apps. Try the app’s name.".into());
+            }
         }
         if let Some(actions) = actions {
             self.chat.clear();
@@ -725,36 +765,20 @@ impl Host {
         }
         let mut subject = std::mem::take(&mut self.app_subject);
         let command = text.to_lowercase();
-        if status::matches(&command) {
-            return Ok(self.status());
-        }
-        let downloads = matches!(
-            command.as_str(),
-            "set up glide"
-                | "glide setup"
-                | "glide downloads"
-                | "sett opp glide"
-                | "glide-nedlastinger"
-        );
-        if downloads
-            || matches!(
-                command.as_str(),
-                "settings"
-                    | "glide settings"
-                    | "innstillinger"
-                    | "open glide settings"
-                    | "åpne glide-innstillinger"
-            )
-        {
+        if let Some(control) = session_command(&command) {
             mail::clear();
+            if control == SessionCommand::Status {
+                return Ok(self.status());
+            }
+            // Discard queued speech and any per-session spelling hints before
+            // announcing a reset. An older transcript must not run afterwards.
             if let Some(gate) = &self.speaker.gate {
                 gate.stop();
             }
-            return self.settings(stop, downloads);
-        }
-        if matches!(command.as_str(), "clear session" | "tøm økten" | "tøm økt") {
+            if control != SessionCommand::Clear {
+                return self.settings(stop, control == SessionCommand::Downloads);
+            }
             self.chat.clear();
-            mail::clear();
             self.memory.clear();
             navigation::forget_point();
             // Acknowledge deletion of the worker's decision cache before
@@ -1613,6 +1637,92 @@ mod tests {
         assert!(model.poll(later, alive, || rx).is_none());
         tx.send(true).unwrap();
         assert!(model.poll(later, alive, unexpected).is_some());
+    }
+
+    #[test]
+    fn punctuated_session_controls_stay_local_and_match_only_complete_requests() {
+        use SessionCommand::*;
+        for (request, expected) in [
+            ("clear session.", Clear),
+            ("tøm økten!", Clear),
+            ("open glide settings.", Settings),
+            ("åpne glide innstillinger.", Settings),
+            ("sett opp glide.", Downloads),
+            ("glide status!", Status),
+        ] {
+            assert_eq!(session_command(request), Some(expected));
+        }
+        for request in [
+            "clear session?",
+            "never clear session.",
+            "type clear session.",
+            "settings and exit",
+            "send to Ben: clear session.",
+        ] {
+            assert_eq!(session_command(request), None);
+        }
+    }
+
+    #[test]
+    fn spoken_session_reset_retires_the_active_listening_gate() {
+        let mut host = catalog_host(&[]);
+        for phrase in ["Clear session.", "Tøm økten!"] {
+            let gate = voice::Gate::default();
+            host.speaker.gate = Some(gate.clone());
+            assert!(!gate.is_stopped());
+            let result = host.submit(
+                phrase.to_owned(),
+                0,
+                0,
+                Input::Voice(None),
+                &AtomicBool::new(false),
+            );
+            assert!(matches!(result, Ok(Reply::Done(answer)) if answer == "Session cleared."));
+            assert!(gate.is_stopped());
+        }
+    }
+
+    #[test]
+    fn unresolved_role_request_does_not_retry_a_failed_catalog_scan() {
+        let mut host = catalog_host(&[]);
+        let (tx, rx) = mpsc::channel();
+        host.pending = Some(rx);
+        drop(tx);
+        let text = "open a program for editing diagrams";
+        let result = host.run_steps(
+            &[plan::Step::Launch(
+                "a program for editing diagrams".to_owned(),
+            )],
+            text,
+            (0, 0),
+            Input::Typed,
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(result, Err(reason) if reason.contains("installed apps")));
+        assert!(host.scan_failed);
+    }
+
+    #[test]
+    fn slow_index_keeps_its_receiver_without_a_second_role_lookup() {
+        let mut host = catalog_host(&[]);
+        let (tx, rx) = mpsc::channel();
+        host.pending = Some(rx);
+        let text = "open a program for editing diagrams";
+        let result = host.run_steps(
+            &[plan::Step::Launch(
+                "a program for editing diagrams".to_owned(),
+            )],
+            text,
+            (0, 0),
+            Input::Typed,
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(result, Err(reason) if reason.contains("installed apps")));
+        assert!(host.pending.is_some());
+        tx.send(catalog::synthetic_apps(&["Diagram Editor"]))
+            .unwrap();
+        host.refresh_catalog();
+        assert!(host.catalog.exact_installed("diagram editor"));
     }
 
     #[test]

@@ -182,36 +182,57 @@ struct Thread {
 enum Clarification {
     None,
     Choice,
+    Preference,
     YesNo,
 }
 
-fn clarification(answer: &str) -> Clarification {
-    let Some(prefix) = answer
+fn last_question(answer: &str) -> Option<String> {
+    let prefix = answer
         .trim_end_matches([' ', '\r', '\n', '”', '"', '»', '*'])
-        .strip_suffix('?')
-    else {
-        return Clarification::None;
-    };
-    let question = normalize(
+        .strip_suffix('?')?;
+    Some(normalize(
         prefix
             .rsplit(['.', '!', '?', '\n'])
             .next()
             .unwrap_or_default(),
-    );
+    ))
+}
+
+fn clarification(answer: &str) -> Clarification {
+    let Some(question) = last_question(answer) else {
+        return Clarification::None;
+    };
+    // A question mark alone must not make an offer or a permission request
+    // eligible to receive a bare "yes" from the next utterance.
+    if command(&question)
+        || re!(
+            r"\b(?:sure|certain|ready|ok(?:ay)?|all right|alright|agree|consent|allow|approve|proceed|continue|permission|",
+            r"sikker|klar|greit|enig|samtykke|tillatelse|godkjenne|fortsette)\b|",
+            r"^(?:may i|can i|shall i|should i|kan jeg|skal jeg)\b"
+        ).is_match(&question)
+    {
+        return Clarification::None;
+    }
+    let choice = re!(r"\b(?:or|eller)\b").is_match(&question);
+    if re!(r"\b(?:want|prefer|would you like|ønsker|foretrekker|vil du)\b").is_match(&question) {
+        return if choice {
+            Clarification::Preference
+        } else {
+            Clarification::None
+        };
+    }
+    if choice {
+        return Clarification::Choice;
+    }
     if re!(
         r"^(?:is (?:it|that|this|there|your|the)|are (?:you|they|those|these)|do you (?:have|see|know|mean|use)|",
         r"have you|did you|does (?:it|this|that|the)|can you (?:see|hear)|",
         r"er (?:det|du|den|dette|disse)|har du|ser du|spiller du|mener du|bruker du|kan du se)\b"
     ).is_match(&question)
-        && !command(&question)
-        && !re!(
-            r"\b(?:sure|certain|ready|ok(?:ay)?|all right|alright|want|prefer|agree|consent|allow|approve|proceed|continue|permission|",
-            r"sikker|klar|greit|ønsker|enig|samtykke|tillatelse|godkjenne|fortsette)\b"
-        ).is_match(&question)
     {
         Clarification::YesNo
     } else {
-        Clarification::Choice
+        Clarification::None
     }
 }
 
@@ -237,6 +258,33 @@ fn retained_answer(answer: &str) -> Option<Cow<'_, str>> {
 }
 
 impl Thread {
+    fn answers_choice(&self, text: &str) -> bool {
+        if !matches!(
+            self.clarification,
+            Clarification::Choice | Clarification::Preference
+        ) {
+            return false;
+        }
+        match text {
+            "both" | "begge" | "first" | "second" | "første" | "andre" => return true,
+            "classic" | "classic era" | "retail" | "english" | "norwegian" | "norsk"
+            | "engelsk" | "short" | "detailed" | "brief" | "long" | "kort" | "lang"
+            | "detaljert" => {}
+            _ => return false,
+        }
+        // Only a safe choice actually offered in the most recent question.
+        // Names or arbitrary quoted strings must never become automatic replies.
+        let Some(question) = self.turns.last().and_then(|(_, a)| last_question(a)) else {
+            return false;
+        };
+        let words: Vec<_> = question
+            .split(|ch: char| !ch.is_alphabetic())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let reply: Vec<_> = text.split_whitespace().collect();
+        words.windows(reply.len()).any(|part| part == reply)
+    }
+
     fn continues(&self, text: &str, image: bool) -> bool {
         if re!(r"^(?:new (?:topic|question)|unrelated|change of topic|nytt (?:tema|spørsmål)|bytt tema)\b").is_match(text) {
             return false;
@@ -267,25 +315,13 @@ impl Thread {
         // A short answer to a clarification is not license to relay arbitrary
         // dictated text or names. Only accept limited choices, never free text.
         !image
-            && self.clarification != Clarification::None
-            && matches!(
+            && ((matches!(
+                self.clarification,
+                Clarification::YesNo | Clarification::Choice
+            ) && matches!(
                 text,
-                "yes"
-                    | "yes please"
-                    | "ja"
-                    | "ja takk"
-                    | "ja gjerne"
-                    | "gjerne"
-                    | "both"
-                    | "begge"
-                    | "first"
-                    | "second"
-                    | "første"
-                    | "andre"
-                    | "classic"
-                    | "classic era"
-                    | "retail"
-            )
+                "yes" | "yes please" | "ja" | "ja takk" | "ja gjerne" | "gjerne"
+            )) || self.answers_choice(text))
     }
 }
 
@@ -488,8 +524,6 @@ impl History {
             }
             return;
         };
-        // 9 × (120 + 190) + 400 + 768 = 3958 UTF-16 units at most. The
-        // latest answer gets enough space for the provider's clarification.
         let previous = self.0.get_mut().take();
         let visual_topic =
             route == Route::Visual || previous.as_ref().is_some_and(|thread| thread.visual_topic);
@@ -498,11 +532,10 @@ impl History {
         if turns.len() == 10 {
             turns.remove(0);
         }
-        if let Some((question, answer)) = turns.last_mut() {
-            *question = clip(question, 120);
-            *answer = clip(answer, 190);
-        }
-        turns.push((clip(text, 400), clip(&answer, 768)));
+        // Match both transports' per-message limits. Only compact old turns
+        // once the thread actually needs the space.
+        turns.push((clip(text, 600), clip(&answer, 2048)));
+        fit_history(&mut turns);
         *self.0.get_mut() = Some(Thread {
             target: target.clone(),
             provider: provider.to_owned(),
@@ -513,6 +546,34 @@ impl History {
             turns,
         });
     }
+}
+
+fn fit_history(turns: &mut [(String, String)]) {
+    let units = |(q, a): &(String, String)| q.encode_utf16().count() + a.encode_utf16().count();
+    let mut excess = turns.iter().map(units).sum::<usize>().saturating_sub(4000);
+    for (question, answer) in turns {
+        if excess == 0 {
+            break;
+        }
+        let q = question.encode_utf16().count();
+        let a = answer.encode_utf16().count();
+        // Keep the latest pair intact even with nine older turns.
+        // 9 × 144 + 600 + 2,048 = 3,944 UTF-16 units.
+        let budget = (q + a).saturating_sub(excess).max(144);
+        if q + a <= budget {
+            continue;
+        }
+        let question_budget = (budget / 3).max(budget.saturating_sub(a));
+        if q > question_budget {
+            *question = clip(question, question_budget);
+        }
+        let answer_budget = budget - question.encode_utf16().count();
+        if a > answer_budget {
+            *answer = clip(answer, answer_budget);
+        }
+        excess = excess.saturating_sub(q + a - budget);
+    }
+    debug_assert_eq!(excess, 0);
 }
 
 // Preserve both ends, including a possible question at the end of an answer.
@@ -1011,6 +1072,44 @@ mod tests {
     }
 
     #[test]
+    fn short_choices_must_match_the_last_question_and_keep_the_original_language() {
+        let game = target("Wow");
+        let mut h = History::default();
+        for (prompt, reply) in [
+            ("English or Norwegian?", "Norwegian"),
+            ("Foretrekker du norsk eller engelsk?", "Norsk."),
+            (
+                "Would you like a short or detailed explanation?",
+                "Detailed",
+            ),
+            ("Vil du ha kort eller detaljert?", "Kort!"),
+            ("Retail eller Classic Era?", "Classic Era"),
+        ] {
+            h.clear();
+            h.remember(FIRST, prompt, &game, MODEL, true);
+            let messages = h.messages(reply, &game, MODEL, true, false);
+            assert_eq!(messages.len(), 4, "{prompt}");
+            assert_eq!(messages[2]["content"], prompt);
+            assert_eq!(messages[3]["content"], reply);
+            assert!(h.messages(reply, &game, MODEL, true, true).is_empty());
+            h.remember(reply, "Here is a summary.", &game, MODEL, false);
+            assert_eq!(h.route(reply, &game, MODEL, true), Route::Review);
+        }
+        for (prompt, reply) in [
+            ("English or Norwegian?", "Classic"),
+            ("Alex or Kari?", "Kari"),
+            ("English or Norwegian?", "English and send it"),
+            ("Do you prefer English or Norwegian?", "Yes"),
+            ("Classic or retail?", "Classic Era"),
+            ("Which language?", "Norwegian"),
+        ] {
+            h.clear();
+            h.remember(FIRST, prompt, &game, MODEL, true);
+            assert_eq!(h.route(reply, &game, MODEL, true), Route::Review, "{reply}");
+        }
+    }
+
+    #[test]
     fn negative_answers_need_a_current_informational_question() {
         let game = target("Wow");
         let mut h = History::default();
@@ -1039,6 +1138,8 @@ mod tests {
         for prompt in [
             "Which edition?",
             "Should I continue?",
+            "Should I proceed?",
+            "Vil du at jeg skal fortsette?",
             "Do you want me to share it?",
             "Are you sure you want to proceed?",
             "Er du sikker på at jeg kan fortsette?",
@@ -1048,6 +1149,8 @@ mod tests {
             h.remember(FIRST, prompt, &game, MODEL, true);
             assert_eq!(h.route("No", &game, MODEL, true), Route::Review);
             assert_eq!(h.route("Nei", &game, MODEL, true), Route::Review);
+            assert_eq!(h.route("Yes", &game, MODEL, true), Route::Review);
+            assert_eq!(h.route("Ja gjerne", &game, MODEL, true), Route::Review);
         }
         h.remember(FIRST, "Is it Classic?", &game, MODEL, true);
         assert_eq!(h.route("No", &game, MODEL, false), Route::Review);
@@ -1095,6 +1198,24 @@ mod tests {
     }
 
     #[test]
+    fn a_short_thread_keeps_the_middle_of_the_answer_within_the_transport_budget() {
+        let game = target("Wow");
+        let mut h = History::default();
+        let question = format!("Explain {}the map.", "these clues ".repeat(42));
+        let answer = format!(
+            "{}Take the eastern tunnel. {}",
+            "Follow the path. ".repeat(45),
+            "Keep going. ".repeat(70)
+        );
+        h.remember(&question, &answer, &game, MODEL, false);
+        h.remember("Why?", "That is the shortest path.", &game, MODEL, false);
+        let messages = h.messages("Tell me more", &game, MODEL, true, false);
+        assert_eq!(messages.len(), 6);
+        assert_eq!(messages[1]["content"], question);
+        assert_eq!(messages[2]["content"], answer.trim());
+    }
+
+    #[test]
     fn ten_turns_fit_worker_utf16_budget_without_splitting_characters() {
         let game = target("Wow");
         let mut h = History::default();
@@ -1122,6 +1243,8 @@ mod tests {
                     .unwrap()
                     .starts_with(&format!("Part {turn}."))
             );
+            assert!(pair[0]["content"].as_str().unwrap().encode_utf16().count() <= 600);
+            assert!(pair[1]["content"].as_str().unwrap().encode_utf16().count() <= 2048);
             for part in pair {
                 let content = part["content"].as_str().unwrap();
                 assert!(content.ends_with(&format!("End {turn}.")));
