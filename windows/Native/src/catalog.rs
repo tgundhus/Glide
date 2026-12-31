@@ -77,6 +77,9 @@ impl App {
 pub struct Catalog {
     apps: HashMap<String, Entry>,
     duplicates: HashSet<String>,
+    // A Start label remains evidence of app intent even if its shortcut
+    // cannot be read or approved for launch. Never store its target here.
+    unavailable: HashSet<String>,
     favorites: HashMap<String, App>,
     duplicate_favorites: HashSet<String>,
     roles: HashMap<&'static str, App>,
@@ -117,11 +120,12 @@ pub(crate) fn fixed_drive(path: &str) -> bool {
     unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
 }
 
-fn scan() -> Option<(Vec<Entry>, HashSet<String>)> {
+pub fn load() -> Option<Catalog> {
     let _apartment = Apartment::enter()?;
     let items = start_items().ok()?;
     let mut seen = HashSet::new();
     let mut duplicates = HashSet::new();
+    let mut unavailable = HashSet::new();
     let mut entries = Vec::new();
     while let Some(item) = next_item(&items).ok()? {
         // A duplicate is ambiguous even if one of its targets cannot be read.
@@ -138,18 +142,13 @@ fn scan() -> Option<(Vec<Entry>, HashSet<String>)> {
             && (!entry.package.is_empty() || fixed_drive(&entry.target))
         {
             entries.push(entry);
+        } else {
+            unavailable.insert(name);
         }
     }
-    Some((entries, duplicates))
-}
-
-pub fn load() -> Option<Catalog> {
-    let (entries, duplicates) = scan()?;
-    Some(Catalog::index_snapshot(
-        entries,
-        duplicates,
-        roles::default_handler,
-    ))
+    let mut catalog = Catalog::index_snapshot(entries, duplicates, roles::default_handler);
+    catalog.unavailable.extend(unavailable);
+    Some(catalog)
 }
 
 pub fn favorite(path: &str) -> Result<Value, String> {
@@ -219,12 +218,21 @@ impl Catalog {
                 duplicates.insert(key);
             }
         }
+        let mut unavailable = HashSet::new();
         apps.retain(|key, entry| {
-            !duplicates.contains(key) && entry.allowed() && expected_image(key, entry)
+            if duplicates.contains(key) {
+                return false;
+            }
+            if entry.allowed() && expected_image(key, entry) {
+                return true;
+            }
+            unavailable.insert(key.clone());
+            false
         });
         let mut result = Self {
             apps,
             duplicates,
+            unavailable,
             favorites: HashMap::new(),
             duplicate_favorites: HashSet::new(),
             roles: HashMap::new(),
@@ -363,17 +371,10 @@ impl Catalog {
                 let suffix = &name[i+1..];
                 roles::named(suffix).is_none()
                     && (roles::known_app(alias(suffix))
-                        || self.duplicates.contains(suffix)
-                        || self.duplicate_favorites.contains(suffix)
-                        || self.apps.contains_key(suffix)
-                        || self.favorites.contains_key(suffix))
+                        || self.direct_name(suffix))
             })
             && ![name, alias(name)].iter().any(|&key| {
-                self.duplicates.contains(key)
-                    || self.duplicate_favorites.contains(key)
-                    || self.apps.contains_key(key)
-                    || self.favorites.contains_key(key)
-                    || roles::known_app(key)
+                self.direct_name(key) || roles::known_app(key)
             })
     }
 
@@ -443,11 +444,15 @@ impl Catalog {
     }
 
     pub(crate) fn has_direct_name(&self, name: &str) -> bool {
-        let key = name.to_lowercase();
-        self.duplicates.contains(&key)
-            || self.duplicate_favorites.contains(&key)
-            || self.apps.contains_key(&key)
-            || self.favorites.contains_key(&key)
+        self.direct_name(&name.to_lowercase())
+    }
+
+    fn direct_name(&self, key: &str) -> bool {
+        self.unavailable.contains(key)
+            || self.duplicates.contains(key)
+            || self.duplicate_favorites.contains(key)
+            || self.apps.contains_key(key)
+            || self.favorites.contains_key(key)
     }
 
     // Only installed entries are re-enumerated by the executor before launch.

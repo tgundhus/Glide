@@ -1,6 +1,6 @@
 use super::{Apartment, App, Catalog, OUTLOOK, Source, TEAMS};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use windows::Win32::{
     Foundation::{HANDLE, HWND, LPARAM, PROPERTYKEY},
     Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
@@ -274,12 +274,13 @@ impl App {
 // and their exact image/app IDs. Duplicate targets never become hints.
 #[derive(Default)]
 pub(crate) struct MemoryIndex {
-    entries: std::collections::HashMap<String, Option<String>>,
+    entries: std::collections::HashMap<String, Option<Arc<str>>>,
+    labels: std::collections::HashSet<Arc<str>>,
 }
 
 impl MemoryIndex {
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.entries.values().flatten().any(|label| label == name)
+        self.labels.contains(name)
     }
 
     pub(crate) fn restricted(name: &str) -> bool {
@@ -313,7 +314,7 @@ impl MemoryIndex {
             _ => return None,
         };
         let label = self.entries.get(&key)?.as_ref()?;
-        (foreground().as_ref() == Some(target)).then(|| label.clone())
+        (foreground().as_ref() == Some(target)).then(|| label.to_string())
     }
 }
 
@@ -330,8 +331,13 @@ impl Catalog {
                 .entries
                 .entry(key)
                 .and_modify(|name| *name = None)
-                .or_insert_with(|| Some(app.name.clone()));
+                .or_insert_with(|| Some(Arc::from(app.name.as_str())));
         }
+        // Build once after rejecting shared targets. The speech decoder
+        // checks up to 128 history entries during each utterance.
+        index
+            .labels
+            .extend(index.entries.values().flatten().cloned());
         index
     }
 

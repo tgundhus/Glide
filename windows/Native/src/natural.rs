@@ -271,7 +271,9 @@ fn alias(phrase: &str) -> Option<String> {
         r"(?: what(?:['’]s| is) (?:going on|happening|new|up))?(?: at| on| over at)?|hop over to|se på|sjekk ut|ta meg til) ",
         r"([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24})$"
     ).captures(phrase) {
-        return Some(format!("Open {}",&m[1]));
+        // Keep explicit web intent even if the Start catalog has a
+        // same-named product (for example, “Visit paint.net”).
+        return Some(format!("Visit {}",&m[1]));
     }
     if let Some(m)=re!(
         r"^(?:get back to|take me back to|back to|bring forward|hent frem|ta fram|tilbake til) (.+)$|",
@@ -453,6 +455,33 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_request_never_becomes_an_installed_app_during_normalization() {
+        use crate::workflow::{Action, compile};
+        let apps = crate::catalog::synthetic_apps(&["Paint.NET"]);
+        let prefs = crate::Prefs::from_settings(None);
+        for request in [
+            "Visit paint.net",
+            "Please browse Paint.NET.",
+            "Besøk paint.net",
+            "Åpne paint punktum net i nettleseren",
+            "Open https://paint.net",
+        ] {
+            assert!(
+                matches!(compile(&normalize(request), &apps, &prefs).as_deref(),
+                    Some([Action::Site(url)]) if url == "https://paint.net/"),
+                "{request}"
+            );
+        }
+        for request in ["Open paint.net", "Hent opp paint punktum net"] {
+            assert!(
+                matches!(compile(&normalize(request), &apps, &prefs).as_deref(),
+                    Some([Action::App(app, None)]) if app.name == "Paint.NET"),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
     fn natural_aliases_keep_routing_local() {
         for (spoken, canonical) in [
             ("And find my calendar.", "find my calendar"),
@@ -464,7 +493,7 @@ mod tests {
             ("Jeg vil lese nyheter, åpne vg.no.", "åpne vg.no"),
             (
                 "Let's see what's going on at github.com.",
-                "Open github.com",
+                "Visit github.com",
             ),
             (
                 "Show me what's on my schedule for tomorrow.",

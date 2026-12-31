@@ -403,6 +403,50 @@ fn dictation_stays_one_literal_line() {
 }
 
 #[test]
+fn dictated_dotted_products_obey_the_same_app_scope_as_typed_names() {
+    for phrase in [
+        "Launch Battle dot net",
+        "Start Battle punktum net",
+        "Fire up Battle.net",
+        "Open Battle dot net app",
+        "Åpne Battle punktum net-appen",
+    ] {
+        assert_eq!(
+            super::parse_with_catalog(phrase, |_| panic!("explicit app request")),
+            Some(vec![Launch("Battle.net".into())]),
+            "{phrase}"
+        );
+    }
+    for phrase in [
+        "Open paint dot net",
+        "Bring up paint.net",
+        "Pull up paint dot net",
+        "Hent opp paint.net",
+        "Åpne paint punktum net.",
+    ] {
+        let present = super::parse_with_catalog(phrase, |name| name == "paint.net");
+        assert_eq!(present, Some(vec![Launch("paint.net".into())]), "{phrase}");
+        assert_eq!(
+            parse(phrase),
+            Some(vec![Website("https://paint.net/".into())]),
+            "{phrase}"
+        );
+    }
+    for phrase in [
+        "Visit paint dot net",
+        "Open paint dot net in my browser",
+        "Åpne paint punktum net i nettleseren",
+        "Open https://paint.net",
+    ] {
+        assert_eq!(
+            super::parse_with_catalog(phrase, |_| panic!("explicit web request")),
+            Some(vec![Website("https://paint.net/".into())]),
+            "{phrase}"
+        );
+    }
+}
+
+#[test]
 fn websites_retain_path_case_and_validate_the_authority() {
     for text in [
         "open vg.no in my browser",

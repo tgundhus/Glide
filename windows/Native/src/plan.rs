@@ -476,6 +476,15 @@ fn view(phrase: &str, continuation: bool) -> Option<Step> {
     })
 }
 
+// Use the same interpretation of dictated dots when checking an app label
+// and a URL. An explicit launch must never become a web visit by spelling it.
+fn spoken_dots(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(' ') {
+        return text.into();
+    }
+    re!(r" (?:dot|punktum) ").replace_all(text, ".")
+}
+
 // Match the helper's accepted ASCII URL grammar. Preserve path/query case and
 // require a real host, even when speech omitted the scheme or said "dot".
 fn website(address: &str) -> Option<String> {
@@ -483,7 +492,7 @@ fn website(address: &str) -> Option<String> {
         address,
         re!(r" (?:in (?:(?:my|the) )?(?:default )?browser|i (?:standard)?nettleseren(?: min)?)$"),
     );
-    let spoken = re!(r" (?:dot|punktum) ").replace_all(address, ".");
+    let spoken = spoken_dots(address);
     let (scheme, rest) = spoken
         .split_once("://")
         .unwrap_or(("https", spoken.as_ref()));
@@ -780,13 +789,18 @@ fn clause(
     }
     let open = opening(text);
     if let Some(value) = open
-        && re!(r"^(?:open|launch|start|åpne|opne) ").is_match(text)
-        && let label = without_suffix(value, re!(r"(?: (?:app|application|program)|-appen)$"))
-        && re!(r"^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+$").is_match(label)
+        && re!(r"^(?:open|launch|start|fire up|pull up|bring up|åpne|opne|hent opp) ")
+            .is_match(text)
     {
+        let bare = without_suffix(value, re!(r"(?: (?:app|application|program)|-appen)$"));
+        let label = spoken_dots(bare);
         // Explicit URLs, browser phrases and tab lists never use this path.
-        if value != label || re!(r"^(?:launch|start) ").is_match(text) || installed(label) {
-            return Some(Step::Launch(label.into()));
+        if re!(r"^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+$").is_match(&label)
+            && (value != bare
+                || re!(r"^(?:launch|start|fire up) ").is_match(text)
+                || installed(&label))
+        {
+            return Some(Step::Launch(label.into_owned()));
         }
     }
     let site = open.or_else(|| {

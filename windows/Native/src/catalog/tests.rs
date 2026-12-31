@@ -95,6 +95,59 @@ fn dotted_product_names_respect_explicit_web_intent_and_ambiguity() {
 }
 
 #[test]
+fn unavailable_start_labels_never_become_web_navigation_or_model_guesses() {
+    use crate::workflow::{Action, compile};
+    let blocked = |label| {
+        let mut entry = desktop(label, r"C:\Apps\editor.exe");
+        entry.arguments = "--open-profile".into();
+        entry
+    };
+    let mut catalog = Catalog::index(vec![blocked("Paint.NET"), blocked("Draftpad")], |_| None);
+    // A label obtained before the shell failed to read the remaining metadata.
+    catalog.unavailable.insert("missing.app".into());
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    assert_eq!(catalog.indexed_count(), 0);
+    for text in ["Open paint.net", "Åpne PAINT.NET", "Open missing.app"] {
+        assert!(compile(text, &catalog, &prefs).is_none(), "{text}");
+    }
+    for text in ["Visit paint.net", "Open https://paint.net", "Open vg.no"] {
+        assert!(
+            matches!(
+                compile(text, &catalog, &prefs).as_deref(),
+                Some([Action::Site(_)])
+            ),
+            "{text}"
+        );
+    }
+    assert!(!catalog.may_rank_role("Open the Draftpad app"));
+    assert!(!catalog.may_rank_role("Open a program for writing in Draftpad"));
+    catalog.replace_apps(Catalog::builtins());
+    assert!(!catalog.has_direct_name("Paint.NET"));
+}
+
+#[test]
+fn memory_labels_require_unique_desktop_targets_and_package_ids() {
+    let catalog = Catalog::index(
+        vec![
+            desktop("Unique", r"C:\Apps\one.exe"),
+            desktop("Shared", r"C:\Apps\shared.exe"),
+            desktop("Other", r"C:\APPS\SHARED.EXE"),
+            package("Teams", TEAMS),
+            package("Teams Two", TEAMS),
+            package("Outlook", OUTLOOK),
+        ],
+        |_| None,
+    );
+    let index = catalog.memory_index();
+    for label in ["Unique", "Outlook"] {
+        assert!(index.contains(label), "{label}");
+    }
+    for label in ["Shared", "Other", "Teams", "Teams Two", "Missing", "unique"] {
+        assert!(!index.contains(label), "{label}");
+    }
+}
+
+#[test]
 fn chat_verification_uses_the_installed_identity() {
     let catalog = Catalog::index(
         vec![
