@@ -96,7 +96,7 @@ Windows source paths below are relative to `windows/` except for the Worker.
 | `Native/src/screen.rs`, `navigation.rs`, `planning.rs` | ~810, ~550, ~200 | Live controls, local navigation and reviewed proposals |
 | `Native/src/voice.rs`, `voice/{continuous,hints}.rs`, `veya.rs`, `executor.rs` | ~1,130, ~970, ~200, ~750, ~530 | Speech recognition and segmentation, local vocabulary, language-aware model requests and helper transport |
 | `Native/src/settings_ui.rs`, `settings_ui/paint.rs`, `profile.rs` | ~660, ~310, ~210 | Quick settings, rendering and profile writes |
-| `Native/src/advanced.rs`, `advanced/{widgets,providers,apps,jobs}.rs` | ~880, ~590, ~540, ~350, ~190 | Full native settings, masked tokens, shortcuts, approved apps and asynchronous jobs |
+| `Native/src/advanced.rs`, `advanced/{widgets,providers,apps,jobs}.rs` | ~880, ~590, ~650, ~350, ~270 | Full native settings, masked tokens, shortcuts, approved apps and asynchronous jobs |
 | `Native/src/aliases.rs`, `advanced/vocabulary.rs` | ~470, ~290 | Strict reviewed JSON imports, encrypted spelling hints and staged Apps edits. Hints never authorize a target |
 | `Native/src/downloads.rs`, `memory.rs` | ~610, ~490 | Verified pack installation and opt-in local activity history |
 | `Native/src/mail.rs`, `mail/{browser,compose,navigation}.rs` | ~370, ~480, ~340, ~550 | Account and browser evidence, pending mail drafts and calendar routing |
