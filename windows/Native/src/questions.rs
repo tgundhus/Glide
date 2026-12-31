@@ -181,6 +181,7 @@ struct Thread {
 #[derive(PartialEq, Eq)]
 enum Clarification {
     None,
+    Omitted,
     Choice,
     Preference,
     YesNo,
@@ -257,6 +258,24 @@ fn retained_answer(answer: &str) -> Option<Cow<'_, str>> {
     (text.contains(char::is_alphanumeric) && !private(&normalize(&text))).then_some(text)
 }
 
+// Language-only replies refer to the last answer. Keep this vocabulary
+// closed so neither an unrelated name nor an added action becomes a turn.
+pub(crate) fn requested_language(text: &str) -> Option<crate::synth::Language> {
+    language_choice(phrase(&normalize(text)))
+}
+
+fn language_choice(words: &str) -> Option<crate::synth::Language> {
+    use crate::synth::Language;
+    let request = re!(r"^(?:in (english|norwegian)(?:,? please)?|på (norsk|engelsk)(?:,? takk)?)$")
+        .captures(words)?;
+    let language = request.get(1).or_else(|| request.get(2))?.as_str();
+    Some(if matches!(language, "norsk" | "norwegian") {
+        Language::Norwegian
+    } else {
+        Language::English
+    })
+}
+
 impl Thread {
     fn answers_choice(&self, text: &str) -> bool {
         if !matches!(
@@ -321,7 +340,9 @@ impl Thread {
             ) && matches!(
                 text,
                 "yes" | "yes please" | "ja" | "ja takk" | "ja gjerne" | "gjerne"
-            )) || self.answers_choice(text))
+            )) || self.answers_choice(text)
+                || (self.clarification != Clarification::Omitted
+                    && language_choice(text).is_some()))
     }
 }
 
@@ -520,7 +541,7 @@ impl History {
             // An omitted exchange cannot authorize a reply to an older
             // clarification or extend the lifetime of earlier turns.
             if let Some(thread) = self.0.get_mut() {
-                thread.clarification = Clarification::None;
+                thread.clarification = Clarification::Omitted;
             }
             return;
         };
@@ -1069,6 +1090,40 @@ mod tests {
             false,
         );
         assert_eq!(h.messages("Why?", &game, MODEL, true, false).len(), 2);
+    }
+
+    #[test]
+    fn a_language_followup_requires_a_live_thread_and_only_replays_text() {
+        let mut h = History::default();
+        let game = target("Wow");
+        for request in [
+            "På norsk, takk.",
+            "Glide, på    engelsk!",
+            "In Norwegian please",
+            "På engelsk!",
+            "In English?",
+        ] {
+            assert_eq!(h.route(request, &game, MODEL, true), Route::Review);
+            h.remember(FIRST, "This is a game.", &game, MODEL, true);
+            assert_eq!(h.route(request, &game, MODEL, true), Route::Text);
+            let messages = h.messages(request, &game, MODEL, true, false);
+            assert_eq!(messages.len(), 4);
+            assert_eq!(messages[1]["content"], FIRST);
+            assert_eq!(messages[3]["content"], request);
+            assert!(h.messages(request, &game, MODEL, true, true).is_empty());
+            for other in [
+                "På norsk til Johan",
+                "In English and send it",
+                "In French to Alex",
+            ] {
+                assert_eq!(h.route(other, &game, MODEL, true), Route::Review);
+            }
+            h.remember("Why?", "https://example.org", &game, MODEL, false);
+            assert_eq!(h.route(request, &game, MODEL, true), Route::Review);
+            h.remember("Why?", "This explains the game.", &game, MODEL, false);
+            assert_eq!(h.route(request, &game, MODEL, true), Route::Text);
+            assert_eq!(h.route(request, &game, MODEL, false), Route::Review);
+        }
     }
 
     #[test]

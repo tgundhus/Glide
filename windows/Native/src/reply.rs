@@ -128,6 +128,7 @@ fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
 // transcript outranks a conflicting language guess on a short recording.
 fn reply_language(question: &str, answer: &str, detected: Option<Language>) -> Option<Language> {
     language(answer, None)
+        .or_else(|| crate::questions::requested_language(question))
         .or_else(|| spoken_locale(question, None))
         .or_else(|| language(question, detected))
 }
@@ -697,6 +698,19 @@ mod tests {
         assert_eq!(
             reply_language("Hva betyr det?", "The answer is yes.", None),
             Some(English)
+        );
+    }
+
+    #[test]
+    fn explicit_language_followups_set_the_voice_for_ambiguous_answers() {
+        use Language::*;
+        assert_eq!(
+            reply_language("Glide, på   engelsk, takk.", "2026", Some(Norwegian)),
+            Some(English)
+        );
+        assert_eq!(
+            reply_language("In Norwegian please", "2026", Some(English)),
+            Some(Norwegian)
         );
     }
 
