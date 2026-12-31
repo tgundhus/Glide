@@ -19,7 +19,10 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
+        System::{
+            LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64,
+            Threading::GetCurrentProcessId,
+        },
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::{PCWSTR, w},
@@ -124,6 +127,8 @@ struct Panel {
     tx: Sender<Request>,
     rx: Receiver<Reply>,
     busy: Cell<bool>,
+    stop_release: Cell<Option<u32>>,
+    presented: Cell<Option<u64>>,
     review: Cell<Option<Instant>>,
     voice_draft: RefCell<Option<draft::Transcript>>,
     escape: Cell<bool>,
@@ -147,21 +152,9 @@ struct Panel {
 
 impl Panel {
     fn register(&self, prefs: &Prefs) {
-        self.type_key.replace(shortcut::register(
-            self.hwnd,
-            KEY_TYPE,
-            &[&prefs.type_shortcut, "Ctrl + Space", "Ctrl + Alt + G"],
-        ));
-        let voice = shortcut::register(
-            self.hwnd,
-            KEY_VOICE,
-            &[
-                &prefs.voice_shortcut,
-                "Ctrl + Shift + Space",
-                "Ctrl + Alt + Space",
-                "Ctrl + Shift + G",
-            ],
-        );
+        let (bar, voice) =
+            shortcut::register(self.hwnd, &prefs.type_shortcut, &prefs.voice_shortcut);
+        self.type_key.replace(bar);
         self.voice_key
             .set(voice.as_deref().and_then(shortcut::parse));
         self.voice_label.replace(voice);
@@ -350,6 +343,7 @@ impl Panel {
     }
 
     fn dismiss(&self) {
+        self.presented.set(None);
         self.voice_draft.take();
         self.clear_review();
         self.reset_mic();
@@ -396,6 +390,7 @@ impl Panel {
         if self.busy.get() || self.suspended.get() {
             return;
         }
+        self.presented.set(None);
         self.clear_review();
         self.hide();
         let settings = matches!(request, Request::Settings | Request::Setup);
@@ -511,12 +506,14 @@ impl Panel {
                     self.layout_input(true);
                 }
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.presented.set(Some(GetTickCount64()));
             }
         } else if let draft @ (Reply::Suggest(_) | Reply::VoiceReview(..)) = reply {
             self.stage_draft(draft);
             // SAFETY: a suggestion cannot interrupt the user's current typing.
             unsafe {
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.presented.set(Some(GetTickCount64()));
             }
         } else if let Reply::Done(text) | Reply::Status(text) = reply {
             self.voice_answer.take();
@@ -553,7 +550,7 @@ impl Panel {
     fn command(&self, id: usize) {
         match id {
             MIC => self.voice(false),
-            RUN if self.busy.get() => self.dismiss(),
+            RUN if self.stop_release.take().is_some() || self.busy.get() => self.dismiss(),
             RUN if self.review.get().is_some() => {
                 // A button click can beat WM_TIMER after sleep or a queued drag.
                 if !self.expire_review(Instant::now()) {
@@ -571,6 +568,37 @@ impl Panel {
     }
 
     fn key(&self, msg: &MSG) -> bool {
+        // Windows dispatches posted responses ahead of queued input. A
+        // press still waiting in the queue cannot approve a newer result.
+        let stale = || {
+            self.presented.get().is_some_and(|shown| {
+                // SAFETY: MSG.time uses the low 32 bits of the uptime clock.
+                let now = unsafe { GetTickCount64() };
+                u64::from((now as u32).wrapping_sub(msg.time)) >= now.saturating_sub(shown)
+            })
+        };
+        if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN as usize && stale() {
+            return true;
+        }
+        // The native button reports BN_CLICKED on release. A response can
+        // turn Stop into Continue or Run while the user is pressing it.
+        // Never treat that gesture as approval of the newly arrived result.
+        if msg.hwnd == self.buttons[1] {
+            match msg.message {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                    self.stop_release
+                        .set((self.busy.get() || stale()).then_some(WM_LBUTTONUP));
+                }
+                WM_KEYDOWN if msg.lParam & (1 << 30) == 0 => match msg.wParam as u16 {
+                    VK_SPACE => self
+                        .stop_release
+                        .set((self.busy.get() || stale()).then_some(WM_KEYUP)),
+                    VK_RETURN => self.stop_release.set(None),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
         if msg.message != WM_KEYDOWN {
             return false;
         }
@@ -612,6 +640,13 @@ impl Panel {
                     _ => {
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
+                        // A drag outside the button or a focus change can
+                        // release a press without a click notification.
+                        if self.stop_release.get() == Some(msg.message)
+                            && (msg.message != WM_KEYUP || msg.wParam == VK_SPACE as usize)
+                        {
+                            self.stop_release.set(None);
+                        }
                     }
                 }
             }
@@ -848,6 +883,8 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
             tx,
             rx,
             busy: Cell::new(false),
+            stop_release: Cell::new(None),
+            presented: Cell::new(None),
             review: Cell::new(None),
             voice_draft: RefCell::default(),
             escape: Cell::new(false),
@@ -990,6 +1027,53 @@ fn check_hidden_reviews(panel: &Panel) {
         }
     };
     let now = Instant::now();
+    panel.stage_draft(Reply::Suggest("Open Calendar".into()));
+    // SAFETY: simulate a key queued one tick before the draft appeared.
+    let shown = unsafe { GetTickCount64() };
+    panel.presented.set(Some(shown));
+    let mut key = MSG {
+        hwnd: panel.edit,
+        message: WM_KEYDOWN,
+        wParam: VK_RETURN as usize,
+        time: (shown as u32).wrapping_sub(1),
+        ..Default::default()
+    };
+    assert!(panel.key(&key));
+    assert!(!panel.busy.get());
+    key.hwnd = panel.buttons[1];
+    key.message = WM_LBUTTONDOWN;
+    assert!(!panel.key(&key));
+    assert_eq!(panel.stop_release.get(), Some(WM_LBUTTONUP));
+    panel.command(RUN);
+    closed();
+    for keyboard in [false, true] {
+        panel.busy.set(true);
+        assert!(!panel.key(&MSG {
+            hwnd: panel.buttons[1],
+            message: if keyboard { WM_KEYDOWN } else { WM_LBUTTONDOWN },
+            wParam: if keyboard { VK_SPACE as usize } else { 0 },
+            ..Default::default()
+        }));
+        // A worker completion replaces Stop before the native button sends
+        // its release notification. A held Space may auto-repeat meanwhile.
+        panel.busy.set(false);
+        if keyboard {
+            panel.stage_draft(Reply::Suggest("Open Calendar".into()));
+            assert!(!panel.key(&MSG {
+                hwnd: panel.buttons[1],
+                message: WM_KEYDOWN,
+                wParam: VK_SPACE as usize,
+                lParam: 1 << 30,
+                ..Default::default()
+            }));
+        } else {
+            arm(now + Duration::from_secs(60));
+        }
+        assert!(panel.stop_release.get().is_some());
+        panel.command(RUN);
+        assert!(panel.stop_release.get().is_none());
+        closed();
+    }
     arm(now);
     panel.command(RUN);
     closed();
@@ -1037,7 +1121,7 @@ fn hidden_controls_cancel_stale_reviews_and_can_be_released_twice() {
             Ok(Request::Submit { text, .. }) if text == "Typed next"
         ));
         assert!(matches!(requests.try_recv(), Ok(Request::StopReply)));
-        for _ in 0..4 {
+        for _ in 0..7 {
             assert!(matches!(requests.try_recv(), Ok(Request::StopReply)));
         }
         assert!(requests.try_recv().is_err());
