@@ -558,6 +558,111 @@ fn spoken_surnames_and_service_suffixes_cannot_target_a_shorter_chat() {
 }
 
 #[test]
+fn a_lone_spoken_surname_cannot_be_sent_to_a_shorter_contact() {
+    for text in [
+        "Send a Teams message to Johan Moen How",
+        "Send a Teams message to Johan  Moen How.",
+        "Send en Teams-melding til Johan Moen Hei",
+        "Send til Johan Moen Hei!",
+    ] {
+        assert!(matches(text), "{text}");
+        let (result, actions) = simulate_teams(text, false);
+        assert!(result.is_err() && actions.is_empty(), "{text}");
+        assert!(intent::suggest(text, Some(Channel::Teams), |_| panic!()).is_none());
+    }
+    for (text, body) in [
+        (
+            "Send a Teams message to Johan Moen How are you?",
+            "How are you?",
+        ),
+        (
+            "Send en Teams-melding til Johan Moen Hvordan går det?",
+            "Hvordan går det?",
+        ),
+        ("Send a Teams message to Johan Moen, Hi", "Hi"),
+        ("Send til Johan Moen på Teams Hei!", "Hei!"),
+        ("Send til Johan Moen: Hei", "Hei"),
+    ] {
+        let (result, actions) = simulate_teams(text, false);
+        assert!(result.is_ok(), "{text}");
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[1]["teams_send"]["body"], body);
+    }
+}
+
+#[test]
+fn a_second_greeting_cannot_detach_the_last_word_of_a_recipient() {
+    for text in [
+        "Send a Teams message to Johan Moen How, Hello",
+        "Send a Teams message to Johan Moen How, meet me outside",
+        "Send a Teams message to Johan Moen How,Hello",
+        "Send en Teams-melding til Johan Moen Hei, ses i kveld",
+        "Send til Johan Moen Hei … vi ses",
+        "Send en Teams-melding til Johan Moen Hei, hvordan går det?",
+        "Send to Johan Moen How Hello",
+        "Send til Johan Moen Hei hvordan går det?",
+    ] {
+        let (result, actions) = simulate_teams(text, false);
+        assert!(result.is_err() && actions.is_empty(), "{text}");
+        assert!(intent::suggest(text, Some(Channel::Teams), |_| panic!()).is_none());
+    }
+    for (text, body) in [
+        (
+            "Send a Teams message to Johan Moen, Hi, how are you?",
+            "Hi, how are you?",
+        ),
+        (
+            "Send til Johan Moen på Teams Hei, hvordan går det?",
+            "Hei, hvordan går det?",
+        ),
+        (
+            "Send til Johan Moen: Hei, hvordan går det?",
+            "Hei, hvordan går det?",
+        ),
+        ("Send til Johan Moen Hva kan du gjøre?", "Hva kan du gjøre?"),
+    ] {
+        let (result, actions) = simulate_teams(text, false);
+        assert!(result.is_ok(), "{text}");
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[1]["teams_send"]["body"], body);
+    }
+}
+
+#[test]
+fn later_recipient_instructions_cannot_be_delivered_to_the_first_contact() {
+    for body in [
+        "Hi, also to Alex Smith",
+        "Hi, actually, to Alex Smith",
+        "Hi, cc Alex Smith",
+        "Hi. Copy Alex Smith as well.",
+        "Hi. Also: to Alex Smith",
+        "Hi. Actually. To Alex Smith",
+        "Hei. Også. Til Kari Nordmann",
+        "Hi, to Alex Smith as well.",
+        "Hi, also on Slack please",
+        "Hei, også til Kari Nordmann",
+        "Hei, egentlig til Kari Nordmann",
+        "Hei, kopi til Kari Nordmann",
+        "Hei. Også: til Kari Nordmann",
+        "Hei. Kopier Kari Nordmann også.",
+        "Hei, til Kari Nordmann også.",
+        "Hei, og på Mattermost takk",
+    ] {
+        let text = format!("Send to Johan Moen on Teams: {body}");
+        assert!(matches(&text) && intent::addressed(&text), "{text}");
+        let (result, actions) = simulate_teams(&text, false);
+        assert!(result.is_err() && actions.is_empty(), "{text}");
+        assert!(intent::suggest(&text, Some(Channel::Teams), |_| panic!()).is_none());
+
+        let quoted = format!("Send to Johan Moen on Teams: «{body}»");
+        let (result, actions) = simulate_teams(&quoted, false);
+        assert!(result.is_ok(), "{quoted}");
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[1]["teams_send"]["body"], body);
+    }
+}
+
+#[test]
 fn unquoted_send_corrections_cannot_become_message_text() {
     for text in [
         "Send to Johan Moen on Teams: Hi, disregard that.",

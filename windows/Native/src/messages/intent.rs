@@ -221,21 +221,45 @@ fn parts(text: &str) -> Result<(&str, &str, bool), &'static str> {
                 .captures_at(text, end)
                 .filter(|c| c.get(0).unwrap().start() == end)
                 .ok_or(UNCLEAR)?;
-        } else if !bound
-            && (pattern!(
+        } else if !bound {
+            // The app can also precede the name or be implied. In that
+            // case an apparent greeting before a colon is ambiguous.
+            if pattern!(
                 r"\b",
                 app!(),
                 r#"\b|[\p{Pd}\p{Pi}"：﹕]|[ ,]'|[^\pN]:|:(?:[^\pN]|$)"#
             )
             .is_match(tail)
-                || found.name("word").is_some()
-                    && split
-                        .captures_at(text, hint.end())
-                        .is_some_and(|c| c.name("cue").is_some()))
-        {
-            // The app can also precede the name or be implied. In that
-            // case an apparent greeting before a colon is ambiguous.
-            return Err(UNCLEAR);
+            {
+                return Err(UNCLEAR);
+            }
+            if found.name("word").is_some() {
+                let next = split.captures_at(text, hint.end());
+                if next.as_ref().is_some_and(|c| c.name("cue").is_some()) {
+                    return Err(UNCLEAR);
+                }
+                // "How, meet me outside" could end the name at the
+                // comma. The rest need not start with a known greeting.
+                // Keep uninterrupted questions like "How are you?" intact.
+                let rest = text[hint.end()..].trim_start();
+                let second = next.and_then(|c| c.name("word")).is_some_and(|word| {
+                    text[hint.end()..word.start()].trim().is_empty()
+                        && !(pattern!(r"^(?:how|what|hvordan|hva)$").is_match(hint.as_str())
+                            && word.as_str().contains(' '))
+                });
+                if !hint.as_str().contains(' ')
+                    && !found.get(0).unwrap().as_str().starts_with([',', '.'])
+                    && (rest.is_empty() || pattern!(r"^\p{P}").is_match(rest) || second)
+                    && valid_name(
+                        &text[..hint.end()]
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    )
+                {
+                    return Err(UNCLEAR);
+                }
+            }
         }
     }
     let whole = found.get(0).unwrap();
@@ -272,6 +296,12 @@ fn withhold_send(body: &str) -> bool {
         // An adversative can change delivery or cancel the original request.
         // Quoted literal bodies bypass this check. Never guess which clause to send.
         r"\b(?:but|however|except|men|likevel|unntatt)\b|",
+        // A second destination or correction can follow the literal in
+        // speech. Do not send the routing instruction to the first person.
+        r"\b(?:also|and|actually|rather|også|og|egentlig|heller)[\p{P}\s]+(?:to|til|", location!(), app!(), r")\b|",
+        r"\b(?:cc|bcc|(?:blind)?kopi\s+til|copy\s+to)\b|",
+        r"\b(?:copy|kopier)\s+[^,;:.!?]{1,80}\s+(?:as well|too|også)\b|",
+        r"[,;:.!?]\s*(?:to|til)\s+[^,;:.!?]{1,80}\s+(?:as well|too|også)\b|",
         r"\b(?:only\s+(?:after|when|once|at|in|tomorrow)|(?:bare|kun|først)\s+(?:om|etter|når|dersom|klokka|klokken|i morgen))\b|",
         r"\b(?:once|when|after)\s+i\s+(?:say|ask|tell|give|approve|confirm)\b|",
         r"\b(?:når|etter at)\s+jeg\s+(?:sier|ber|gir|godkjenner|bekrefter)\b|",
