@@ -71,6 +71,7 @@ pub(super) const ALL: &[Role] = &[
             "mailbox",
             "innboks",
             "innboksen",
+            "inboxen",
             "innboksa",
         ],
         apps: &[

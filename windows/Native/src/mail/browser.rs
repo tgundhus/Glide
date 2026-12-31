@@ -161,19 +161,73 @@ fn destination(expected: &str, observed: &str) -> bool {
     }
 }
 
-pub(super) fn before(run: &Run<'_>) -> Option<String> {
+fn document_id(view: &screen::View, page: &IUIAutomationElement) -> Read<String> {
+    // SAFETY: Only cache the visible document's identity in this UIA apartment.
+    unsafe {
+        let cache = view.client.CreateCacheRequest()?;
+        cache.AddProperty(UIA_RuntimeIdPropertyId)?;
+        crate::navigation::runtime_id(&page.BuildUpdatedCache(&cache)?)
+    }
+}
+
+fn default_inbox(expected: &str, address: &str) -> bool {
+    matches!(
+        expected,
+        "https://mail.google.com/" | "https://outlook.office.com/mail/"
+    ) && destination(expected, address)
+}
+
+struct Snapshot {
+    address: String,
+    document: Option<String>,
+}
+
+fn capture(run: &Run<'_>, inbox: Option<&str>) -> Option<Snapshot> {
     let t =
         catalog::foreground().filter(|t| (t.window, t.pid) == run.origin && catalog::browser(t))?;
-    screen::observe(t.window, t.pid, 500, |view| {
-        toolbar(view).map(|(url, _)| url)
+    let inbox = inbox.map(str::to_owned);
+    screen::observe(t.window, t.pid, 500, move |view| {
+        let (address, page) = toolbar(view)?;
+        let document = inbox
+            .filter(|expected| default_inbox(expected, &address))
+            .and_then(|_| document_id(view, &page).ok());
+        Ok(Snapshot { address, document })
     })
     .ok()
+}
+
+pub(super) fn before(run: &Run<'_>) -> Option<String> {
+    capture(run, None).map(|page| page.address)
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum View<'a> {
     Compose,
     Mailbox(Option<&'a str>),
+    ReopenInbox(&'a str),
+}
+
+pub(super) fn open_mailbox(
+    run: &mut Run<'_>,
+    expected: &str,
+    owner: Option<&str>,
+) -> Result<Origin, String> {
+    let prior = if owner.is_none() {
+        capture(run, Some(expected))
+    } else {
+        None
+    };
+    let purpose = match prior.as_ref().and_then(|page| page.document.as_deref()) {
+        Some(id) => View::ReopenInbox(id),
+        None => View::Mailbox(owner),
+    };
+    run.website(expected)?;
+    await_view(
+        run,
+        expected,
+        purpose,
+        prior.as_ref().map(|page| page.address.as_str()),
+    )
 }
 
 fn transition(prior: Option<&str>, address: &str, same_window: bool) -> bool {
@@ -182,6 +236,16 @@ fn transition(prior: Option<&str>, address: &str, same_window: bool) -> bool {
             old.strip_prefix("https://").unwrap_or(old)
                 != address.strip_prefix("https://").unwrap_or(address)
         })
+}
+
+fn replaced_inbox(
+    purpose: View<'_>,
+    expected: &str,
+    address: &str,
+    document: Option<&str>,
+) -> bool {
+    matches!(purpose, View::ReopenInbox(old) if document.is_some_and(|id| id != old))
+        && default_inbox(expected, address)
 }
 
 pub(super) fn await_view(
@@ -215,6 +279,7 @@ pub(super) fn await_view(
                     _ => None,
                 };
                 let compose = matches!(purpose, View::Compose);
+                let reopen = matches!(purpose, View::ReopenInbox(_)) && current == run.origin;
                 let ready = screen::observe(target.window, target.pid, 700, move |view| {
                     let (address, page) = toolbar(view)?;
                     if compose {
@@ -222,20 +287,30 @@ pub(super) fn await_view(
                     } else {
                         screen::require(destination(&requested, &address))?;
                     }
-                    if let Some(sender) = sender {
+                    if let Some(sender) = sender.as_deref() {
                         let google = requested.starts_with("https://mail.google.com/")
                             || requested.starts_with("https://calendar.google.com/");
-                        account(view, &page, &sender, google)?;
+                        account(view, &page, sender, google)?;
+                    }
+                    // A browser can open a second tab at the identical inbox URL.
+                    // Confirm the new document is still active after reading its ID.
+                    let document = if reopen {
+                        document_id(view, &page).ok()
+                    } else {
+                        None
+                    };
+                    if sender.is_some() || reopen {
                         let (url, live) = toolbar(view)?;
                         // SAFETY: Both documents were resolved in this observation.
                         let same = unsafe { view.client.CompareElements(&page, &live)? }.as_bool();
                         screen::require(address == url && same)?;
                     }
-                    Ok(address)
+                    Ok((address, document))
                 });
-                if let Ok(url) = ready
+                if let Ok((url, document)) = ready
                     && (matches!(purpose, View::Mailbox(Some(_)))
-                        || transition(prior, &url, current == run.origin))
+                        || transition(prior, &url, current == run.origin)
+                        || replaced_inbox(purpose, expected, &url, document.as_deref()))
                     && Instant::now() < deadline
                     && unchanged()
                     && catalog::browser(&target)
@@ -407,6 +482,61 @@ mod tests {
             today,
             "calendar.google.com/calendar/u/2/r/day/2026/1/5"
         ));
+    }
+
+    #[test]
+    fn same_inbox_url_requires_a_new_document_before_calendar() {
+        for (expected, address) in [
+            (
+                "https://mail.google.com/",
+                "mail.google.com/mail/u/0/#inbox",
+            ),
+            (
+                "https://outlook.office.com/mail/",
+                "outlook.office.com/mail/0/inbox",
+            ),
+        ] {
+            assert!(default_inbox(expected, address));
+            assert!(!transition(Some(address), address, true));
+            let prior = View::ReopenInbox("1.2");
+            let changed = Some("1.3");
+            assert!(replaced_inbox(prior, expected, address, changed));
+            assert!(!replaced_inbox(prior, expected, address, Some("1.2")));
+            assert!(!replaced_inbox(prior, expected, address, None));
+            for purpose in [
+                View::Compose,
+                View::Mailbox(None),
+                View::Mailbox(Some("a@example.org")),
+            ] {
+                assert!(!replaced_inbox(purpose, expected, address, changed));
+            }
+        }
+    }
+
+    #[test]
+    fn document_change_does_not_replace_mailbox_or_account_proof() {
+        let gmail = "https://mail.google.com/";
+        for (expected, address) in [
+            (gmail, "mail.google.com.example.org/mail/u/0/#inbox"),
+            (gmail, "outlook.office.com/mail/0/inbox"),
+            (gmail, "mail.google.com/mail/u/0/#inbox/thread"),
+            (gmail, "mail.google.com/mail/u/0/?view=cm"),
+            (
+                "https://mail.google.com/mail/?authuser=a%40example.org",
+                "mail.google.com/mail/u/0/#inbox",
+            ),
+            (
+                "https://outlook.office.com/calendar/",
+                "outlook.office.com/calendar/",
+            ),
+        ] {
+            assert!(!replaced_inbox(
+                View::ReopenInbox("1.2"),
+                expected,
+                address,
+                Some("1.3")
+            ));
+        }
     }
 
     #[test]

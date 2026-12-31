@@ -330,6 +330,8 @@ fn quick_view(phrase: &str, continuation: bool) -> Option<Step> {
             | "emails"
             | "mail"
             | "inbox"
+            | "inboxen"
+            | "inboxen min"
             | "mailbox"
             | "email inbox"
             | "e-post"
@@ -413,7 +415,7 @@ fn view(phrase: &str, continuation: bool) -> Option<Step> {
     );
     if noun.len() != phrase.len() || continuation {
         let noun = without_prefix(noun, re!(r"^(?:my|the|min|mine) +"));
-        if re!(r"^(?:mail(?:box)?|e[ -]?mail(?:s)?|(?:e[ -]?mail |mail )?inbox|e[ -]?post(?:en)?|mailen|(?:e-?post[ -]?)?innboks(?:en|a)?|postkass(?:a|en|e))(?: min| mi)?$").is_match(noun) {
+        if re!(r"^(?:mail(?:box)?|e[ -]?mail(?:s)?|(?:e[ -]?mail |mail )?inbox(?:en)?|e[ -]?post(?:en)?|mailen|(?:e-?post[ -]?)?innboks(?:en|a)?|postkass(?:a|en|e))(?: min| mi)?$").is_match(noun) {
             return Some(Step::Mail);
         }
         if let Some(m) = re!(r"^(?:(today['’]s|dagens) )?(calendar|kalender(?:en)?|schedule|agenda|meetings|appointments|møter|avtaler)(?: min| mine)?(?: (?:for )?(today|i dag|idag))?$").captures(noun) {
@@ -572,7 +574,7 @@ fn control(text: &str) -> Option<Step> {
     let m = re!(r"^(?:(click(?: on)?|press(?: on)?|tap(?: on)?|hit|push|klikk(?: på)?|trykk(?: på)?)|point to|show me|where is|where['’]s|pek på|vis meg|hvor er) (?:the )?(.+?)(?:[ -](?:button|link|menu item|menu|option|icon|knapp(?:en)?|lenk[ea]n?|meny(?:en)?))?$").captures(text)?;
     let label = m[2].trim();
     if label.is_empty() || label.chars().count() > 100 || label.split_whitespace().count() > 5 ||
-        re!(r"^(?:it|that|this|den|det|denne|dette|my .+|the news|news|nyhetene)$|\b(?:instead|then|in|on|i|på|screen|skjermen|tab|fane|password|passord|passcode|secret|token|key|card|clipboard|calendar|kalender(?:en)?|mail|email|inbox|today|tomorrow|morgen)\b").is_match(label)
+        re!(r"^(?:it|that|this|den|det|denne|dette|my .+|the news|news|nyhetene)$|\b(?:instead|then|in|on|i|på|screen|skjermen|tab|fane|password|passord|passcode|secret|token|key|card|clipboard|calendar|kalender(?:en)?|mail|email|inbox(?:en)?|today|tomorrow|morgen)\b").is_match(label)
         || !re!(r"^[\p{L}\p{N}][\p{L}\p{N} _+-]*$").is_match(label) {
         return None;
     }
@@ -622,7 +624,7 @@ fn app(name: &str) -> Option<String> {
             r"\b(?:and|then|sjekk|or|og|deretter|så|eller|instead|not|no|if|unless|never|without|ikke|unntatt|hvis|aldri|",
             r"stop|stopp|avbryt|cancel|again|twice|delete|slett|send|skriv|write|type|compose|draft|message|melding|pay|buy|",
             r"kjøp|betal|passord|password|token|secret|search|søk|menu|tab|pane|list|panel|button|page|fane|fanen|meny|knapp|",
-            r"today|tomorrow|morgen|idag|i dag|dagens|address|account|konto|inbox|mail|mailen|mailbox|e-?mails?|e-?post(?:en)?|(?:e-?post)?innboks(?:en|a)?|postkass(?:a|en|e)|",
+            r"today|tomorrow|morgen|idag|i dag|dagens|address|account|konto|inbox(?:en)?|mail|mailen|mailbox|e-?mails?|e-?post(?:en)?|(?:e-?post)?innboks(?:en|a)?|postkass(?:a|en|e)|",
             r"calendar|kalender(?:en)?|schedule|agenda|meetings|appointments|møter|avtaler|but|men|for|from|to|in|with|med|til|på|via)\b",
         ).is_match(name)
         || re!(

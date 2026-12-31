@@ -11,6 +11,7 @@ fn mail_and_calendar_are_scoped_to_complete_requests() {
         "Open my mailbox and see if I have any appointments today",
         "Open my inbox and after that tell me if I have meetings on my calendar today",
         "Åpne e-posten min og sjekk kalenderen min i dag",
+        "Åpne Inboxen og sjekk kalenderen min i dag.",
         "Kan du åpne innboksen min og så vise meg dagens kalender?",
         "Gå inn på e-postinnboksen min og sjekk hva som står på kalenderen min i dag",
         "Kan du åpne opp mailen min og vise meg hvilke møter jeg har i dag?",
@@ -29,6 +30,7 @@ fn mail_and_calendar_are_scoped_to_complete_requests() {
         "I need to check my mail",
         "Vis meg eposten min",
         "Åpne innboksa mi",
+        "Åpne Inboxen min.",
         "Vis postkassa mi",
     ] {
         assert_eq!(parse(text), Some(vec![Mail]), "{text}");
@@ -73,6 +75,7 @@ fn mail_and_calendar_are_scoped_to_complete_requests() {
         "Åpne innboksen og sjekk hva som står på kalenderen til Ola i dag",
         "Open my email then click Archive",
         "Åpne innboksen og klikk Videresend",
+        "Åpne Inboxen og les den siste meldingen.",
     ] {
         assert_eq!(parse(text), None, "{text}");
     }

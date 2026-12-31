@@ -38,14 +38,14 @@ pub(super) fn mentions(phrase: &str) -> bool {
     let Some(rest) = verb(phrase) else {
         return schedule(phrase).is_some();
     };
-    re!(r"@|\b(?:mail|mailbox|inbox|e[ -]?mails?|e[ -]?post(?:en)?|mailen|innboks(?:en)?|postkass(?:a|en|e)|gmail|outlook|",
+    re!(r"@|\b(?:mail|mailbox|inbox(?:en)?|e[ -]?mails?|e[ -]?post(?:en)?|mailen|innboks(?:en)?|postkass(?:a|en|e)|gmail|outlook|",
         r"calendar|kalender(?:en)?|correspondence|agenda|appointments|meetings|schedule|avtaler|møter)\b| (?:at|krøllalfa|alfakrøll) .+ (?:dot|punktum) ").is_match(rest)
 }
 
 fn named(phrase: &str) -> Option<Plan> {
     let reference = re!(
-        r"^(?:(?P<before>.+?) )?(?:(?P<app>gmail|outlook)(?:[ -](?:inbox|account|mail|innboks(?:en)?|konto(?:en)?))?",
-        r"|inbox|mailbox|email|mail|innboks(?:en)?|postkass(?:e|en|a)|e-?post(?:en)?)(?: (?:for|til) (?P<after>.+))?$"
+        r"^(?:(?P<before>.+?) )?(?:(?P<app>gmail|outlook)(?:[ -](?:inbox(?:en)?|account|mail|innboks(?:en)?|konto(?:en)?))?",
+        r"|inbox(?:en)?|mailbox|email|mail|innboks(?:en)?|postkass(?:e|en|a)|e-?post(?:en)?)(?: (?:for|til) (?P<after>.+))?$"
     );
     let (app, name) = if let Some(m) = reference.captures(phrase) {
         if m.name("before").is_some() && m.name("after").is_some() {
@@ -102,7 +102,7 @@ pub(super) fn parse(phrase: &str) -> Option<Plan> {
         let pattern = re!(
             r"^(?:(google|outlook|gmail|microsoft outlook)[ -])?",
             r"(?:(today['’]s|dagens|tomorrow['’]s|morgendagens) )?",
-            r"(mail(?:box)?|e[ -]?mail(?:s)?|inbox|gmail|outlook|e[ -]?post(?:en)?|mailen|innboks(?:en)?|postkass(?:a|en|e)|",
+            r"(mail(?:box)?|e[ -]?mail(?:s)?|inbox(?:en)?|gmail|outlook|e[ -]?post(?:en)?|mailen|innboks(?:en)?|postkass(?:a|en|e)|",
             r"calendar|kalender(?:en)?|agenda|meetings|appointments|schedule|avtaler|møter)",
             r"(?: min| mine)?(?: (?:in|on|i|på) (outlook|google|gmail|microsoft outlook))?",
             r"(?: (?:for )?(today|i dag|idag|tomorrow|i morgen|imorgen))?$"
@@ -419,7 +419,10 @@ mod tests {
                 Some("https://calendar.google.com/calendar/r/day/2026/12/31?authuser=me%2Btest%40example.org".into())
             ))
         );
+        let mixed = parse("Åpne Inboxen og sjekk kalenderen i morgen").unwrap();
         let tomorrow = parse("Åpne innboksen og sjekk kalenderen i morgen").unwrap();
+        assert_eq!(mixed.views, tomorrow.views);
+        assert!(mixed.named.is_none());
         let target = Target::Outlook(Some("test@live.com"));
         assert_eq!(
             target.web_views(&tomorrow.views, date),

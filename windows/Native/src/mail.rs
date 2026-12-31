@@ -75,7 +75,7 @@ fn polite(text: &str) -> &str {
 }
 
 fn norsk(text: &str) -> bool {
-    re!(r"\b(?:jeg|kan du|[åo]pne|vis|sjekk|min|innboks(?:en|a)?|mailen|postkass(?:a|en?)|dagens|kalender(?:en)?|i dag|i morgen|skriv|e-?post(?:en)?|til|søk|finn|spill|ja|avbryt)\b").is_match(text)
+    re!(r"\b(?:jeg|kan du|[åo]pne|vis|sjekk|min|inboxen|innboks(?:en|a)?|mailen|postkass(?:a|en?)|dagens|kalender(?:en)?|i dag|i morgen|skriv|e-?post(?:en)?|til|søk|finn|spill|ja|avbryt)\b").is_match(text)
 }
 
 pub fn matches(text: &str) -> bool {
@@ -187,34 +187,14 @@ impl<'a> Run<'a> {
             }
             let owner = target.sender().map(|(_, address)| address.to_owned());
             let verify = self.prefs.context && (owner.is_some() || next.is_some());
-            let before = if verify && owner.is_none() {
-                browser::before(self)
-            } else {
-                None
-            };
-            self.website(&url)?;
             if verify {
-                self.origin = browser::await_view(
-                    self,
-                    &url,
-                    browser::View::Mailbox(owner.as_deref()),
-                    before.as_deref(),
-                )?;
+                self.origin = browser::open_mailbox(self, &url, owner.as_deref())?;
+            } else {
+                self.website(&url)?;
             }
             if let Some(calendar) = next {
                 // A newly verified inbox is the starting page for the second transition.
-                let before = if owner.is_none() {
-                    browser::before(self)
-                } else {
-                    None
-                };
-                self.website(&calendar)?;
-                self.origin = browser::await_view(
-                    self,
-                    &calendar,
-                    browser::View::Mailbox(owner.as_deref()),
-                    before.as_deref(),
-                )?;
+                self.origin = browser::open_mailbox(self, &calendar, owner.as_deref())?;
                 return Ok(if self.no {
                     "Innboksen og kalenderen er åpne. Kontroller avtalene i nettleseren."
                 } else {
