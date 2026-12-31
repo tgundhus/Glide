@@ -152,18 +152,14 @@ impl Stream {
     }
 
     fn drain(&self, clock: &Clock, mic: bool, tracks: &Tracks) -> Result<bool, ()> {
-        let mut received = false;
-        let mut unstamped = Vec::new();
-        let send = |at, bytes| tracks.packet(mic, at, bytes);
-        // Bound each pass so one source cannot starve stop checks or the other source.
-        for _ in 0..64 {
+        let read = || {
             let mut ptr = std::ptr::null_mut();
             let (mut frames, mut flags, mut stamp) = (0, 0, 0);
             // SAFETY: All outputs are local. GetBuffer and ReleaseBuffer run on
             // the same thread. No borrowed packet survives release.
             unsafe {
                 if self.capture.GetNextPacketSize().map_err(|_| ())? == 0 {
-                    break;
+                    return Ok(None);
                 }
                 self.capture
                     .GetBuffer(&mut ptr, &mut frames, &mut flags, None, Some(&mut stamp))
@@ -188,18 +184,14 @@ impl Stream {
             // SAFETY: Release the packet before timestamp handling or enqueue.
             unsafe { self.capture.ReleaseBuffer(frames) }.map_err(|_| ())?;
             let bytes = result?;
-            if let Some(at) = position(clock.origin, clock.now()?, stamp, flags) {
-                backfill(&mut unstamped, at, send)?;
-                send(at, bytes)?;
-            } else {
-                unstamped.push(bytes);
-            }
-            received = true;
-        }
-        if !unstamped.is_empty() {
-            backfill(&mut unstamped, (clock.now()? - clock.origin) / TICKS, send)?;
-        }
-        Ok(received)
+            let now = clock.now()?;
+            Ok(Some(Captured {
+                bytes,
+                at: position(clock.origin, now, stamp, flags),
+                arrival: (now - clock.origin) / TICKS,
+            }))
+        };
+        drain_packets(read, |at, bytes| tracks.packet(mic, at, bytes))
     }
 }
 
@@ -309,6 +301,44 @@ fn position(origin: i64, now: i64, stamp: u64, flags: u32) -> Option<i64> {
     }
 }
 
+struct Captured {
+    bytes: Vec<u8>,
+    at: Option<i64>,
+    arrival: i64,
+}
+
+fn drain_packets(
+    mut read: impl FnMut() -> Result<Option<Captured>, ()>,
+    mut send: impl FnMut(i64, Vec<u8>) -> Result<(), ()>,
+) -> Result<bool, ()> {
+    let mut unstamped = Vec::new();
+    let mut end = 0;
+    let mut received = Ok(false);
+    // Bound each pass so one source cannot starve stop checks or the other source.
+    for _ in 0..64 {
+        let packet = match read() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(()) => {
+                // An unplug can end the drain before a reliable stamp arrives.
+                // Flush accepted audio using its last arrival before reporting it.
+                received = Err(());
+                break;
+            }
+        };
+        if let Some(at) = packet.at {
+            backfill(&mut unstamped, at, &mut send)?;
+            send(at, packet.bytes)?;
+        } else {
+            end = packet.arrival;
+            unstamped.push(packet.bytes);
+        }
+        received = Ok(true);
+    }
+    backfill(&mut unstamped, end, send)?;
+    received
+}
+
 // A single drain can receive several packets at the same instant. Place a
 // consecutive run of missing timestamps immediately before the next reliable
 // packet, or before arrival at the end of this drain. Dating each packet by
@@ -340,6 +370,43 @@ mod tests {
             assert_eq!(position(origin, now, stamp, 0), None);
         }
         assert_eq!(position(origin, now, origin as u64, 4), None);
+    }
+
+    #[test]
+    fn interrupted_drain_preserves_unstamped_audio_without_replaying_packets() {
+        let packet = |sample, at| {
+            Ok(Some(Captured {
+                bytes: vec![sample; 320],
+                at,
+                arrival: 1600,
+            }))
+        };
+        let mut source = [
+            packet(1, None),
+            packet(2, Some(1120)),
+            packet(3, None),
+            packet(4, None),
+            Err(()),
+        ]
+        .into_iter();
+        let mut sent = Vec::new();
+        let result = drain_packets(
+            || source.next().unwrap(),
+            |at, bytes| {
+                sent.push((at, bytes));
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(()));
+        assert_eq!(
+            sent,
+            [
+                (960, vec![1; 320]),
+                (1120, vec![2; 320]),
+                (1280, vec![3; 320]),
+                (1440, vec![4; 320]),
+            ]
+        );
     }
 
     #[test]
