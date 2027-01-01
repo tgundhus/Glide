@@ -13,6 +13,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) mod response;
+
 const CHANGED: &str = "The active window or settings changed. Ask again in the original app.";
 const CANCELLED: &str = "Stopped.";
 
