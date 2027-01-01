@@ -1,8 +1,8 @@
-# Glide for Windows · RC 5 release review
+# Glide for Windows · RC 6 release review
 
 **Scope** covers the Windows 11 x64 Rust application, isolated execution helper, local Veya worker, voice and meeting packs, optional providers and per-user installer.
 
-**Release status** is private RC 5 development. Record the source revisions, archive digest and hardware for each validation run. An earlier archive with the same version may contain different code. The criteria below are acceptance checks. Live workflows, speech quality, speaker attribution and performance still require evidence on the candidate being distributed. A comparison against [OpenAI’s Skydive demonstration](https://openai.com/index/meet-skydive/) requires a controlled head-to-head exercise on the same tasks and hardware.
+**RC 6 is a prerelease for testing.** Record the source revisions, archive digest and hardware for each validation run. An earlier archive with the same version may contain different code. The criteria below are acceptance checks. Live workflows, speech quality, speaker attribution and performance still require evidence on the candidate being distributed. A comparison against [OpenAI’s Skydive demonstration](https://openai.com/index/meet-skydive/) requires a controlled head-to-head exercise on the same tasks and hardware.
 
 ## What to verify
 
@@ -30,7 +30,7 @@ Use the [build and verification guide](README.md#build-and-verify) to produce th
 - Eligible model proposals are limited to navigation the local compiler can validate. Suggestions need review and cannot supply arbitrary commands, coordinates or private message text.
 - A direct chat must expose enough evidence to verify the person and editor. Parsing a service name alone does not establish support for safe delivery. A failed send check must leave the result uncertain and prevent automatic replay.
 - Webmail layouts vary by provider, account, locale and browser. The helper requires a recognizable empty compose form, the exact sender and a unique supported send control. Invoking it does not establish delivery.
-- Whisper runs on the local CPU and requires AVX2, FMA and F16C. Automatic language detection adds work and may misclassify short utterances. Vosk offers a smaller English-only option. A fixed Whisper language is worth testing when names are frequently misheard.
+- Whisper can use Vulkan for voice commands. CPU fallback requires AVX2, FMA and F16C. Automatic language detection adds work and may misclassify short utterances. Vosk offers a smaller English-only option. A fixed Whisper language is worth testing when names are frequently misheard.
 - Meeting names depend on visible participant indicators and confirmed app identities. A remembered alias cannot identify a person by voice. Real cross-call accuracy still requires consented testing.
 
 ## Performance and accuracy

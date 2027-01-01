@@ -101,7 +101,7 @@ impl Options {
             signed_helpers: None,
             publisher: None,
             stage: cache.join(temporary_name()),
-            output: root.join("releases/Glide-rc5"),
+            output: root.join("releases/Glide-rc6"),
             bundle: None,
             archive: None,
             installer: false,
