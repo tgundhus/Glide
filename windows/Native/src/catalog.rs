@@ -474,6 +474,11 @@ impl Catalog {
         self.direct_name(&name.to_lowercase())
     }
 
+    pub(crate) fn known_subject(name: &str) -> bool {
+        let key = name.to_lowercase();
+        roles::known_app(alias(&key)) || roles::named(&key).is_some()
+    }
+
     fn direct_name(&self, key: &str) -> bool {
         self.unavailable.contains(key)
             || self.duplicates.contains(key)

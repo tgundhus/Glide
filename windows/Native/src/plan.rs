@@ -485,6 +485,10 @@ fn spoken_dots(text: &str) -> std::borrow::Cow<'_, str> {
     re!(r" (?:dot|punktum) ").replace_all(text, ".")
 }
 
+fn dotted_label(label: &str) -> bool {
+    re!(r"^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+$").is_match(label)
+}
+
 // Match the helper's accepted ASCII URL grammar. Preserve path/query case and
 // require a real host, even when speech omitted the scheme or said "dot".
 fn website(address: &str) -> Option<String> {
@@ -654,13 +658,32 @@ fn builtin(name: &str) -> Option<&'static str> {
     }
 }
 
-fn app(name: &str) -> Option<String> {
-    let name = without_prefix(name, re!(r"^(?:my|the|min|mitt|den|det) +"));
-    let name = without_suffix(
+fn without_app_suffix(name: &str) -> &str {
+    // Keep literal names like Lappen intact. Only a separate word or a
+    // hyphen marks the suffix as a description of the requested app.
+    without_suffix(
         name,
-        re!(r"(?: (?:app|application|window|program)|-?(?:appen|vinduet|programmet))$"),
+        re!(r"(?: (?:app|application|window|program)|[ -](?:appen|vinduet|programmet))$"),
     )
-    .trim_end();
+    .trim_end()
+}
+
+fn app_label<'a>(name: &'a str, installed: &mut impl FnMut(&str) -> bool) -> &'a str {
+    let name = without_prefix(name, re!(r"^(?:my|the|min|mitt|den|det) +"));
+    let stripped = without_app_suffix(name);
+    if stripped != name {
+        return stripped;
+    }
+    // A compound like Teamsappen is useful when the base is known, but a
+    // literal Start entry (including a blocked one) always takes precedence.
+    let stem = without_suffix(name, re!(r"(?:appen|vinduet|programmet)$"));
+    if stem != name && crate::catalog::Catalog::known_subject(stem) && !installed(name) {
+        return stem;
+    }
+    name
+}
+
+fn app(name: &str) -> Option<String> {
     if name.eq_ignore_ascii_case("zoom") || name.eq_ignore_ascii_case("zoom workplace") {
         return Some(name.to_owned());
     }
@@ -687,12 +710,18 @@ fn app(name: &str) -> Option<String> {
     Some(builtin(&name.to_lowercase()).unwrap_or(name).to_owned())
 }
 
-fn focus(text: &str) -> Option<Step> {
+fn focus(text: &str, installed: &mut impl FnMut(&str) -> bool) -> Option<Step> {
     let captures = re!(r"^(?:(?:focus(?: on)?|activate|switch(?: back)? to|go back to|return to|bring forward|bring back|fokuser(?: på)?|bytt til|sett fokus på|aktiver|gå tilbake til|ta frem|hent fram) (.+)|(?:take|bring|get|put|move|set) (.+?) (?:into focus|in focus|to the front|to the foreground|back up|in front of me|forward)|(?:ta|få|hent|sett) (.+?) (?:frem|fram|i fokus|i forgrunnen))$").captures(text)?;
     let name = captures.iter().skip(1).flatten().next()?.as_str();
     if re!(r"\b(?:søkefelt(?:et)?|søkeboks(?:en)?|søkelinje[n]?)$").is_match(name) {
         // Leave a request to focus a visible search field to navigation.
         return None;
+    }
+    let name = app_label(name, installed);
+    let label = spoken_dots(name);
+    if label.contains('.') {
+        return (dotted_label(&label) && installed(&label))
+            .then(|| Step::Focus(label.into_owned()));
     }
     app(name).map(Step::Focus)
 }
@@ -792,10 +821,10 @@ fn clause(
         && re!(r"^(?:open|launch|start|fire up|pull up|bring up|åpne|opne|hent opp) ")
             .is_match(text)
     {
-        let bare = without_suffix(value, re!(r"(?: (?:app|application|program)|-appen)$"));
+        let bare = without_app_suffix(value);
         let label = spoken_dots(bare);
         // Explicit URLs, browser phrases and tab lists never use this path.
-        if re!(r"^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+$").is_match(&label)
+        if dotted_label(&label)
             && (value != bare
                 || re!(r"^(?:launch|start|fire up) ").is_match(text)
                 || installed(&label))
@@ -816,9 +845,9 @@ fn clause(
         if crate::catalog::Catalog::describes_app(&phrase) {
             return Some(Step::Purpose(phrase));
         }
-        return app(name).map(Step::Launch);
+        return app(app_label(name, installed)).map(Step::Launch);
     }
-    if let Some(target) = focus(text) {
+    if let Some(target) = focus(text, installed) {
         return Some(target);
     }
     if let Some(button) = control(text) {
@@ -827,7 +856,7 @@ fn clause(
     // Sequential shorthand is safe for a complete built-in or an explicit
     // site after another site. Never guess an unqualified control or app.
     match previous? {
-        Step::Launch(_) if list_item => app(text).map(Step::Launch),
+        Step::Launch(_) if list_item => app(app_label(text, installed)).map(Step::Launch),
         Step::Launch(_) => builtin(&phrase).map(|name| Step::Launch(name.into())),
         Step::Website(_) => website(text).map(Step::Website),
         _ => None,

@@ -663,7 +663,7 @@ impl Host {
         }
         let mut ready = Ok(true);
         let steps = plan::parse_with_catalog(text, |label| {
-            // Only dotted names reach this callback. A cached exact app
+            // Dotted names and Norwegian compounds need this check. A cached exact app
             // still gets live executor verification. Absence in a stale
             // index is never evidence that the user meant a website.
             if matches!(ready, Ok(true)) && (self.pending.is_some() || self.scan_failed) {

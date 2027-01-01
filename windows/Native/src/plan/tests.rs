@@ -470,6 +470,72 @@ fn dictated_dotted_products_obey_the_same_app_scope_as_typed_names() {
 }
 
 #[test]
+fn focus_requires_an_indexed_dotted_product_and_never_opens_a_site() {
+    for phrase in [
+        "Switch to Battle.net",
+        "Focus Battle dot net app",
+        "Bring the Battle.net window into focus",
+        "Bytt til Battle.net-appen",
+        "Sett Battle punktum net i fokus",
+    ] {
+        assert_eq!(
+            super::parse_with_catalog(phrase, |name| name == "Battle.net"),
+            Some(vec![Focus("Battle.net".into())]),
+            "{phrase}"
+        );
+        assert_eq!(parse(phrase), None, "{phrase}");
+    }
+    let workflow = "Open Calculator then switch to paint.net";
+    assert_eq!(
+        super::parse_with_catalog(workflow, |name| name == "paint.net"),
+        Some(vec![Launch("calculator".into()), Focus("paint.net".into())])
+    );
+    assert_eq!(parse(workflow), None);
+    for phrase in [
+        "Focus https://paint.net",
+        "Bytt til paint.net/fil",
+        "Switch to paint.net in my browser",
+        "Focus paint.net then send a message",
+    ] {
+        assert_eq!(
+            super::parse_with_catalog(phrase, |_| true),
+            None,
+            "{phrase}"
+        );
+    }
+}
+
+#[test]
+fn norwegian_app_descriptions_require_a_separator() {
+    for label in ["Lappen", "Happen", "Butikkvinduet", "Treningsprogrammet"] {
+        assert_eq!(
+            parse(&format!("Åpne {label}")),
+            Some(vec![Launch(label.into())])
+        );
+        assert_eq!(
+            parse(&format!("Bytt til {label}")),
+            Some(vec![Focus(label.into())])
+        );
+    }
+    for phrase in ["Åpne Lappen-appen", "Åpne Lappen appen", "Open Lappen app"] {
+        assert_eq!(parse(phrase), Some(vec![Launch("Lappen".into())]));
+    }
+    assert_eq!(
+        parse("Bytt til Edge-vinduet"),
+        Some(vec![Focus("Edge".into())])
+    );
+    assert_eq!(parse("Åpne Teamsappen"), Some(vec![Launch("Teams".into())]));
+    assert_eq!(
+        parse("Bytt til Edgevinduet"),
+        Some(vec![Focus("Edge".into())])
+    );
+    assert_eq!(
+        super::parse_with_catalog("Åpne Teamsappen", |label| label == "Teamsappen"),
+        Some(vec![Launch("Teamsappen".into())])
+    );
+}
+
+#[test]
 fn websites_retain_path_case_and_validate_the_authority() {
     for text in [
         "open vg.no in my browser",
