@@ -44,6 +44,26 @@ struct Turn<'a> {
     stop: &'a AtomicBool,
 }
 
+fn consent_prompt(
+    text: &str,
+    provider: &str,
+    image_of: Option<&str>,
+    wants_image: bool,
+    with_history: bool,
+) -> String {
+    let scope = match image_of {
+        Some(process) => format!("this question and one image of {process}"),
+        None if wants_image => "this question without a screenshot".into(),
+        None => "this question".into(),
+    };
+    let history = if with_history {
+        " with recent chat"
+    } else {
+        ""
+    };
+    format!("Send {scope}{history} to {provider}?\n“{text}”")
+}
+
 // The tab can change between approval and the transport opening a connection.
 // Recheck the lightweight profile and foreground guard after the UIA read.
 fn delivery_guard(
@@ -152,28 +172,19 @@ impl Chat {
             || (wants_image && !game)
             || (image && profile.value["ShareScreen"] == true)
         {
-            let scope = if image {
-                format!("this question and one image of {}", target.process)
-            } else if wants_image {
-                "this question without a screenshot".into()
-            } else {
-                "this question".into()
-            };
-            let history = if remember
+            let with_history = remember
                 && self
                     .history
                     .messages(text, &target, identity, true, image)
                     .len()
-                    > 2
-            {
-                " with recent chat"
-            } else {
-                ""
-            };
+                    > 2;
             return Ok(Some(Response::Review(
-                format!(
-                    "Send {scope}{history} to {}?\\n“{text}”",
-                    prefs.provider_name
+                consent_prompt(
+                    text,
+                    &prefs.provider_name,
+                    image.then_some(target.process.as_str()),
+                    wants_image,
+                    with_history,
                 ),
                 Consent {
                     text: text.into(),
@@ -315,6 +326,21 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consent_quotes_the_literal_question_on_its_own_line() {
+        let text = r"Hva betyr \n?";
+        for (image, wants_image, scope) in [
+            (Some("wow"), true, "this question and one image of wow"),
+            (None, true, "this question without a screenshot"),
+            (None, false, "this question"),
+        ] {
+            for (with_history, history) in [(true, " with recent chat"), (false, "")] {
+                let prompt = consent_prompt(text, "Demo", image, wants_image, with_history);
+                assert_eq!(prompt, format!("Send {scope}{history} to Demo?\n“{text}”"));
+            }
+        }
+    }
 
     fn game() -> Target {
         Target {
