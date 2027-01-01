@@ -343,6 +343,33 @@ impl Listening {
         abort: &AtomicBool,
         last: &mut Instant,
     ) -> Result<(), &'static str> {
+        let pending = self.pending.len();
+        if pending == 0 || abort.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // An already decoded stop or correction must be applied before the
+        // controller can take an earlier command from the same burst. Only
+        // poll ready results while holding the lock, never wait for a decode.
+        let mut state = gate.state();
+        if state.stopped || state.pauses > 0 || abort.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let outcome = self.drain_ready(&mut state, abort, last);
+        if let Err(reason) = outcome {
+            state.stop(Some(reason));
+        }
+        if state.stopped || self.pending.len() != pending {
+            gate.0.1.notify_all();
+        }
+        outcome
+    }
+
+    fn drain_ready(
+        &mut self,
+        state: &mut State,
+        abort: &AtomicBool,
+        last: &mut Instant,
+    ) -> Result<(), &'static str> {
         while let Some(next) = self.pending.front() {
             let at = next.at;
             let onset = next.onset;
@@ -368,14 +395,12 @@ impl Listening {
                 Ok(other) => other?,
             };
             self.pending.pop_front();
-            let mut s = gate.state();
-            if s.stopped || s.pauses > 0 || abort.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if self.speech.accept_recording(&mut s, text, at, onset) {
+            if self.speech.accept_recording(state, text, at, onset) {
                 *last = at;
             }
-            gate.0.1.notify_all();
+            if state.stopped {
+                break;
+            }
         }
         Ok(())
     }
@@ -817,6 +842,35 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn an_already_decoded_failure_or_stop_never_publishes_partial_work() {
+        for end in [Err(FAILED), Ok(line("Cancel"))] {
+            let failure = end.is_err();
+            let mut listening = Listening::default();
+            let gate = Gate::default();
+            let abort = gate.state().aborted.clone();
+            let mut last = Instant::now();
+            for answer in [Ok(line("Open Calculator")), end] {
+                let (reply, result) = mpsc::channel();
+                reply.send(answer).unwrap();
+                listening.pending.push_back(Pending {
+                    at: last,
+                    onset: Onset {
+                        started: last,
+                        scope: APP,
+                    },
+                    result,
+                });
+            }
+            let result = listening.drain(&gate, &abort, &mut last);
+            assert_eq!(result.is_err(), failure);
+            let state = gate.state();
+            assert!(state.stopped && state.commands.is_empty());
+            assert_eq!(state.error, failure.then_some(FAILED));
+            assert_eq!(state.cancel_action.load(Ordering::Acquire), !failure);
+        }
+    }
+
     #[test]
     fn a_missing_middle_of_dictation_requires_review_of_the_tail() {
         let mut listening = Listening::default();
