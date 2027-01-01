@@ -36,12 +36,16 @@ fn normalize(text: &str) -> String {
         .to_lowercase()
 }
 
-fn phrase(text: &str) -> &str {
+fn after_greeting(text: &str) -> &str {
+    let text = crate::natural::without_wake(text);
     let lead = re!(
         r"^(?:(?:(?:hi|hei|hello|hey)(?: glide)?|glide|please|vennligst|can you|could you|would you|kan du|kunne du)[,.! ]+)+"
     );
-    let start = lead.find(text).map_or(0, |m| m.end());
-    let words = text[start..].trim_end_matches(['?', '.', '!', ' ']);
+    &text[lead.find(text).map_or(0, |m| m.end())..]
+}
+
+fn phrase(text: &str) -> &str {
+    let words = text.trim_end_matches(['?', '.', '!', ' ']);
     // Only unwrap an indirect question. Keep "tell me more" dependent on
     // a thread and let the caller check the entire original request first.
     let indirect = re!(
@@ -267,7 +271,7 @@ fn retained_answer(answer: &str) -> Option<Cow<'_, str>> {
 // Language-only replies refer to the last answer. Keep this vocabulary
 // closed so neither an unrelated name nor an added action becomes a turn.
 pub(crate) fn requested_language(text: &str) -> Option<crate::synth::Language> {
-    language_choice(phrase(&normalize(text)))
+    language_choice(phrase(after_greeting(&normalize(text))))
 }
 
 fn language_choice(words: &str) -> Option<crate::synth::Language> {
@@ -404,8 +408,9 @@ impl History {
             return (Route::Review, false);
         }
         let topic = re!(r"^(?:new (?:topic|question)|nytt (?:tema|spørsmål))[,:.! ]+");
-        let start = topic.find(&normalized);
-        let words = phrase(start.map_or(normalized.as_str(), |m| &normalized[m.end()..]));
+        let request = after_greeting(&normalized);
+        let start = topic.find(request);
+        let words = phrase(start.map_or(request, |m| after_greeting(&request[m.end()..])));
         let previous = saved.as_ref().filter(|_| start.is_none());
         if matches!(normalized.trim_end_matches(['.', '!']), "no" | "nei")
             && previous.is_some_and(|t| t.clarification == Clarification::YesNo)
@@ -801,6 +806,9 @@ mod tests {
         for topic in [
             "New question: how does it work?",
             "Nytt spørsmål: hva betyr det?",
+            "Hey Glide: new topic, how does it work?",
+            "Hei, Glide! Nytt spørsmål: hva betyr det?",
+            "Glide — new question: can you explain it?",
         ] {
             assert_eq!(h.messages(topic, &game, MODEL, true, false).len(), 2);
         }
@@ -810,6 +818,7 @@ mod tests {
             "Kan du fortelle meg hva som står i innboksen?",
             "Can you tell me what the password is?",
             "New question: what is it? Then click Continue",
+            "Hey Glide: new topic, what is it? Then send it",
             "Vis meg en guide til dette og send den til Johan",
         ] {
             assert_eq!(
@@ -1135,6 +1144,8 @@ mod tests {
             "På norsk, takk.",
             "Glide, på    engelsk!",
             "In Norwegian please",
+            "Hey Glide: in Norwegian please",
+            "Hei, Glide — på engelsk, takk!",
             "På engelsk!",
             "In English?",
         ] {

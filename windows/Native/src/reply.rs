@@ -804,6 +804,14 @@ mod tests {
             Some(English)
         );
         assert_eq!(
+            reply_language("Hei, Glide — på engelsk, takk!", "2026", Some(Norwegian)),
+            Some(English)
+        );
+        assert_eq!(
+            reply_language("Hey Glide: in Norwegian please", "2026", Some(English)),
+            Some(Norwegian)
+        );
+        assert_eq!(
             reply_language("In Norwegian please", "2026", Some(English)),
             Some(Norwegian)
         );

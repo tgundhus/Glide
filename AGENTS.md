@@ -102,7 +102,7 @@ Windows source paths below are relative to `windows/` except for the Worker.
 | `Native/src/mail.rs`, `mail/{browser,compose,navigation}.rs` | ~370, ~480, ~340, ~550 | Account and browser evidence, pending mail drafts and calendar routing |
 | `Native/src/messages.rs`, `messages/teams.rs` | ~420, ~530 | Chat selection, current recipient checks and draft policy |
 | `Native/src/meeting.rs`, `transcript.rs`, `transcript/{memory,names,review}.rs` | ~620, ~240, ~260, ~600, ~430 | Bound call recording, speaker analysis status, verified name matching and opt-in named transcripts |
-| `Native/src/chat.rs`, `questions.rs` | ~430, ~650 | Question routing, foreground checks and scoped in-memory history |
+| `Native/src/chat.rs`, `questions.rs` | ~430, ~1,360 | Question routing, foreground checks and scoped in-memory history |
 | `Native/src/client.rs`, `client/{models,process,trust,wire}.rs` | ~600, ~430, ~480, ~400, ~710 | Verified CLI providers, model selection, attachments and transport |
 | `Native/src/provider.rs`, `provider/{wire,winhttp,tests}.rs` | ~210, ~240, ~310, ~480 | Loopback and gateway questions, streamed responses and fixtures |
 | `Native/src/visual.rs`, `visual/{identity,frame}.rs` | ~280, ~310, ~280 | Window identity, single-window capture and JPEG encoding |
