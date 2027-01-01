@@ -42,6 +42,14 @@ fn tr(no: bool, en: &str, nb: &str) -> String {
     if no { nb.to_owned() } else { en.to_owned() }
 }
 
+fn stopping(no: bool) -> String {
+    tr(
+        no,
+        "Stopping and saving locally…",
+        "Stopper og lagrer lokalt…",
+    )
+}
+
 fn transcript_status(no: bool, status: transcript::SpeakerStatus) -> String {
     use transcript::SpeakerStatus;
     match status {
@@ -141,11 +149,13 @@ impl Job {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).0
     }
     fn message(&self) -> String {
-        self.status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .1
-            .clone()
+        let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        // The stop button and spoken commands set the same signal. Keep
+        // capture ownership until the audio thread releases both streams.
+        if matches!(status.0, Phase::Recording(_)) && is_set(&self.stop) {
+            return stopping(self.no);
+        }
+        status.1.clone()
     }
     // No capture thread ever waits on a prior job. Once the WAV files are
     // closed, serialize decoding in capture order. An open review releases
@@ -199,8 +209,10 @@ impl Drop for Assistant {
     }
 }
 
-pub fn matches(text: &str) -> bool {
-    request::parse(text).is_some()
+pub struct Command(Action, bool);
+
+pub fn parse(text: &str) -> Option<Command> {
+    request::parse(text).map(|(action, no)| Command(action, no))
 }
 
 impl Assistant {
@@ -260,13 +272,12 @@ impl Assistant {
 
     pub fn handle(
         &mut self,
-        text: &str,
+        Command(action, no): Command,
         origin: (isize, u32),
         dir: &Path,
         prefs: &Prefs,
         stop: &AtomicBool,
-    ) -> Option<Result<String, String>> {
-        let (action, no) = request::parse(text)?;
+    ) -> Result<String, String> {
         if prefs.anonymous {
             self.anonymous();
         }
@@ -277,7 +288,10 @@ impl Assistant {
                 "Ingen møteopptak pågår.",
             )
         };
-        let still_recording = |app: &str| {
+        let still_recording = |job: &Job, app: &str| {
+            if is_set(&job.stop) {
+                return stopping(no);
+            }
             format!(
                 "{app} {}",
                 tr(
@@ -287,23 +301,19 @@ impl Assistant {
                 )
             )
         };
-        Some(match action {
+        match action {
             Action::Stop(scope) => Ok(match self.recording() {
                 None => none(),
-                Some((_, app))
+                Some((job, app))
                     if scope
                         .as_deref()
                         .is_some_and(|s| !app.eq_ignore_ascii_case(s)) =>
                 {
-                    still_recording(app)
+                    still_recording(job, app)
                 }
                 Some((job, _)) => {
                     job.stop.store(true, Ordering::Release);
-                    tr(
-                        no,
-                        "Stopping and saving locally…",
-                        "Stopper og lagrer lokalt…",
-                    )
+                    stopping(no)
                 }
             }),
             Action::Status => Ok(self.status().unwrap_or_else(none)),
@@ -317,7 +327,7 @@ impl Assistant {
                 )
             }),
             Action::Help => Ok(match self.recording() {
-                Some((_, app)) => still_recording(app),
+                Some((job, app)) => still_recording(job, app),
                 None => tr(
                     no,
                     "Say “Record my meeting” or “Stop recording”.",
@@ -325,7 +335,7 @@ impl Assistant {
                 ),
             }),
             Action::Start(app) => self.start(app, origin, dir, prefs, stop, no),
-        })
+        }
     }
 
     fn start(
@@ -777,6 +787,28 @@ mod tests {
     }
 
     #[test]
+    fn a_signalled_stop_reports_progress_without_releasing_capture_early() {
+        for no in [false, true] {
+            let job = Arc::new(Job::new(no, false));
+            job.update(Phase::Recording("Teams"), "Recording Teams".into());
+            let assistant = Assistant {
+                jobs: vec![job.clone()],
+            };
+            job.stop.store(true, Ordering::Release);
+            let message = assistant.status().unwrap();
+            let active = assistant.active();
+            let blocked = assistant.check_start(no).is_err();
+            job.update(Phase::Saving { text: true }, "Saving".into());
+            let saving = assistant.status().unwrap();
+            drop(Done(job));
+            assert!(message.starts_with(if no { "Stopper" } else { "Stopping" }));
+            assert!(active && blocked);
+            assert_eq!(saving, "Saving");
+            assert!(!assistant.active());
+        }
+    }
+
+    #[test]
     fn scoped_stop_checks_the_bound_app_even_after_a_foreground_switch() {
         let job = Arc::new(Job::new(false, false));
         job.update(Phase::Recording("Teams"), String::new());
@@ -786,8 +818,13 @@ mod tests {
         let prefs = Prefs::from_settings(Some(&serde_json::json!({})));
         let mut ask = |text: &str| {
             assistant
-                .handle(text, (0, 0), Path::new(""), &prefs, &AtomicBool::new(false))
-                .unwrap()
+                .handle(
+                    parse(text).unwrap(),
+                    (0, 0),
+                    Path::new(""),
+                    &prefs,
+                    &AtomicBool::new(false),
+                )
                 .unwrap()
         };
         assert!(ask("Stop recording on Slack").contains("Teams"));
@@ -856,8 +893,13 @@ mod tests {
         assert!(!is_set(&stop_button));
         let prefs = Prefs::from_settings(Some(&serde_json::json!({})));
         assistant
-            .handle("Stop recording", (0, 0), Path::new(""), &prefs, &cancel)
-            .unwrap()
+            .handle(
+                parse("Stop recording").unwrap(),
+                (0, 0),
+                Path::new(""),
+                &prefs,
+                &cancel,
+            )
             .unwrap();
         assert!(is_set(&stop_button));
         assert!(!is_set(&first.cancel_text));
@@ -889,13 +931,12 @@ mod tests {
         let prefs = Prefs::from_settings(Some(&serde_json::json!({})));
         assistant
             .handle(
-                "Cancel transcription",
+                parse("Cancel transcription").unwrap(),
                 (0, 0),
                 Path::new(""),
                 &prefs,
                 &AtomicBool::new(false),
             )
-            .unwrap()
             .unwrap();
         assert!(!is_set(&assistant.jobs[0].cancel_text));
         assert!(is_set(&assistant.jobs[1].cancel_text));

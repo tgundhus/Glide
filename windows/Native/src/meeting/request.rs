@@ -73,16 +73,31 @@ pub(super) fn parse(text: &str) -> Option<(Action, bool)> {
         r"(?: (?:on|in|på|i) (?P<tail>teams|zoom|slack|discord|webex))?$"
     )).unwrap()
     });
+    fn strip_courtesy(text: &str) -> &str {
+        let text = PREFIX.find(text).map_or(text, |m| &text[m.end()..]);
+        SUFFIX.find(text).map_or(text, |m| &text[..m.start()])
+    }
     let text = text
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase();
-    let phrase = PREFIX.replace(text.trim_end_matches(['?', '.', '!']), "");
-    let phrase = SUFFIX.replace(&phrase, "");
-    let no = NO.is_match(&phrase);
-    let action = if let Some(m) = STOP.captures(&phrase) {
-        let mut scope = phrase.contains("huddle").then_some("slack");
+    let text = text.trim_end_matches(['?', '.', '!']);
+    let phrase = strip_courtesy(text);
+    let no = NO.is_match(phrase);
+    // Recognizers can punctuate the wake word and add two tails such as
+    // “nå, takk”. Keep the original, stricter phrase for starting capture.
+    let wake = crate::natural::without_wake(text);
+    let control = if wake.len() < text.len() {
+        strip_courtesy(wake)
+    } else {
+        phrase
+    };
+    let control = SUFFIX
+        .find(control)
+        .map_or(control, |m| &control[..m.start()]);
+    let action = if let Some(m) = STOP.captures(control) {
+        let mut scope = control.contains("huddle").then_some("slack");
         for app in m.iter().skip(1).flatten() {
             if scope.is_some_and(|s| s != app.as_str()) {
                 return Some((Action::Help, no));
@@ -90,11 +105,11 @@ pub(super) fn parse(text: &str) -> Option<(Action, bool)> {
             scope = Some(app.as_str());
         }
         Action::Stop(scope.map(str::to_owned))
-    } else if STATUS.is_match(&phrase) {
+    } else if STATUS.is_match(control) {
         Action::Status
-    } else if CANCEL_TEXT.is_match(&phrase) {
+    } else if CANCEL_TEXT.is_match(control) {
         Action::CancelText
-    } else if let Some(m) = START.captures(&phrase) {
+    } else if let Some(m) = START.captures(phrase) {
         let app = m.name("en").or_else(|| m.name("no"));
         let tail = m.name("tail");
         if m.name("huddle").is_some() {
@@ -108,7 +123,7 @@ pub(super) fn parse(text: &str) -> Option<(Action, bool)> {
         } else {
             Action::Start(app.or(tail).map(|a| a.as_str().to_owned()))
         }
-    } else if PRIVATE.is_match(&phrase) {
+    } else if PRIVATE.is_match(control) {
         Action::Help
     } else {
         return None;
@@ -153,6 +168,74 @@ mod tests {
             "Send the recording to Sam",
         ] {
             assert!(matches!(parse(query), Some((Action::Help, _))), "{query}");
+        }
+    }
+
+    #[test]
+    fn punctuated_wake_words_keep_the_requested_operation_and_app() {
+        for (text, no) in [
+            ("Hey, Glide: stop recording on Teams", false),
+            ("Hei, Glide! Stopp opptaket av Teams", true),
+            ("Glide — kan du stoppe Teams-opptaket?", true),
+        ] {
+            assert_eq!(parse(text), Some((Action::Stop(Some("teams".into())), no)));
+        }
+        assert_eq!(
+            parse("Hei, Glide! Tar du fortsatt opp?"),
+            Some((Action::Status, true))
+        );
+        assert_eq!(
+            parse("Hey, Glide: cancel the transcription"),
+            Some((Action::CancelText, false))
+        );
+        for text in [
+            "Hey, Glide: record my meeting",
+            "Hei, Glide! Ta opp møtet",
+            "Hey, Glide: stop recording the Slack huddle on Teams",
+            "Hei, Glide! Ikke stopp opptaket",
+            "Hey, Glide: don't stop recording",
+            "Hey, Glide: stop recording then send it",
+        ] {
+            assert!(
+                matches!(parse(text), None | Some((Action::Help, _))),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn paired_courtesy_tails_never_authorize_a_start_or_an_extra_step() {
+        for (text, no) in [
+            ("Stop recording now, please", false),
+            ("Stop recording, please.", false),
+            ("Stopp opptaket nå, takk", true),
+        ] {
+            assert_eq!(parse(text), Some((Action::Stop(None), no)), "{text}");
+        }
+        assert_eq!(
+            parse("Kan du stoppe opptaket på Teams nå, takk?"),
+            Some((Action::Stop(Some("teams".into())), true))
+        );
+        assert_eq!(
+            parse("Are you still recording now, please?"),
+            Some((Action::Status, false))
+        );
+        assert_eq!(
+            parse("Stop transcribing now, please"),
+            Some((Action::CancelText, false))
+        );
+        for text in [
+            "Record my meeting now, please",
+            "Ta opp møtet nå, takk",
+            "Stop recording on Teams in Zoom now, please",
+            "Stopp opptaket og del det nå, takk",
+            "Don't stop transcribing now, please",
+            "Write to Ida: stop recording now, please",
+        ] {
+            assert!(
+                matches!(parse(text), None | Some((Action::Help, _))),
+                "{text}"
+            );
         }
     }
 

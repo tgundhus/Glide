@@ -824,17 +824,17 @@ impl Host {
         // Mail continuations and session controls always take priority.
         let exact = command.trim_end_matches(['.', '!', '?']);
         let quick = direct_plan(exact);
-        if quick.is_none() && meeting::matches(text) {
+        if quick.is_none()
+            && let Some(command) = meeting::parse(text)
+        {
             if let Some(gate) = &self.speaker.gate {
                 gate.stop();
             }
-            if let Some(result) =
-                self.meeting
-                    .handle(text, (origin, pid), &self.dir, &self.prefs, stop)
-            {
-                self.chat.clear();
-                return result.map(Reply::Done);
-            }
+            self.chat.clear();
+            return self
+                .meeting
+                .handle(command, (origin, pid), &self.dir, &self.prefs, stop)
+                .map(Reply::Done);
         }
         let binding = (origin, pid);
         let fact = if quick.is_none() {
@@ -1536,6 +1536,38 @@ mod tests {
     }
 
     #[test]
+    fn meeting_controls_end_pending_provider_choices_and_stay_local() {
+        let mut host = catalog_host(&[]);
+        let stop = AtomicBool::new(false);
+        for (command, input, expected) in [
+            (
+                "Stop recording my Teams meeting",
+                Input::Typed,
+                "No meeting",
+            ),
+            (
+                "Hei, Glide! Stopp opptaket nå, takk",
+                Input::Voice(None),
+                "Ingen møteopptak",
+            ),
+            (
+                "Stop transcribing now, please",
+                Input::Voice(None),
+                "No transcription",
+            ),
+            ("Tar du fortsatt opp?", Input::Typed, "Ingen møteopptak"),
+        ] {
+            host.chat = chat::Chat::awaiting_choice();
+            let outcome = host.submit(command.into(), 11, 22, input, &stop).unwrap();
+            assert!(
+                matches!(outcome, Reply::Done(ref text) if text.starts_with(expected)),
+                "{command}"
+            );
+            assert!(host.chat.expires_in().is_none());
+        }
+    }
+
+    #[test]
     fn local_results_retire_unanswered_provider_choices() {
         let stop = AtomicBool::new(false);
         let mut host = catalog_host(&[]);
@@ -2005,7 +2037,9 @@ mod tests {
             "Kan du åpne e-posten min og vise meg hvilke møter jeg har i dag?",
         ] {
             assert!(
-                !messages::matches(text) && !meeting::matches(text) && !calculator::matches(text)
+                !messages::matches(text)
+                    && meeting::parse(text).is_none()
+                    && !calculator::matches(text)
             );
             let normalized = natural::normalize(text);
             assert!(

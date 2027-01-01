@@ -102,7 +102,8 @@ Windows source paths below are relative to `windows/` except for the Worker.
 | `Native/src/downloads.rs`, `memory.rs` | ~610, ~700 | Verified pack installation and opt-in local activity history |
 | `Native/src/mail.rs`, `mail/{browser,compose,navigation}.rs` | ~370, ~780, ~340, ~910 | Account and browser evidence, pending mail drafts and calendar routing |
 | `Native/src/messages.rs`, `messages/teams.rs` | ~420, ~530 | Chat selection, current recipient checks and draft policy |
-| `Native/src/meeting.rs`, `transcript.rs`, `transcript/{memory,names,review}.rs` | ~620, ~240, ~260, ~600, ~430 | Bound call recording, speaker analysis status, verified name matching and opt-in named transcripts |
+| `Native/src/meeting.rs`, `transcript.rs`, `transcript/{memory,names,review}.rs` | ~990, ~240, ~260, ~600, ~430 | Bound call recording, speaker analysis status, verified name matching and opt-in named transcripts |
+| `Native/src/meeting/{request,tracks}.rs` | ~350, ~460 | Local meeting commands and recovery of the microphone and call WAV files after interrupted writes |
 | `Native/src/chat.rs`, `chat/response.rs`, `questions.rs` | ~610, ~45, ~1,360 | Question routing, shared reply validation, foreground checks and scoped in-memory history |
 | `Native/src/client.rs`, `client/{models,process,trust,wire}.rs` | ~600, ~430, ~480, ~400, ~750 | Verified CLI providers, model selection, attachments and transport |
 | `Native/src/provider.rs`, `provider/{wire,winhttp,tests}.rs` | ~220, ~320, ~320, ~620 | Loopback and gateway questions, streamed responses and fixtures |
