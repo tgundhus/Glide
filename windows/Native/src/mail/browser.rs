@@ -108,6 +108,35 @@ fn account(
     }
 }
 
+// The generated route uses unpadded dates. A calendar can render the same
+// day with two-digit month or day components after selecting an account.
+fn calendar_path(expected: &str, observed: &str) -> bool {
+    let observed = observed.strip_suffix('/').unwrap_or(observed);
+    if expected == observed {
+        return true;
+    }
+    if expected.is_empty() {
+        return matches!(
+            observed,
+            "r" | "r/day" | "r/week" | "r/month" | "view/day" | "view/week" | "view/month"
+        );
+    }
+    let mut date = observed.rsplitn(3, '/');
+    let (Some(day), Some(month), Some(prefix)) = (date.next(), date.next(), date.next()) else {
+        return false;
+    };
+    fn unpad(part: &str) -> &str {
+        match part.as_bytes() {
+            [b'0', b'1'..=b'9'] => &part[1..],
+            _ => part,
+        }
+    }
+    let mut wanted = expected.rsplitn(3, '/');
+    wanted.next() == Some(unpad(day))
+        && wanted.next() == Some(unpad(month))
+        && wanted.next() == Some(prefix)
+}
+
 fn destination(expected: &str, observed: &str) -> bool {
     let Some((host, hint)) = expected
         .strip_prefix("https://")
@@ -136,19 +165,7 @@ fn destination(expected: &str, observed: &str) -> bool {
         let Some(path) = re!(r"\Acalendar/(?:(?:u/)?[0-9]{1,3}/)?(.*)\z").captures(path) else {
             return false;
         };
-        return fragment.is_empty()
-            && (path[1].trim_end_matches('/') == expected
-                || expected.is_empty()
-                    && matches!(
-                        &path[1],
-                        "r" | "r/"
-                            | "r/day"
-                            | "r/week"
-                            | "r/month"
-                            | "view/day"
-                            | "view/week"
-                            | "view/month"
-                    ));
+        return fragment.is_empty() && calendar_path(expected, &path[1]);
     }
     match host {
         "mail.google.com" => {
@@ -538,6 +555,37 @@ mod tests {
             today,
             "calendar.google.com/calendar/u/2/r/day/2026/1/5"
         ));
+    }
+
+    #[test]
+    fn calendar_redirects_may_pad_the_date_but_cannot_change_it() {
+        for (host, route) in [
+            ("calendar.google.com", "r/day"),
+            ("outlook.office.com", "view/day"),
+            ("outlook.live.com", "view/day"),
+        ] {
+            let wanted = format!("https://{host}/calendar/{route}/2027/1/4");
+            let seen =
+                |path: &str| destination(&wanted, &format!("{host}/calendar/0/{route}/{path}"));
+            for path in ["2027/01/04", "2027/1/04/", "2027/01/4"] {
+                assert!(seen(path), "{path}");
+            }
+            for path in [
+                "2027/01/05",
+                "2028/01/04",
+                "2027/10/04",
+                "2027/01/004",
+                "2027/01/04/other",
+                "2027/01/04#other",
+                "2027/01/04?authuser=1",
+            ] {
+                assert!(!seen(path), "{path}");
+            }
+            assert!(!destination(
+                &wanted,
+                &format!("{host}/calendar/0/view/week/2027/01/04")
+            ));
+        }
     }
 
     #[test]
