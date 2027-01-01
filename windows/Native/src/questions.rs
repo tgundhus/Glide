@@ -191,12 +191,18 @@ fn last_question(answer: &str) -> Option<String> {
     let prefix = answer
         .trim_end_matches([' ', '\r', '\n', '”', '"', '»', '*'])
         .strip_suffix('?')?;
-    Some(normalize(
-        prefix
-            .rsplit(['.', '!', '?', '\n'])
-            .next()
-            .unwrap_or_default(),
-    ))
+    // Periods in a build number or a decimal don't start a new sentence.
+    let bytes = prefix.as_bytes();
+    let start = prefix
+        .rmatch_indices(['.', '!', '?', '\n'])
+        .find(|&(i, mark)| {
+            !(mark == "."
+                && i > 0
+                && bytes[i - 1].is_ascii_digit()
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
+        })
+        .map_or(0, |(i, _)| i + 1);
+    Some(normalize(&prefix[start..]))
 }
 
 fn clarification(answer: &str) -> Clarification {
@@ -1090,6 +1096,35 @@ mod tests {
             false,
         );
         assert_eq!(h.messages("Why?", &game, MODEL, true, false).len(), 2);
+    }
+
+    #[test]
+    fn version_numbers_preserve_only_the_final_clarification() {
+        let mut h = History::default();
+        let game = target("Wow");
+        for (prompt, reply) in [
+            ("Are you playing version 11.0.5?", "No"),
+            ("Er det versjon 11.0.5?", "Ja"),
+            ("Classic or Retail 11.0.5?", "Classic"),
+            ("Er det Classic eller Retail 11.0?", "Retail"),
+            ("Version 11.0.5. Is it above 3.5?", "Yes"),
+        ] {
+            h.clear();
+            h.remember(FIRST, prompt, &game, MODEL, true);
+            let messages = h.messages(reply, &game, MODEL, true, false);
+            assert_eq!(messages.len(), 4, "{prompt}");
+            assert_eq!(messages[2]["content"], prompt);
+        }
+        for prompt in [
+            "Are you playing version 11.0.5? Should I proceed?",
+            "Can I send 2.5?",
+            "Is it 11.0.5. Which version?",
+        ] {
+            h.clear();
+            h.remember(FIRST, prompt, &game, MODEL, true);
+            assert_eq!(h.route("Yes", &game, MODEL, true), Route::Review);
+            assert_eq!(h.route("No", &game, MODEL, true), Route::Review);
+        }
     }
 
     #[test]
