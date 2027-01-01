@@ -99,7 +99,7 @@ Windows source paths below are relative to `windows/` except for the Worker.
 | `Native/src/advanced.rs`, `advanced/{widgets,providers,apps,jobs}.rs` | ~880, ~590, ~650, ~350, ~270 | Full native settings, masked tokens, shortcuts, approved apps and asynchronous jobs |
 | `Native/src/aliases.rs`, `advanced/vocabulary.rs` | ~470, ~290 | Strict reviewed JSON imports, encrypted spelling hints and staged Apps edits. Hints never authorize a target |
 | `Native/src/downloads.rs`, `memory.rs` | ~610, ~700 | Verified pack installation and opt-in local activity history |
-| `Native/src/mail.rs`, `mail/{browser,compose,navigation}.rs` | ~370, ~480, ~340, ~550 | Account and browser evidence, pending mail drafts and calendar routing |
+| `Native/src/mail.rs`, `mail/{browser,compose,navigation}.rs` | ~370, ~780, ~340, ~910 | Account and browser evidence, pending mail drafts and calendar routing |
 | `Native/src/messages.rs`, `messages/teams.rs` | ~420, ~530 | Chat selection, current recipient checks and draft policy |
 | `Native/src/meeting.rs`, `transcript.rs`, `transcript/{memory,names,review}.rs` | ~620, ~240, ~260, ~600, ~430 | Bound call recording, speaker analysis status, verified name matching and opt-in named transcripts |
 | `Native/src/chat.rs`, `questions.rs` | ~430, ~1,360 | Question routing, foreground checks and scoped in-memory history |

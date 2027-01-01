@@ -31,20 +31,34 @@ fn day(date: &str) -> &'static str {
 }
 
 fn schedule(phrase: &str) -> Option<&'static str> {
+    let lead = re!(
+        r"^(?:show me|tell me|check|see|find out|vis(?:e)? meg|sjekk(?:e)?|se|finn ut|fortell meg) "
+    );
+    let question = match lead.find(phrase) {
+        Some(prefix) => &phrase[prefix.end()..],
+        None if re!(r"^(?:if|whether|om) ").is_match(phrase) => return None,
+        None => phrase,
+    };
+    if let Some(m) = re!(
+        r"^(?:what(?:['’]s| is| do i have| have i got| i have) (?:on|in)|hva (?:(?:som )?står|har jeg|jeg har) (?:i|på)) ",
+        r"(today['’]s|tomorrow['’]s|dagens|morgendagens) (?:calendar|schedule|agenda|kalender(?:en)?|planen|agendaen)$"
+    ).captures(question) {
+        return Some(day(&m[1]));
+    }
     let m = re!(
-        r"^(?:(?:show me|check|vis(?:e)? meg|sjekk(?:e)?) )?",
-        r"(?:what (?:do i have|have i got|i have)(?: (?:on|in) (?:my |the )?(?:calendar|schedule|agenda))?",
-        r"|what(?:['’]s| is) (?:on|in) (?:my |the )?(?:calendar|schedule|agenda)",
-        r"|what (?:meetings|appointments) (?:do i have|have i got|i have)",
+        r"^(?:what (?:do i have|have i got|i have|am i doing)(?: on| planned| scheduled| (?:on|in) (?:my |the )?(?:calendar|schedule|agenda))?",
+        r"|what(?:['’]s| is) (?:(?:(?:on|in) (?:my |the )?|my )(?:calendar|schedule|agenda)|planned|scheduled)",
+        r"|what (?:meetings|appointments|plans) (?:do i have|have i got|i have)",
         r"|what (?:does my (?:day|schedule|calendar) look|my (?:day|schedule|calendar) looks) like",
-        r"|(?:do i have|(?:check|see) (?:if|whether) i have) (?:any )?(?:meetings|appointments)",
-        r"|hvilke (?:møter|avtaler) (?:har jeg|jeg har)",
-        r"|(?:har jeg|(?:sjekk(?:e)?|se) om jeg har) (?:noen )?(?:møter|avtaler)",
-        r"|hva (?:har jeg|jeg har)(?: (?:i|på) (?:kalenderen|agendaen|planen)(?: min)?)?",
-        r"|hva (?:som )?står (?:i|på) (?:kalenderen|agendaen|planen)(?: min)?",
-        r"|hvordan (?:ser (?:dagen|kalenderen) min|(?:dagen|kalenderen) min ser) ut)",
+        r"|how (?:does my day look|my day looks)|how(?:['’]s| is) my day looking",
+        r"|(?:do i have|(?:if|whether) i have) (?:anything|(?:any )?(?:plans|meetings|appointments))(?: on my calendar| planned| scheduled)?",
+        r"|hvilke (?:møter|avtaler|planer) (?:har jeg|jeg har)",
+        r"|(?:har jeg|om jeg har) (?:noe|(?:noen )?(?:møter|avtaler|planer))(?: i kalenderen(?: min)?| planlagt| på (?:agendaen|planen))?",
+        r"|hva (?:har jeg|jeg har|skal jeg|jeg skal)(?: planlagt| (?:i|på) (?:kalenderen|agendaen|planen)(?: min)?)?",
+        r"|hva (?:som )?står (?:i|på) (?:kalenderen|agendaen|planen|programmet)(?: min)?",
+        r"|hvordan (?:ser (?:(?:dagen|kalenderen|timeplanen)(?: min)?|min dag)|(?:dagen|kalenderen|timeplanen)(?: min)? ser) ut)",
         r" (?:for )?(today|tomorrow|i ?dag|i ?(?:morgen|morra|morgon))$"
-    ).captures(phrase)?;
+    ).captures(question)?;
     Some(day(&m[1]))
 }
 
@@ -56,7 +70,19 @@ pub(super) fn message_read(phrase: &str) -> bool {
         && re!(r"\b(?:inbox(?:en)?|innboks(?:en|a)?|mail(?:box|en)?|e[ -]?mails?|e[ -]?post(?:en|er|ene)?|postkass(?:a|en|e)|outlook|gmail)\b").is_match(phrase)
 }
 
+// A wake word can include a comma that would otherwise split a single
+// calendar question into two steps. Leave compose and search text untouched.
+fn without_wake(phrase: &str) -> &str {
+    let rest = crate::natural::without_wake(phrase);
+    if rest.len() == phrase.len() {
+        phrase
+    } else {
+        super::polite(rest)
+    }
+}
+
 pub(super) fn mentions(phrase: &str) -> bool {
+    let phrase = without_wake(phrase);
     let Some(rest) = verb(phrase) else {
         return schedule(phrase).is_some() || message_read(phrase);
     };
@@ -133,7 +159,7 @@ pub(super) fn parse(phrase: &str) -> Option<Plan> {
     if phrase.encode_utf16().count() > 600 || phrase.chars().any(char::is_control) {
         return None;
     }
-    let s = phrase.to_lowercase();
+    let s = without_wake(phrase).to_lowercase();
     let mut plan = Plan::default();
     let parts: Vec<_> = re!(r"(?:[,.;]?\s+(?:and then|and after that|and|then|og så|og deretter|og etterpå|og|deretter|så|etterpå)\s+|[,.;]\s+)")
         .split(&s)
@@ -166,14 +192,10 @@ pub(super) fn parse(phrase: &str) -> Option<Plan> {
             if i != 0 || parts.len() > 2 {
                 return None;
             }
-            if parts.len() == 1
-                && let Some(calendar) = named_calendar(rest)
-            {
-                return Some(calendar);
-            }
             // Keep the exact account on a following calendar step. Resolution
             // must still find a single approved mailbox before either launch.
-            plan = named(rest.strip_suffix(" min").unwrap_or(rest))?;
+            plan = named_calendar(rest)
+                .or_else(|| named(rest.strip_suffix(" min").unwrap_or(rest)))?;
             continue;
         };
         let noun = &m[3];
@@ -221,13 +243,19 @@ pub(super) fn parse(phrase: &str) -> Option<Plan> {
         };
         plan.views.push(view);
     }
-    if plan.named.is_some() && plan.views.get(1) == Some(&"mail") {
+    if plan.named.is_some()
+        && !matches!(
+            plan.views.as_slice(),
+            [_] | ["mail", "calendar" | "today" | "tomorrow"] | ["calendar", "today" | "tomorrow"]
+        )
+    {
         return None;
     }
     // The dated view already opens the calendar. Only fold the two steps
     // after checking both clauses against the same account and provider.
-    if matches!(plan.views.as_slice(), ["calendar", "today" | "tomorrow"]) {
-        plan.views.remove(0);
+    let views = plan.views.strip_prefix(&["mail"]).unwrap_or(&plan.views);
+    if matches!(views, ["calendar", "today" | "tomorrow"]) {
+        plan.views.remove(plan.views.len() - 2);
     }
     (!plan.views.is_empty()).then_some(plan)
 }
@@ -551,8 +579,32 @@ mod tests {
         let days = parse("Check my meetings today and show my meetings tomorrow").unwrap();
         assert_eq!(days.views, ["today", "tomorrow"]);
         assert!(target.web_views(&days.views, date).is_none());
+        let days = parse("What do I have today and what do I have tomorrow").unwrap();
+        assert_eq!(days.views, ["today", "tomorrow"]);
         assert!(parse("Open Google Calendar and check my Outlook calendar today").is_none());
         assert!(parse("Open my work inbox and check my other calendar today").is_none());
+    }
+
+    #[test]
+    fn inbox_and_dated_calendar_preserve_provider_without_an_extra_navigation() {
+        for (text, provider) in [
+            (
+                "Open Gmail, open my calendar and show me tomorrow's meetings",
+                "Gmail",
+            ),
+            (
+                "Åpne Outlook, gå til kalenderen og vis meg avtalene mine i morgen",
+                "Outlook",
+            ),
+        ] {
+            let request = parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(request.provider, Some(provider));
+            assert_eq!(request.views, ["mail", "tomorrow"]);
+            let target = resolve(&Value::Null, false, &request, false).unwrap();
+            let (_, calendar) = target.web_views(&request.views, (2026, 12, 31)).unwrap();
+            assert!(calendar.unwrap().ends_with("/day/2027/1/1"));
+        }
+        assert!(parse("Open Gmail, open Outlook calendar and show tomorrow's meetings").is_none());
     }
 
     #[test]
@@ -623,6 +675,18 @@ mod tests {
                 "Open my email inbox, then show me what’s on my schedule tomorrow",
                 None,
             ),
+            (
+                "Open my email and tell me what appointments I have tomorrow",
+                None,
+            ),
+            (
+                "Open Gmail and tell me if I have meetings on my calendar tomorrow",
+                Some("Gmail"),
+            ),
+            (
+                "Åpne Outlook og finn ut om jeg har noen avtaler i kalenderen min i morgen",
+                Some("Outlook"),
+            ),
         ] {
             assert!(mentions(phrase), "{phrase}");
             let plan = parse(phrase).unwrap_or_else(|| panic!("{phrase}"));
@@ -645,9 +709,44 @@ mod tests {
             "Sjekk om jeg har møter i morgen og send melding",
             "Open my inbox and check whether I have any meetings next week",
             "If I have a meeting tomorrow open Outlook",
+            "Open my email and tell Alex what appointments I have tomorrow",
+            "Open my email and tell me what appointments I have tomorrow and invite Alex",
+            "Glide, ikke sjekk kalenderen i morgen",
+            "Open Gmail and tell me if I have meetings on my colleague's calendar tomorrow",
+            "Fortell meg hva jeg skal i morgen og send en e-post",
+            "Tell me what's on today's agenda tomorrow",
+            "If I have anything on my calendar tomorrow",
+            "Om jeg har noen møter i kalenderen min i morgen",
+            "Tell me what appointments I have on Friday",
             "What is tomorrow",
         ] {
             assert!(parse(phrase).is_none(), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn schedule_questions_keep_the_explicit_day_in_both_languages() {
+        for text in [
+            "Do I have anything on my calendar tomorrow?",
+            "What do I have planned for tomorrow?",
+            "What have I got on tomorrow?",
+            "How’s my day looking tomorrow?",
+            "Tell me what’s on tomorrow’s agenda.",
+            "Hey Glide: tell me what appointments I have tomorrow.",
+            "Glide, hva skal jeg i morgen?",
+            "Hei, Glide — kan du sjekke om jeg har møter i morgen?",
+            "Hva skal jeg i morgen?",
+            "Har jeg noen møter i kalenderen min i morgen?",
+            "Fortell meg hvilke planer jeg har i morra.",
+            "Hva står på programmet imorgen?",
+        ] {
+            assert!(!crate::messages::matches(text), "{text}");
+            let normalized = crate::natural::normalize(text);
+            assert!(!crate::messages::matches(&normalized), "{text}");
+            assert!(super::super::matches(&normalized), "{text}");
+            let plan = parse(super::super::polite(&normalized)).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(plan.views, ["tomorrow"], "{text}");
+            assert!(plan.provider.is_none() && plan.named.is_none(), "{text}");
         }
     }
 
@@ -662,6 +761,9 @@ mod tests {
             "Vis kalenderen for work@example.org i morgen",
             "Åpne Google-kalenderen til work krøllalfa example punktum org i morgen",
             "Check my work Gmail calendar tomorrow",
+            "Open my work calendar and show me tomorrow’s meetings",
+            "Open my work Google calendar and tell me what appointments I have tomorrow",
+            "Åpne kalenderen for work@example.org og sjekk Google-kalenderen i morgen",
         ] {
             assert!(super::super::matches(phrase), "{phrase}");
             assert!(crate::plan::parse(phrase).is_none(), "{phrase}");
@@ -674,7 +776,15 @@ mod tests {
             );
             assert!(resolve(&profile, true, &plan, true).is_err());
         }
+        let today = parse("Åpne kalenderen for work@example.org og vis meg dagens møter").unwrap();
+        assert_eq!(today.views, ["today"]);
+        assert_eq!(
+            resolve(&profile, false, &today, true).unwrap(),
+            Target::Google(Some("work@example.org"))
+        );
         let wrong = parse("Open Outlook calendar for work@example.org today").unwrap();
+        assert!(resolve(&profile, false, &wrong, true).is_err());
+        let wrong = parse("Open my work calendar and check my Outlook calendar tomorrow").unwrap();
         assert!(resolve(&profile, false, &wrong, true).is_err());
         profile["Mail"]
             .as_array_mut()
@@ -682,6 +792,13 @@ mod tests {
             .push(json!({"Provider":"Outlook", "Address":"work@example.net"}));
         let ambiguous = parse("Open my work calendar today").unwrap();
         assert!(resolve(&profile, false, &ambiguous, true).is_err());
+        let ambiguous = parse("Open my work calendar and check tomorrow's agenda").unwrap();
+        assert!(resolve(&profile, false, &ambiguous, true).is_err());
+        let gmail = parse("Open my work Gmail calendar and check tomorrow's agenda").unwrap();
+        assert_eq!(
+            resolve(&profile, false, &gmail, true).unwrap(),
+            Target::Google(Some("work@example.org"))
+        );
         for phrase in [
             "Open calendar for Friday",
             "Open calendar for work@example.org tomorrow and send an email",
@@ -689,6 +806,12 @@ mod tests {
             "Open my work calendar today tomorrow",
             "Check my Outlook Google calendar today",
             "Open my work calendar for today at noon",
+            "Open my work calendar and check my home calendar tomorrow",
+            "Open my work Google calendar and check my Outlook calendar tomorrow",
+            "Open my work calendar and open mail",
+            "Open my work calendar and show me my schedule",
+            "Open my work calendar today and check tomorrow's agenda",
+            "Open my work calendar and show me today's meetings and send them",
         ] {
             assert!(parse(phrase).is_none(), "{phrase}");
         }
