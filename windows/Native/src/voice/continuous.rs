@@ -567,7 +567,7 @@ fn same_dictation(first: &str, second: &str) -> bool {
         };
         // “Type Hello.” loses the period during command parsing. Strip
         // only that same suffix from the quoted payload, never a different one.
-        let command = plain_command(other);
+        let command = other.trim_end_matches(['.', '!', ' ']);
         let expected = body.strip_suffix(&other[command.len()..]).unwrap_or(body);
         crate::navigation::Request::writes_literal(command, expected)
             && !crate::messages::matches(command)
@@ -611,25 +611,30 @@ impl Utterances {
                 r"please|can you|could you|would you|nei|vent|eller nei|unnskyld|jeg mente|jeg mener|",
                 r"vennligst|vær så snill|kan du|vil du|du må|du skal|",
                 r"(?:stopp?|cancel|avbryt)(?: that| it| this| det| den| dette)?)[ ,.:;!?…–—-]+)*",
-                r"(?:(?:cancel (?:the|this|that) message|avbryt (?:meldingen|meldinga)|",
+                r"(?:(?:cancel (?:sending|(?:the|this|that) (?:message|e-?mail))|",
+                r"avbryt (?:melding(?:en|a)|sending(?:en|a)?|e-?posten)|",
                 r"cancel|stop|never ?mind|forget it|forget that|avbryt|stopp|glem det|dropp det|",
                 r"la (?:det |den )?være|gjør det ikke|gjer det ikkje)",
-                r"(?: that| it| this| det| den| dette)?(?:[ ,.:;!?…–—-]+(?:please|takk))?$",
+                r"(?: that| it| this| det| den| dette)?(?:[ ,.:;!?…–—-]+(?:now|nå|please|takk)){0,2}$",
                 r"|(?:do +not|do *n['’ ]?t|not|never|ikke|ikkje|aldri)",
                 r"(?:[ ,.:;!?…–—-]*$|[ ,.:;!?…–—-]+(?:please|takk|send(?:e)?|write|type|paste|reply|tell|ask|",
                 r"message|text|share|post|open|click|press|go|call|hit (?:the )?send|do (?:it|that|this|anything)|",
+                r"e-?mail|record|start (?:recording|(?:a |the )?meeting recording)|",
+                r"ta opp|starte? (?:møte)?opptak(?:et)?|",
                 r"skriv|lim|svar|spør|del|åpne|klikk|trykk|gå|gjør|gjer|ring)\b))"
             )).unwrap()
+        });
+        static END_LISTENING: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"^(?:(?:stop|finish) listening|(?:slutte?|stoppe?) å lytt[ea]|",
+                r"(?:stoppe?|avslutte?) lytting(?:en|a)?)",
+                r"(?:[ ,.:;!?…–—-]+(?:now|nå|please|thanks|takk|vær så snill)){0,2}$"
+            ))
+            .unwrap()
         });
         static CORRECTION: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
             r"(?i)^(?:no|nei|sorry|actually|wait|i mean|i meant|scratch that|make that|eller nei|unnskyld|jeg mente|jeg mener)(?:,| -|:)? (.{3,})$").unwrap()
-        });
-        static NAVIGATION: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-                r"(?i)^(?:open|go to|switch to|navigate to|take me to|åpne|gå til|bytt til)$",
-            )
-            .unwrap()
         });
         static DICTATION: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
@@ -640,22 +645,14 @@ impl Utterances {
         let normalized = plain_command(&text).to_lowercase();
         // Apply the same wake words and polite lead-ins as command routing,
         // only for recognizing controls. Keep the original transcript intact.
-        let control = crate::natural::control_phrase(&normalized);
-        if CANCEL.is_match(&normalized)
-            || (control.len() < normalized.len() && CANCEL.is_match(control))
-        {
+        let phrase = normalized.trim_end_matches([' ', ':', ';', '–', '—', '-']);
+        let control = crate::natural::control_phrase(phrase);
+        if CANCEL.is_match(phrase) || (control.len() < phrase.len() && CANCEL.is_match(control)) {
             s.cancel_action.store(true, Ordering::Release);
             s.stop(None);
             return false;
         }
-        if matches!(
-            control,
-            "stop listening"
-                | "finish listening"
-                | "slutt å lytte"
-                | "stopp lytting"
-                | "avslutt lyttingen"
-        ) {
+        if END_LISTENING.is_match(control) {
             s.stop(None);
             return false;
         }
@@ -690,7 +687,7 @@ impl Utterances {
             {
                 self.fragment = Some((fragment, since, prior));
                 return false;
-            } else if NAVIGATION.is_match(&fragment.text)
+            } else if crate::natural::navigation_intro(&fragment.text)
                 && let Some(rest) = CORRECTION.captures(&joined)
             {
                 // Restart an unfinished navigation request without changing a
@@ -736,9 +733,13 @@ impl Utterances {
                 s.commands.pop_back();
                 self.previous = None;
             }
+            let mut prefix = plain_command(&joined);
+            if prefix.ends_with(':') && crate::natural::navigation_intro(prefix) {
+                prefix = prefix.trim_end_matches([':', ' ']);
+            }
             self.fragment = Some((
                 Transcript {
-                    text: plain_command(&joined).to_owned(),
+                    text: prefix.to_owned(),
                     language,
                 },
                 at,
@@ -754,7 +755,9 @@ impl Utterances {
                 && self.previous.as_ref().is_some_and(|(last, time, prior)| {
                     *prior == scope
                         && at.saturating_duration_since(*time) < Duration::from_secs(3)
-                        && (plain_command(last) == plain_command(&key)
+                        && (*last == key
+                            || plain_command(last) == plain_command(&key)
+                                && !crate::navigation::Request::different_writes(last, &key)
                             || same_dictation(last, &key))
                 })
         {
@@ -1033,6 +1036,61 @@ mod tests {
             Utterances::default().accept(&mut state, line(phrase), Instant::now(), APP);
             assert_eq!(state.commands, [command(phrase, false)]);
             assert!(!state.cancel_action.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn polite_listening_stops_drop_queued_work_and_keep_the_active_task() {
+        for phrase in [
+            "Stop listening, please.",
+            "Hey, Glide: stop listening now, thanks!",
+            "Could you finish listening, please?",
+            "Hei Glide, stopp å lytte:",
+            "Slutt å lytte, takk!",
+            "Kan du slutte å lytte nå, takk?",
+            "Avslutt lyttingen nå.",
+        ] {
+            let mut state = State::default();
+            state.commands.push_back(command("Open Calculator", false));
+            Utterances::default().accept(&mut state, line(phrase), Instant::now(), APP);
+            assert!(state.stopped && state.commands.is_empty(), "{phrase}");
+            assert!(!state.cancel_action.load(Ordering::Acquire), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn explicit_recording_and_delivery_negations_cancel_active_and_queued_work() {
+        for phrase in [
+            "Don't record this.",
+            "Please do not start recording.",
+            "Ikke ta opp møtet.",
+            "Hei Glide, ikke start opptak.",
+            "Ikkje start møteopptaket!",
+            "Don’t email Alex.",
+            "Cancel sending.",
+            "Avbryt sendingen nå, takk!",
+        ] {
+            let mut state = State::default();
+            state
+                .commands
+                .push_back(command("Record this meeting", false));
+            Utterances::default().accept(&mut state, line(phrase), Instant::now(), APP);
+            assert!(state.stopped && state.commands.is_empty(), "{phrase}");
+            assert!(state.cancel_action.load(Ordering::Acquire), "{phrase}");
+        }
+        for phrase in [
+            "Stop recording.",
+            "Slutt å ta opp møtet.",
+            "How do I stop listening?",
+            "Stop listening to music.",
+            "Type «Stop listening now»",
+            "Write Don't record this.",
+            "Skriv til Kari: Avbryt sendingen.",
+        ] {
+            let mut state = State::default();
+            Utterances::default().accept(&mut state, line(phrase), Instant::now(), APP);
+            assert_eq!(state.commands, [command(phrase, false)]);
+            assert!(!state.stopped && !state.cancel_action.load(Ordering::Acquire));
         }
     }
 
@@ -1490,6 +1548,56 @@ mod tests {
                     "{sequence:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn repeat_detection_preserves_distinct_literal_punctuation() {
+        let now = Instant::now();
+        for (plain, changed) in [
+            ("Type Coming", "Type Coming?"),
+            ("Skriv Hei", "Skriv Hei,"),
+            ("Type Hello", "Type Hello…"),
+        ] {
+            let (intro, body) = plain.split_once(' ').unwrap();
+            for sequence in [
+                vec![plain, changed],
+                vec![intro, body, changed],
+                vec![changed, intro, body],
+            ] {
+                let mut speech = Utterances::default();
+                let mut state = State::default();
+                for phrase in &sequence {
+                    speech.accept(&mut state, line(phrase), now, APP);
+                }
+                assert_eq!(state.commands.len(), 2, "{sequence:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_polite_navigation_fragment_can_be_corrected_without_erasing_prior_work() {
+        let now = Instant::now();
+        for (prefix, correction, expected) in [
+            ("Hey Glide, open:", "Actually, open Notepad", "open Notepad"),
+            ("Kan du åpne", "Nei, åpne Teams", "åpne Teams"),
+            (
+                "Please switch to",
+                "Wait, open Calculator",
+                "open Calculator",
+            ),
+            ("Åpne:", "Teams", "Åpne Teams"),
+        ] {
+            let mut speech = Utterances::default();
+            let mut state = State::default();
+            for phrase in ["Next tab", prefix, correction] {
+                speech.accept(&mut state, line(phrase), now, APP);
+            }
+            assert_eq!(
+                state.commands,
+                [command("Next tab", false), command(expected, true)],
+                "{prefix}"
+            );
         }
     }
 

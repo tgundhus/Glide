@@ -82,6 +82,15 @@ pub(crate) fn split_dictation(intro: &str, body: &str) -> Option<String> {
     crate::navigation::Request::writes_literal(&quoted, body).then_some(quoted)
 }
 
+pub(crate) fn navigation_intro(text: &str) -> bool {
+    let phrase = text.trim_end_matches([' ', '.', '!', '?', ',', '…', ':']);
+    re!(
+        r"^(?:open|launch|start|go to|take me to|switch to|search for|look up|navigate to|",
+        r"åpne|gå til|søk etter|bytt til)$"
+    )
+    .is_match(courtesy(phrase))
+}
+
 // Used only while listening for another fragment. A short complete command,
 // an answer to a pending prompt and a finished quotation must never be joined.
 pub fn incomplete(text: &str) -> bool {
@@ -96,7 +105,7 @@ pub fn incomplete(text: &str) -> bool {
     {
         return false;
     }
-    if dictation_intro(phrase) {
+    if dictation_intro(phrase) || navigation_intro(phrase) {
         return true;
     }
     let stripped = courtesy(phrase);
@@ -105,8 +114,7 @@ pub fn incomplete(text: &str) -> bool {
     } else {
         stripped
     };
-    if re!(r"^(?:open|launch|start|go to|take me to|switch to|search for|look up|navigate to|",
-        r"åpne|gå til|søk etter|bytt til|i want to|i['’]d like to|jeg vil|jeg ønsker å)$",
+    if re!(r"^(?:i want to|i['’]d like to|jeg vil|jeg ønsker å)$",
         r"|(?:^| )(?:take a note|a note|note to self|et notat|notat til meg selv|list with|liste med|",
         r"what is|how much is|hva er|(?:and|then) (?:open|write|type)|(?:og|så) (?:åpne|skriv))$"
     ).is_match(phrase){return true;}

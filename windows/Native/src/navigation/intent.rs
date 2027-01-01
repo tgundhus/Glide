@@ -66,6 +66,12 @@ impl super::Request {
         matches!(parse(command), Some(Intent::Write { label, text, append: false })
             if label.is_empty() && text == expected)
     }
+
+    pub(crate) fn different_writes(first: &str, second: &str) -> bool {
+        let written =
+            |phrase: &str| parse(phrase).filter(|intent| matches!(intent, Intent::Write { .. }));
+        written(first) != written(second)
+    }
 }
 
 fn goal(text: &str, explicit: bool) -> Option<Goal> {

@@ -96,7 +96,7 @@ Windows source paths below are relative to `windows/` except for the Worker.
 | `Native/src/catalog.rs`, `catalog/{roles,windows_live,tests}.rs` | ~580, ~730, ~490, ~880 | Start entries, unambiguous roles, live window selection and synthetic bilingual routing checks |
 | `Native/src/screen.rs`, `navigation.rs`, `planning.rs` | ~980, ~830, ~200 | Live controls, local navigation and reviewed proposals |
 | `Native/src/navigation/{intent,choice,snapshot}.rs` | ~260, ~1,130, ~390 | Bilingual control requests, ranking and filtered UI Automation observations |
-| `Native/src/voice.rs`, `voice/{continuous,hints}.rs`, `veya.rs`, `executor.rs` | ~1,130, ~970, ~200, ~860, ~530 | Speech recognition and segmentation, local vocabulary, language-aware model requests and helper transport |
+| `Native/src/voice.rs`, `voice/{continuous,hints}.rs`, `veya.rs`, `executor.rs` | ~1,130, ~1,830, ~200, ~860, ~530 | Speech recognition and segmentation, local vocabulary, language-aware model requests and helper transport |
 | `Native/src/settings_ui.rs`, `settings_ui/paint.rs`, `profile.rs` | ~660, ~310, ~210 | Quick settings, rendering and profile writes |
 | `Native/src/advanced.rs`, `advanced/{widgets,providers,apps,jobs}.rs` | ~880, ~590, ~650, ~350, ~270 | Full native settings, masked tokens, shortcuts, approved apps and asynchronous jobs |
 | `Native/src/aliases.rs`, `advanced/vocabulary.rs` | ~470, ~290 | Strict reviewed JSON imports, encrypted spelling hints and staged Apps edits. Hints never authorize a target |
