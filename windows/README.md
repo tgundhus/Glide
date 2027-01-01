@@ -1,12 +1,14 @@
 # Glide for Windows
 
-**0.9.0-rc.5 · Windows 11 x64**
+**0.9.0-rc.6 · Windows 11 x64**
 
 Glide is a Rust desktop companion for English and Norwegian commands. You can open apps, navigate visible controls and prepare drafts locally. Voice models, meeting transcription and an AI provider are optional. The app, Veya worker and execution helper ship together.
 
-The [GitHub release](https://github.com/tgundhus/Glide/releases/tag/glide-v0.9.0-rc.5) contains source code. For a source checkout, see [Build and verify](#build-and-verify) for the additional runtime files you need. The steps below assume you have a packaged Windows test ZIP. Keep unsigned test builds private and include the ZIP’s SHA-256 digest with your test results.
+Use the Windows ZIP from [GitHub Releases](https://github.com/tgundhus/Glide/releases) for a ready-to-run copy. To compile a source archive, see [Build and verify](#build-and-verify).
 
 ## First run
+
+Download `Glide-Windows-x64.zip` and `Glide-Windows-x64.zip.sha256` from the same release. Run `Get-FileHash .\Glide-Windows-x64.zip -Algorithm SHA256` in PowerShell and compare the hash with the checksum file. After extraction, check **Properties → Digital Signatures** on the executable you plan to run. Stop if the hash differs, the signature is invalid or the publisher differs from the release notes.
 
 1. Quit the previous copy from the notification area. Extract the entire `Glide-Windows-x64.zip` into a fresh folder. Keep `Glide.exe`, its accompanying files and `runtime/` together.
 2. For a portable session, open `Glide.exe`. For a Start menu shortcut, run `Glide-Native-Setup-x64.exe` if included. Leave Setup beside `runtime/` so it can copy the offline Veya packs.
@@ -135,7 +137,7 @@ To use names, opt in during recording setup and keep the participant indicators 
 
 ## Build and verify
 
-Use Windows x64, stable Rust with the MSVC toolchain and rust-docs, C++ build tools and the Windows SDK resource compiler. The installer’s file hash checks require Inno Setup 6.5 or later. Keep the matching [Veya](https://github.com/tgundhus/Veya) checkout at `../Laya-Pro` or pass an absolute path with `--veya-root`. Cache the locked Cargo dependencies before building offline. Run these commands from the Glide repository root.
+Use Windows x64, stable Rust with the MSVC toolchain and rust-docs, C++ build tools and the Windows SDK resource compiler. The installer’s file hash checks require Inno Setup 6.5 or later. Keep the matching [Veya revision for RC 6](https://github.com/tgundhus/Veya/tree/38b9c38706aa0a1fdf5dc48e99c331fa5ecc1796) at `../Laya-Pro` or pass an absolute path with `--veya-root`. Cache the locked Cargo dependencies before building offline. Run these commands from the Glide repository root.
 
 ### Prepare the native dependency cache
 
@@ -164,12 +166,12 @@ Copy-Item -LiteralPath $vk -Destination $dest -Recurse -ErrorAction Stop
 
 Leave `runtimes\win-x64` intact for CPU fallback. The packager checks both sets of files against the pinned hashes. An incomplete GPU directory fails the build. Omit that directory for CPU-only distribution.
 
-### Package and verify RC 5 for private testing
+### Package and verify RC 6 for private testing
 
 Set `$deps` to the absolute path of the verified native cache. Choose a fresh output directory on a volume supporting hard links. The Rust packager verifies each ZIP before publishing it and its SHA-256 sidecar. The last command repeats verification against a trusted release. Install Veya English locally or set `$env:CLICKY_VEYA_MODEL` to the absolute path of an extracted Veya English model directory before packaging.
 
 ```powershell
-$release = Join-Path $PWD 'releases\Glide-rc5'
+$release = Join-Path $PWD 'releases\Glide-rc6'
 $archive = Join-Path $release 'Glide-Windows-x64.zip'
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- release --models Bilingual --with-installer --deps $deps --output $release
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- verify --archive $archive --with-installer --check-model
@@ -183,37 +185,58 @@ The executable’s `--check-install` mode checks hidden Windows controls, helper
 
 ### Sign a distribution build
 
-Use the organization's existing Windows signing service. Supply the SHA-256 fingerprint of its trusted leaf certificate as `$fingerprint`. Keep the signing key outside the checkout. The verifier uses the Windows trust store and cached revocation information. Use a release machine with current trust data.
+Public Windows builds use [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/how-to-signing-integrations) with a public-trust certificate profile. Use the x64 Windows SDK SignTool and Microsoft's matching x64 signing client. Set `$signTool`, `$dlib` and `$metadata` to absolute paths for SignTool, `Azure.CodeSigning.Dlib.dll` and the service metadata JSON. Keep account configuration outside version control. Sign in with the approved Azure identity. Use PowerShell 7.3 or newer and stop on any error.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+function Set-GlideSignature([string]$Path) {
+    & $signTool sign /fd SHA256 /tr 'http://timestamp.acs.microsoft.com' /td SHA256 /dlib $dlib /dmdf $metadata $Path
+    & $signTool verify /pa /all /tw $Path
+}
+```
+
+Set `$expectedSubject` to the approved publisher's full certificate subject from the Azure profile. The commands below compare it with the first signed helper and pin that leaf certificate's SHA-256 fingerprint. The packager requires the same leaf for all four binaries and checks the Windows trust store and cached revocation information. If the certificate rotates during packaging, start again with fresh staging folders.
 
 Run from the Glide repository root. Use the same Cargo target directories throughout the build. Supply the verified native cache path as `$deps`. Start with two unused staging directories.
 
 ```powershell
+cargo build --offline --locked --release --manifest-path windows/Pack/Cargo.toml
 $pack = (Resolve-Path 'windows/Pack/target/release/glide-pack.exe').Path
 $first = Join-Path $PWD '.tmp/glide-sign/first'
 $second = Join-Path $PWD '.tmp/glide-sign/second'
 $bundle = Join-Path $second 'Glide'
 $runtime = Join-Path $first 'Glide/runtime'
-$release = Join-Path $PWD 'releases/Glide-signed-rc5'
+$release = Join-Path $PWD 'releases/Glide-signed-rc6'
 & $pack prepare --stage $first --deps $deps --models Bilingual
 ```
 
 Sign `glide-executor.exe` and `veya-worker.exe` in `$runtime`. Prepare again with those signatures so Glide pins the signed bytes. The packager checks the helpers against the fresh binaries.
 
 ```powershell
+Set-GlideSignature "$runtime/glide-executor.exe"
+Set-GlideSignature "$runtime/veya-worker.exe"
+$leaf = (Get-AuthenticodeSignature "$runtime/glide-executor.exe").SignerCertificate
+if (!$expectedSubject -or $leaf.Subject -cne $expectedSubject) { throw 'Publisher mismatch' }
+$fingerprint = $leaf.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256)
 & $pack prepare --stage $second --deps $deps --models Bilingual --signed-helpers $runtime --require-signed $fingerprint
 ```
 
 Sign `Glide.exe` in `$bundle`. Build Setup from the checked payload.
 
 ```powershell
+Set-GlideSignature "$bundle/Glide.exe"
 & $pack installer --bundle $bundle --require-signed $fingerprint
 ```
 
 Sign `Glide-Native-Setup-x64.exe` in `$bundle`. Export and verify the complete archive. Stop on any nonzero exit. Keep unsigned test ZIPs out of the distribution channel.
 
 ```powershell
+Set-GlideSignature "$bundle/Glide-Native-Setup-x64.exe"
 & $pack export --bundle $bundle --with-installer --require-signed $fingerprint --output $release
 & $pack verify --archive (Join-Path $release 'Glide-Windows-x64.zip') --with-installer --require-signed $fingerprint --check-model
 ```
+
+Upload the verified ZIP and its checksum to a draft for the exact Glide commit. Compare both uploaded digests with the local files before publishing. Include the publisher, Veya revision and outstanding live checks in the release notes. Keep earlier tags and releases intact.
 
 The [release review](GLIDE-REVIEW.md) covers live acceptance. The optional [Rust gateway](Gateway/README.md) deploys independently.

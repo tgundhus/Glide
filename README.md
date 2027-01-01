@@ -18,13 +18,13 @@ That’s the standard I’m building toward. The everyday commands run on your P
 
 ## Try it
 
-**Windows 11 x64 · Release candidate.** [RC 5 on GitHub](https://github.com/tgundhus/Glide/releases/tag/glide-v0.9.0-rc.5) is a source release. To [build a Windows package](windows/README.md#build-and-verify), you’ll also need the matching Veya source and verified runtime files.
+**Windows 11 x64 · RC 6.** Look for `Glide-Windows-x64.zip` and its SHA-256 checksum in [GitHub Releases](https://github.com/tgundhus/Glide/releases). The Windows ZIP includes the portable app, installer and both Veya language packs. GitHub’s automatic source archives require a [separate build](windows/README.md#build-and-verify).
 
-If you have a Windows test ZIP, start here.
+Start with the [download and signature checks](windows/README.md#first-run).
 
-1. Extract the entire `Glide-Windows-x64.zip` into a new folder. Keep `runtime` beside `Glide.exe`, then open `Glide.exe`.
+1. Extract the entire ZIP into a new folder. Open `Glide.exe` for portable use or run `Glide-Native-Setup-x64.exe` to install. Keep `runtime` beside both executables.
 2. Press **Ctrl + Space**, type `Open Calculator` and press **Enter**. This works without an account or a model download.
-3. For voice, press **Ctrl + comma** in the bar. Open **Downloads** in Settings, under **All settings & downloads** on RC 5. Install a Whisper model. For local suggestions in Norwegian, install **Veya multilingual** as well.
+3. For voice, press **Ctrl + comma** in the bar. Choose **Downloads** and select **Set up Glide** to install the recommended packs. For local suggestions in Norwegian, install **Veya multilingual** as well.
 
 Hold **Ctrl + Shift + Space** while speaking and release to finish. Prefer a toggle? Change it in **Shortcuts**. Press **Esc** to stop a task. Steps that already finished stay in place.
 
