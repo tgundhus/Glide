@@ -1,7 +1,8 @@
 //! The question envelope and limits match Gateway/src/payload.rs.
 use super::INVALID;
+use crate::chat::response::{Object, plain_text};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
 
 const MALFORMED: &str = "Glide couldn't prepare this question.";
@@ -114,65 +115,126 @@ pub(super) fn encode(model: &str, messages: &[Value]) -> Result<Request, &'stati
     Ok(Request { body, visual })
 }
 
+// Decode only answer fields. Serde rejects duplicate named fields, even if
+// escaped differently. A defaulted unit field accepts only omission or null.
+#[derive(Deserialize)]
+struct Completion {
+    id: Option<Value>,
+    #[serde(default, rename = "error")]
+    _error: (),
+    #[serde(rename = "choices", deserialize_with = "one_choice")]
+    choice: Option<Choice>,
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    #[serde(default)]
+    index: u64,
+    #[serde(default, rename = "error")]
+    _error: (),
+    finish_reason: Option<String>,
+    message: Option<Object<Message>>,
+    delta: Option<Object<Message>>,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    role: Option<String>,
+    content: Option<String>,
+    #[serde(default, rename = "error")]
+    _error: (),
+    #[serde(default, rename = "function_call")]
+    _function_call: (),
+    #[serde(default, rename = "refusal")]
+    _refusal: (),
+    // Some providers emit [] even when no tool was used.
+    #[serde(rename = "tool_calls")]
+    _tool_calls: Option<[(); 0]>,
+}
+
+// Empty arrays carry usage metadata. Reject extra choices without allocating
+// an entire list of alternatives for a request that asked for one answer.
+fn one_choice<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Choice>, D::Error> {
+    struct Choices;
+    impl<'de> de::Visitor<'de> for Choices {
+        type Value = Option<Choice>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("zero or one choice")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let Some(Object(choice)) = seq.next_element()? else {
+                return Ok(None);
+            };
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("multiple choices"));
+            }
+            Ok(Some(choice))
+        }
+    }
+    input.deserialize_seq(Choices)
+}
+
+enum Part {
+    Message,
+    Delta,
+}
+
 #[derive(Default)]
 struct Reply {
+    id: Option<Value>,
     text: String,
     units: usize,
     stopped: bool,
 }
 
 impl Reply {
-    fn append(&mut self, json: &str, field: &str) -> Option<()> {
-        let value: Value = serde_json::from_str(json).ok()?;
-        if !value["error"].is_null() {
-            return None;
-        }
-        let choices = value["choices"].as_array()?;
-        if choices.is_empty() {
-            // Streaming providers may send token usage separately.
+    fn append(&mut self, json: &str, part: Part) -> Option<()> {
+        let Object(completion): Object<Completion> = serde_json::from_str(json).ok()?;
+        let Some(choice) = completion.choice else {
             return Some(());
-        }
-        let [choice] = choices.as_slice() else {
-            return None;
         };
-        // The request asks for a single answer. Some servers omit its
-        // index, but an explicit alternate must never continue choice zero.
-        let msg = &choice[field];
+        // Index zero is scoped to a single completion. Local servers may
+        // omit the ID, but two different IDs must never produce one answer.
+        if let Some(id) = completion.id {
+            if !(id.is_string() || id.is_number()) || self.id.as_ref().is_some_and(|old| *old != id)
+            {
+                return None;
+            }
+            self.id.get_or_insert(id);
+        }
+        let Object(msg) = match (part, choice.message, choice.delta) {
+            (Part::Message, Some(msg), None) | (Part::Delta, None, Some(msg)) => msg,
+            _ => return None,
+        };
         if self.stopped
-            || choice.get("index").is_some_and(|n| n.as_u64() != Some(0))
-            || !choice["error"].is_null()
-            || !msg.is_object()
-            || !msg["error"].is_null()
-            || (!msg["role"].is_null() && msg["role"] != "assistant")
-            || !msg["function_call"].is_null()
-            || !msg["refusal"].is_null()
-            || (!msg["tool_calls"].is_null() && !msg["tool_calls"].as_array()?.is_empty())
+            || choice.index != 0
+            || !matches!(msg.role.as_deref(), None | Some("assistant"))
         {
             return None;
         }
-        if !choice["finish_reason"].is_null() {
-            if choice["finish_reason"] != "stop" {
-                return None;
-            }
-            self.stopped = true;
+        match choice.finish_reason.as_deref() {
+            Some("stop") => self.stopped = true,
+            None => (),
+            _ => return None,
         }
-        if !msg["content"].is_null() {
-            let part = msg["content"].as_str()?;
+        if let Some(part) = msg.content {
             self.units += part.encode_utf16().count();
             if self.units > 4096 {
                 return None;
             }
-            self.text.push_str(part);
+            if self.text.is_empty() {
+                self.text = part;
+            } else {
+                self.text.push_str(&part);
+            }
         }
         Some(())
     }
 
     fn finish(self) -> Result<String, &'static str> {
-        let text = self.text.trim();
-        if text.is_empty() || text.starts_with("ACTION:") || text.contains('\0') {
-            return Err(INVALID);
-        }
-        Ok(text.into())
+        plain_text(self.text).ok_or(INVALID)
     }
 }
 
@@ -181,7 +243,7 @@ pub(super) fn json_answer(bytes: &[u8]) -> Result<String, &'static str> {
     let body = std::str::from_utf8(bytes)
         .map_err(|_| INVALID)?
         .trim_start_matches('\u{feff}');
-    reply.append(body, "message").ok_or(INVALID)?;
+    reply.append(body, Part::Message).ok_or(INVALID)?;
     reply.finish()
 }
 
@@ -233,7 +295,7 @@ impl Stream {
                 if self.data == "[DONE]" {
                     self.reply.stopped = true;
                 } else {
-                    self.reply.append(&self.data, "delta").ok_or(INVALID)?;
+                    self.reply.append(&self.data, Part::Delta).ok_or(INVALID)?;
                 }
                 self.data.clear();
                 if self.reply.stopped {
