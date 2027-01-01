@@ -50,6 +50,8 @@ fn command_prefix(first: &str) -> Option<Language> {
 }
 
 pub(crate) fn spoken_locale(text: &str, detected: Option<Language>) -> Option<Language> {
+    use Language::{English, Norwegian};
+
     let mut words = crate::natural::without_wake(text.trim_start())
         .split_whitespace()
         .peekable();
@@ -63,17 +65,48 @@ pub(crate) fn spoken_locale(text: &str, detected: Option<Language>) -> Option<La
     };
     // Only the lead-in is a reliable cue. The target may be an English
     // control in a Norwegian request, a person's name or quoted text.
+    if let Some(("what" | "who" | "where" | "how" | "why" | "when", "s" | "re" | "ll" | "d")) =
+        first.split_once(['\'', '’'])
+    {
+        return Some(English);
+    }
     match first.as_str() {
-        "can" | "could" | "will" | "would" if second.eq_ignore_ascii_case("you") => {
-            Some(Language::English)
-        }
-        "kan" | "kunne" | "vil" if second.eq_ignore_ascii_case("du") => Some(Language::Norwegian),
+        "can" | "could" | "will" | "would" if second.eq_ignore_ascii_case("you") => Some(English),
+        "kan" | "kunne" | "vil" if second.eq_ignore_ascii_case("du") => Some(Norwegian),
         "hva" | "hvem" | "hvor" | "hvordan" | "hvilken" | "hvilket" | "hvilke" | "hvorfor"
         | "når" | "kva" | "kven" | "korleis" | "søk" | "skriv" | "sjekk" | "vis" | "rull" => {
-            Some(Language::Norwegian)
+            Some(Norwegian)
         }
         "what" | "who" | "where" | "how" | "which" | "why" | "when" | "search" | "write"
-        | "check" | "show" | "scroll" => Some(Language::English),
+        | "check" | "show" | "scroll" => Some(English),
+        "send" | "reply" | "svar" => {
+            let Some(third) = words.next() else {
+                return detected;
+            };
+            let next = second.to_lowercase();
+            match (first.as_str(), next.as_str(), third.to_lowercase().as_str()) {
+                ("send" | "reply", "to", _) => Some(English),
+                ("svar", "til" | "på" | "i", _) => Some(Norwegian),
+                ("send", "en", "melding" | "beskjed" | "e-post" | "epost")
+                | ("send", "melding" | "beskjed" | "e-post" | "epost", "til") => Some(Norwegian),
+                ("send", "a" | "an", "message" | "note" | "email" | "text") => Some(English),
+                // In “Send Til a message”, Til is the recipient.
+                ("send", "til", "a" | "an" | "the") => detected,
+                ("send", "til", _) if matches!(second, "til" | "TIL") => Some(Norwegian),
+                _ => detected,
+            }
+        }
+        "gå" | "zoom" | "neste" | "forrige" | "ny" | "next" | "previous" | "new" => {
+            let next = second.trim_end_matches(['.', '?', '!']).to_lowercase();
+            match (first.as_str(), next.as_str()) {
+                ("gå", "til" | "tilbake" | "frem" | "fram") => Some(Norwegian),
+                ("neste" | "forrige" | "ny", "fane" | "fanen" | "fanne") => Some(Norwegian),
+                ("next" | "previous" | "new", "tab") => Some(English),
+                ("zoom", "inn" | "ut") if words.next().is_none() => Some(Norwegian),
+                ("zoom", "in" | "out") if words.next().is_none() => Some(English),
+                _ => detected,
+            }
+        }
         _ => command_prefix(&first).or(detected),
     }
 }
@@ -794,6 +827,83 @@ mod tests {
             reply_language("Hva betyr det?", "The answer is yes.", None),
             Some(English)
         );
+    }
+
+    #[test]
+    fn message_leads_outweigh_names_and_the_literal_body() {
+        for text in [
+            "Hei Glide, send en melding til Johan: Can you call me?",
+            "SEND MELDING TIL JOHAN",
+            "Send til Åse: Open the next tab",
+            "Svar på meldingen: What is the time?",
+            "Svar i Teams: I can help",
+            "Send en epost til Johan",
+        ] {
+            assert_eq!(
+                spoken_locale(text, Some(English)),
+                Some(Norwegian),
+                "{text}"
+            );
+            assert_eq!(reply_language(text, "42.", Some(English)), Some(Norwegian));
+        }
+        for text in [
+            "Please send a message to Åse: Jeg kommer snart",
+            "Reply to Johan: Hei, hva skjer?",
+        ] {
+            assert_eq!(
+                spoken_locale(text, Some(Norwegian)),
+                Some(English),
+                "{text}"
+            );
+            assert_eq!(reply_language(text, "42.", Some(Norwegian)), Some(English));
+        }
+        for text in [
+            "Send Til a message",
+            "Send Til my report",
+            "Send Åse",
+            "Reply to",
+        ] {
+            assert_eq!(spoken_locale(text, None), None, "{text}");
+            assert_eq!(spoken_locale(text, Some(English)), Some(English), "{text}");
+        }
+    }
+
+    #[test]
+    fn short_navigation_commands_use_their_own_language() {
+        for (text, expected, wrong) in [
+            ("Gå til Calendar", Norwegian, English),
+            ("Glide, zoom inn.", Norwegian, English),
+            ("ZOOM UT", Norwegian, English),
+            ("Neste fane!", Norwegian, English),
+            ("Zoom in", English, Norwegian),
+            ("Zoom out.", English, Norwegian),
+            ("Next tab", English, Norwegian),
+        ] {
+            assert_eq!(spoken_locale(text, Some(wrong)), Some(expected), "{text}");
+            assert_eq!(reply_language(text, "42.", Some(wrong)), Some(expected));
+        }
+        for name in ["Zoom Inn hotel", "Zoom Support", "New York", "«Neste fane»"] {
+            assert_eq!(spoken_locale(name, None), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn english_question_contractions_survive_foreign_controls() {
+        for text in [
+            "What's Neste fane og Søk?",
+            "Hey Glide, how’s Åse?",
+            "WHERE’S kalenderen?",
+            "Who’ll read the message?",
+        ] {
+            assert_eq!(
+                spoken_locale(text, Some(Norwegian)),
+                Some(English),
+                "{text}"
+            );
+            assert_eq!(reply_language(text, "42.", Some(Norwegian)), Some(English));
+        }
+        assert_eq!(spoken_locale("Will's Calendar", None), None);
+        assert_eq!(spoken_locale("«What's next?»", None), None);
     }
 
     #[test]
