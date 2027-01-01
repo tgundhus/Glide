@@ -89,7 +89,8 @@ Windows source paths below are relative to `windows/` except for the Worker.
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `Native/src/main.rs`, `session.rs`, `session/status.rs`, `ui.rs`, `pointer.rs` | ~90, ~2,030, ~70, ~890, ~670 | Rust entry point, task sessions, local status, command bar and companion |
+| `Native/src/main.rs`, `session.rs`, `session/status.rs`, `ui.rs`, `pointer.rs` | ~90, ~2,150, ~70, ~890, ~670 | Rust entry point, task sessions, local status, command bar and companion |
+| `Native/src/session/facts.rs` | ~680 | Local date and time answers, active app identification and version follow-ups |
 | `Native/src/natural.rs`, `plan.rs`, `calculator.rs`, `workflow.rs` | ~560, ~1,050, ~350, ~270 | English and Norwegian commands, local sums and action sequences |
 | `Native/src/workflow/browser.rs` | ~410 | Verify stable tab, document, scroll and zoom changes before dependent actions |
 | `Native/src/catalog.rs`, `catalog/{roles,windows_live,tests}.rs` | ~580, ~730, ~460, ~860 | Start entries, unambiguous roles, live window selection and synthetic bilingual routing checks |

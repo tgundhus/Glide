@@ -854,8 +854,10 @@ impl Host {
             self.chat.clear();
             return Ok(Reply::Done(self.memory.query(request)));
         }
-        // Reading the local clock never requires an app scan or foreground evidence.
-        if !matches!(fact, Some((facts::Fact::Clock | facts::Fact::Date, _))) {
+        if fact
+            .as_ref()
+            .is_none_or(|(request, _)| request.needs_catalog(&subject, &self.prefs))
+        {
             self.refresh_catalog();
             if self.prefs.context
                 && !self.prefs.anonymous
@@ -1516,6 +1518,84 @@ mod tests {
             );
             assert!(host.chat.expires_in().is_none());
             assert!(host.pending.is_none(), "{request}");
+        }
+    }
+
+    #[test]
+    fn a_single_question_can_get_the_date_and_time_without_a_scan() {
+        let mut host = catalog_host(&[]);
+        host.next_scan = Instant::now() + Duration::from_secs(120);
+        let stop = AtomicBool::new(false);
+        for (question, day, time) in [
+            ("What’s the date and time?", ", ", "It’s "),
+            ("What time and date is it?", ", ", "It’s "),
+            (
+                "Hei Glide, hva er datoen og klokka?",
+                "Det er ",
+                "Klokka er ",
+            ),
+            (
+                "Hva er klokken og hvilken dato er det?",
+                "Det er ",
+                "Klokka er ",
+            ),
+        ] {
+            // A ready index must stay untouched when a request needs only local time.
+            let (tx, rx) = mpsc::channel();
+            tx.send(catalog::synthetic_apps(&[])).unwrap();
+            host.pending = Some(rx);
+            host.chat = chat::Chat::awaiting_choice();
+            let result = host.submit(question.into(), 11, 22, Input::Voice(None), &stop);
+            assert!(
+                matches!(result, Ok(Reply::Done(ref s)) if s.contains(day) && s.contains(time)),
+                "{question}"
+            );
+            assert!(host.pending.is_some());
+            assert!(host.chat.expires_in().is_none());
+        }
+    }
+
+    #[test]
+    fn unavailable_app_answers_leave_the_start_index_alone() {
+        let mut host = catalog_host(&[]);
+        let stop = AtomicBool::new(false);
+        for (question, context, expected) in [
+            ("Which app am I in?", false, "recognition is off"),
+            ("What version is this app?", false, "recognition is off"),
+            ("Which version is it?", true, "couldn’t verify"),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            tx.send(catalog::synthetic_apps(&[])).unwrap();
+            host.pending = Some(rx);
+            host.prefs.context = context;
+            host.app_subject = facts::Subject::Unavailable;
+            let result = host.submit(question.into(), 11, 22, Input::Typed, &stop);
+            assert!(matches!(result, Ok(Reply::Done(s)) if s.contains(expected)));
+            assert!(host.pending.is_some(), "{question}");
+        }
+    }
+
+    #[test]
+    fn conversational_versions_respect_the_previous_app_subject() {
+        let mut host = catalog_host(&[]);
+        host.prefs.context = true;
+        host.next_scan = Instant::now() + Duration::from_secs(120);
+        let stop = AtomicBool::new(false);
+        for (request, expected) in [
+            ("And what version is it?", "couldn’t verify"),
+            ("Which version is it running?", "couldn’t verify"),
+            ("Og hvilken versjon har den?", "kunne ikke bekrefte"),
+            ("Og hvilken versjon er det?", "kunne ikke bekrefte"),
+        ] {
+            host.app_subject = facts::Subject::Unavailable;
+            host.chat = chat::Chat::awaiting_choice();
+            let result = host.submit(request.into(), 11, 22, Input::Typed, &stop);
+            assert!(
+                matches!(result, Ok(Reply::Done(s)) if s.contains(expected)),
+                "{request}"
+            );
+            assert!(matches!(host.app_subject, facts::Subject::None));
+            assert!(host.chat.expires_in().is_none());
         }
     }
 

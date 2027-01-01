@@ -8,22 +8,52 @@ use windows::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocal
 pub(super) enum Fact {
     Clock,
     Date,
+    DateTime,
     App,
     Version,
     FollowUp,
 }
 
+impl Fact {
+    pub(super) fn needs_catalog(&self, previous: &Subject, prefs: &Prefs) -> bool {
+        match self {
+            // Only naming the current app uses the Start index. File versions
+            // are read from a fresh binding independently of the catalog.
+            Self::App => prefs.context,
+            // An unbound question continues through the normal routers.
+            Self::FollowUp => matches!(previous, Subject::None),
+            Self::Version | Self::Clock | Self::Date | Self::DateTime => false,
+        }
+    }
+}
+
 pub(super) fn request(phrase: &str) -> Option<(Fact, bool)> {
+    // A complete question needs no wake-word or punctuation processing.
+    if let Some(answer) = clause(phrase) {
+        return Some(answer);
+    }
+    let original = phrase;
+    // Limit normalization to this read-only grammar. Leave the command and
+    // any literal message body unchanged for the other routers.
+    let spaced;
+    let phrase = if phrase.contains("  ") || phrase.contains(['\u{a0}', '\u{202f}']) {
+        spaced = phrase.split_whitespace().collect::<Vec<_>>().join(" ");
+        &spaced
+    } else {
+        phrase.trim()
+    };
     let phrase = crate::natural::without_wake(phrase);
     let phrase = phrase
         .strip_prefix("please ")
+        .or_else(|| phrase.strip_prefix("please, "))
         .or_else(|| phrase.strip_prefix("vennligst "))
+        .or_else(|| phrase.strip_prefix("vennligst, "))
         .unwrap_or(phrase);
     let phrase = phrase
         .strip_suffix(" please")
         .or_else(|| phrase.strip_suffix(" takk"))
         .unwrap_or(phrase)
-        .trim_end_matches(',');
+        .trim_end_matches([',', '?', '!', '.', ' ']);
     // Typed text and speech can use different apostrophes in the same question.
     let normalized;
     let phrase = if phrase.contains('’') {
@@ -40,7 +70,48 @@ pub(super) fn request(phrase: &str) -> Option<(Fact, bool)> {
         .or_else(|| phrase.strip_prefix("kan du fortelle meg "))
         .or_else(|| phrase.strip_prefix("fortell meg "))
         .unwrap_or(phrase);
+    if words != original
+        && let Some(answer) = clause(words)
+    {
+        return Some(answer);
+    }
+    // Combine only two complete local calendar questions in one language.
+    // An action, time zone or meeting qualifier must survive intact.
+    let (left, right, no) = words
+        .split_once(" and ")
+        .map(|(a, b)| (a, b, false))
+        .or_else(|| words.split_once(" og ").map(|(a, b)| (a, b, true)))?;
+    let (first, first_no) = clause(left.trim_end_matches([',', '?']))?;
+    let (second, second_no) = clause(right)?;
+    if first_no == no
+        && second_no == no
+        && matches!(
+            (first, second),
+            (Fact::Clock, Fact::Date) | (Fact::Date, Fact::Clock)
+        )
+    {
+        return Some((Fact::DateTime, no));
+    }
+    None
+}
+
+fn clause(words: &str) -> Option<(Fact, bool)> {
     Some(match words {
+        "what's the date and time"
+        | "what is the date and time"
+        | "what's the time and date"
+        | "what is the time and date"
+        | "what date and time is it"
+        | "what time and date is it"
+        | "what the date and time are"
+        | "what the time and date are"
+        | "the time and date"
+        | "the date and time" => (Fact::DateTime, false),
+        "hva er datoen og klokka"
+        | "hva er datoen og klokken"
+        | "hva er datoen og klokkeslettet"
+        | "hva er klokka og datoen"
+        | "hva er klokken og datoen" => (Fact::DateTime, true),
         "what time is it"
         | "what's the time"
         | "what time it is"
@@ -58,6 +129,9 @@ pub(super) fn request(phrase: &str) -> Option<(Fact, bool)> {
         | "kva er klokka" => (Fact::Clock, true),
         "what day is it"
         | "what day is it today"
+        | "what day it is"
+        | "what day it is today"
+        | "what date it is"
         | "what's today's date"
         | "what is today's date"
         | "what is the date"
@@ -69,10 +143,15 @@ pub(super) fn request(phrase: &str) -> Option<(Fact, bool)> {
         | "today's date" => (Fact::Date, false),
         "hva er datoen"
         | "hva er datoen i dag"
+        | "hva datoen er"
+        | "hva datoen er i dag"
+        | "hvilken dag det er"
+        | "hvilken dag det er i dag"
         | "hvilken dag er det"
         | "hvilken dag er det i dag"
         | "hvilken dato er det"
         | "hvilken dato det er"
+        | "hvilken dato det er i dag"
         | "hvilken dato er det i dag"
         | "dagens dato" => (Fact::Date, true),
         "which app am i in"
@@ -87,6 +166,12 @@ pub(super) fn request(phrase: &str) -> Option<(Fact, bool)> {
         | "which program am i using"
         | "what app i'm using"
         | "which app i'm using"
+        | "what app i am using"
+        | "which app i am using"
+        | "what app i'm in"
+        | "which app i'm in"
+        | "what app i am in"
+        | "which app i am in"
         | "which application is active"
         | "which app is active"
         | "what is the active app"
@@ -95,6 +180,7 @@ pub(super) fn request(phrase: &str) -> Option<(Fact, bool)> {
         | "what's the active app" => (Fact::App, false),
         "hvilken app bruker jeg"
         | "hvilken app jeg bruker"
+        | "hvilken app jeg er i"
         | "hvilken app er jeg i"
         // Only accept this spoken vowel substitution in a complete
         // read-only question. Leave “opp” untouched everywhere else.
@@ -114,19 +200,28 @@ pub(super) fn request(phrase: &str) -> Option<(Fact, bool)> {
         | "hvilken versjon har denne appen"
         | "hvilken versjon er denne appen"
         | "hvilken versjon av dette programmet bruker jeg" => (Fact::Version, true),
-        "what version"
-        | "which version"
-        | "what version is it"
-        | "which version is it"
-        | "what version is it running"
-        | "what version am i using"
-        | "and what version" => (Fact::FollowUp, false),
-        "hvilken versjon"
-        | "hvilken versjon er det"
-        | "hvilken versjon er det jeg bruker"
-        | "hvilken versjon bruker jeg"
-        | "hvilken versjon har den"
-        | "og hvilken versjon" => (Fact::FollowUp, true),
+        _ if matches!(
+            words.strip_prefix("and ").unwrap_or(words),
+            "what version"
+                | "which version"
+                | "what version is it"
+                | "which version is it"
+                | "what version is it running"
+                | "which version is it running"
+                | "what version is it on"
+                | "which version is it on"
+                | "what version am i using"
+                | "which version am i using"
+        ) => (Fact::FollowUp, false),
+        _ if matches!(
+            words.strip_prefix("og ").unwrap_or(words),
+            "hvilken versjon"
+                | "hvilken versjon er det"
+                | "hvilken versjon er det jeg bruker"
+                | "hvilken versjon bruker jeg"
+                | "hvilken versjon har den"
+                | "hvilken versjon kjører den"
+        ) => (Fact::FollowUp, true),
         _ => return None,
     })
 }
@@ -318,12 +413,19 @@ pub(super) fn answer(
     }
     // SAFETY: GetLocalTime returns a complete Windows local calendar value by value.
     let now = unsafe { GetLocalTime() };
-    Some(if matches!(fact, Fact::Date) {
-        date(now, no)
-    } else if no {
+    if matches!(fact, Fact::Date) {
+        return Some(date(now, no));
+    }
+    let clock = if no {
         format!("Klokka er {:02}:{:02}.", now.wHour, now.wMinute)
     } else {
         format!("It’s {:02}:{:02}.", now.wHour, now.wMinute)
+    };
+    // One reading keeps the two answers consistent across midnight.
+    Some(if matches!(fact, Fact::DateTime) {
+        format!("{} {clock}", date(now, no))
+    } else {
+        clock
     })
 }
 
@@ -357,6 +459,66 @@ mod tests {
             "what is the date of my next appointment",
             "hvilken dato er det i tokyo",
             "hvilket program er i bruk og lukk det",
+        ] {
+            assert!(request(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_combine_a_local_clock_and_calendar_question() {
+        for (question, no) in [
+            ("what time is it, and what's the date", false),
+            ("what day is it today and what time is it now", false),
+            ("hvilken dato er det og hvor mye er klokka", true),
+        ] {
+            assert_eq!(request(question), Some((Fact::DateTime, no)), "{question}");
+        }
+        for question in [
+            "what time is it and what's the date in tokyo",
+            "what is the date and time of my meeting",
+            "hva er klokka og hvilken app bruker jeg",
+            "hva er datoen og klokka og åpne teams",
+            "what is the date and what time is it and send it",
+        ] {
+            assert_eq!(request(question), None, "{question}");
+        }
+    }
+
+    #[test]
+    fn question_spacing_and_spoken_punctuation_do_not_change_local_scope() {
+        for (text, fact, no) in [
+            ("please, what  time is it", Fact::Clock, false),
+            ("hei, glide! hva\u{a0}er  klokka ", Fact::Clock, true),
+            ("glide, what’s the date? please", Fact::Date, false),
+            ("hvilken app bruker jeg? takk", Fact::App, true),
+        ] {
+            assert_eq!(request(text), Some((fact, no)), "{text}");
+        }
+        for text in [
+            "please, do not tell me the time",
+            "hva er klokka? åpne e-posten",
+            "what time is it? please ask claude",
+            "what is the date in  tokyo",
+        ] {
+            assert!(request(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn indirect_local_questions_keep_the_whole_clause() {
+        for (text, fact, no) in [
+            ("could you tell me what day it is", Fact::Date, false),
+            ("kan du si meg hvilken dag det er i dag", Fact::Date, true),
+            ("kan du fortelle meg hva datoen er", Fact::Date, true),
+            ("tell me which app i am using", Fact::App, false),
+            ("kan du si meg hvilken app jeg er i", Fact::App, true),
+        ] {
+            assert_eq!(request(text), Some((fact, no)), "{text}");
+        }
+        for text in [
+            "tell me what day it is in australia",
+            "fortell meg hva datoen er for neste møte",
+            "which app i am using for notes",
         ] {
             assert!(request(text).is_none(), "{text}");
         }
@@ -447,9 +609,17 @@ mod tests {
     fn an_unavailable_app_followup_stays_local_and_is_consumed_once() {
         let apps = catalog::Catalog::builtins();
         let prefs = Prefs::from_settings(Some(&json!({})));
-        for phrase in ["what version is it", "hvilken versjon er det"] {
+        for phrase in [
+            "what version is it",
+            "hvilken versjon er det",
+            "and which version is it running",
+            "og hvilken versjon kjører den",
+        ] {
             let mut subject = Subject::Unavailable;
+            let (fact, _) = request(phrase).unwrap();
+            assert!(!fact.needs_catalog(&subject, &prefs));
             assert!(answer(request(phrase), (0, 0), &apps, &prefs, &mut subject).is_some());
+            assert!(fact.needs_catalog(&subject, &prefs));
             assert!(answer(request(phrase), (0, 0), &apps, &prefs, &mut subject).is_none());
         }
         let mut subject = Subject::remember([1; 32], &prefs);
