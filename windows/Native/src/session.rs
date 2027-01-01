@@ -1571,6 +1571,17 @@ mod tests {
             assert!(navigation::scoped_point(&text));
             assert!(navigation::parse(&text).is_some());
         }
+        for command in [
+            "Point to search in downloads",
+            "Pek på søk i dokumenter",
+            "Focus search in the bookmarks",
+            "Fokuser på søk i historikken",
+        ] {
+            let text = natural::normalize(command);
+            assert!(host.parse_plan(&text, &stop).unwrap().is_empty(), "{text}");
+            assert!(!app_purpose(&text) && !mail::matches(&text) && !messages::matches(&text));
+            assert!(navigation::parse(&text).is_some(), "{text}");
+        }
         assert!(matches!(
             host.parse_plan("point to the search", &stop)
                 .unwrap()

@@ -83,7 +83,7 @@ fn goal(text: &str, explicit: bool) -> Option<Goal> {
     ).captures(text)?;
     let subject = parts[7].trim();
     if !screen::valid_label(subject) || plan::review(subject)
-        || re!(r"\b(?:and|then|og|deretter|på skjermen|instead|eller|or|but|men|avoid|except|without|unless|not|don['’]?t|if|aldri|uten|hvis|ikke|i stedet|in|i|my|mine|min|mitt|to|til|teams|slack|e-?mail|e-?post|kalender|calendar|møte|inbox|melding|message|reply|chat|dm|mottaker|password|passord|secret|token|clipboard|copy|paste|type|write|skriv|lim inn|say|tell|svar|run|kjør)\b|[^\p{L}\p{N} ’'&+()-]").is_match(subject)
+        || re!(r"\b(?:and|then|og|deretter|på skjermen|instead|eller|or|but|men|avoid|except|without|unless|not|don['’]?t|if|aldri|uten|hvis|ikke|i stedet|my|mine|min|mitt|to|til|teams|slack|e-?mail|e-?post|kalender|calendar|møte|inbox|melding|message|reply|chat|dm|mottaker|password|passord|secret|token|clipboard|copy|paste|type|write|skriv|lim inn|say|tell|svar|run|kjør)\b|[^\p{L}\p{N} ’'&+()-]").is_match(subject)
     {return None}
     if parts.get(6).is_some() && !explicit && parts.get(8).is_none() {
         return None;
@@ -101,11 +101,21 @@ fn goal(text: &str, explicit: bool) -> Option<Goal> {
     } else {
         None
     };
-    Some(Goal {
+    let goal = Goal {
         text: text.to_string(),
         subject: subject.to_string(),
         effect,
-    })
+    };
+    // Keep cross-app phrases out of screen navigation. Only an explicit
+    // focus or point may use a known search scope as part of the label.
+    if re!(r"\b(?:in|i)\b").is_match(subject)
+        && !(matches!(effect, Some(Effect::Focus | Effect::Point))
+            && re!(r"^(?:search in (?:the |all )?|søk i (?:alle )?)\p{L}+$").is_match(subject)
+            && super::choice::scoped_search(&goal))
+    {
+        return None;
+    }
+    Some(goal)
 }
 
 pub(super) fn parse(text: &str) -> Option<Intent> {
