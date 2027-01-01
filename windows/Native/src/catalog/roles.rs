@@ -1,4 +1,4 @@
-use super::{App, Catalog, Entry, OUTLOOK, TEAMS, unique};
+use super::{App, Catalog, OUTLOOK, TEAMS, unique};
 use std::{
     collections::{HashMap, HashSet},
     sync::LazyLock,
@@ -458,14 +458,24 @@ impl Role {
         {
             return None;
         }
-        let candidate = |name: &&str| -> Option<&Entry> {
-            if name.contains('!') {
-                catalog.packaged(name)
-            } else {
-                catalog.apps.get(&name.to_lowercase())
-            }
-        };
-        unique(self.apps.iter().filter_map(candidate)).map(App::installed)
+        let named = self
+            .apps
+            .iter()
+            .filter(|name| !name.contains('!'))
+            .filter_map(|name| catalog.apps.get(&name.to_lowercase()));
+        // Preserve every label for a matching package until the final
+        // uniqueness check. An ambiguous package is not an absent one.
+        let packaged = self
+            .apps
+            .iter()
+            .filter(|id| id.contains('!'))
+            .flat_map(|id| {
+                catalog
+                    .apps
+                    .values()
+                    .filter(move |entry| !entry.package.is_empty() && entry.id == *id)
+            });
+        unique(named.chain(packaged)).map(App::installed)
     }
 }
 

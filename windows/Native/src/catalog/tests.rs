@@ -402,6 +402,20 @@ fn blocked_start_labels_cannot_redirect_aliases_or_make_other_apps_unique() {
 }
 
 #[test]
+fn ambiguous_package_ids_cannot_make_an_alternative_the_only_chat_app() {
+    let first = package("Teams Work", TEAMS);
+    let second = package("Teams Personal", TEAMS);
+    let slack = desktop("Slack", r"C:\Apps\slack.exe");
+    let catalog = Catalog::index(vec![first, second, slack], |_| None);
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    assert!(catalog.resolve("teams").is_none());
+    assert!(catalog.resolve("chat").is_none());
+    assert!(catalog.bound_role("chat").is_none());
+    assert!(crate::workflow::compile("Open chat", &catalog, &prefs).is_none());
+    assert_eq!(catalog.resolve("Slack").unwrap().name, "Slack");
+}
+
+#[test]
 fn literal_requests_never_fall_through_to_other_model_options() {
     let catalog = Catalog::index(
         vec![
