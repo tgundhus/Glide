@@ -123,6 +123,16 @@ impl<W: Write + Seek> Track<W> {
         Ok(())
     }
 
+    fn finish(&mut self, end: i64) -> io::Result<()> {
+        let result = self.pad(end).and_then(|_| self.flush());
+        if result.is_err() {
+            // Only the fixed-size header is safe to retry. A partial write
+            // may have advanced the file beyond the last confirmed frame.
+            let _ = self.flush();
+        }
+        result
+    }
+
     fn append(&mut self, mut position: i64, bytes: &[u8]) -> io::Result<()> {
         // The audio thread checks elapsed time between drains. The last
         // packet in a drain may straddle the eight-hour boundary.
@@ -167,18 +177,24 @@ fn write_tracks<W: Write + Seek>(
         match packet {
             Packet::Audio(local, pos, bytes) => {
                 let track = if local { &mut mic } else { &mut call };
-                track.append(pos, &bytes).map_err(|_| ())?;
-                if local {
-                    call.pad(mic.frames - 2 * RATE).map_err(|_| ())?;
+                if track.append(pos, &bytes).is_err()
+                    || (local && call.pad(mic.frames - 2 * RATE).is_err())
+                {
+                    // Don't append any more samples after an I/O error. Even
+                    // before the first checkpoint, both files may hold audio.
+                    let _ = mic.flush();
+                    let _ = call.flush();
+                    return Err(());
                 }
-                if mic.frames >= check {
+                let progress = mic.frames.max(call.frames);
+                if progress >= check {
                     // Stop while the reserve still covers the remaining
                     // padding and both headers. An early return here would
                     // leave the last checkpoint shorter than the WAV file.
                     if reserve().is_err() {
                         break;
                     }
-                    check = mic.frames + 30 * RATE;
+                    check = progress + 30 * RATE;
                 }
             }
             Packet::End(frames) => {
@@ -188,10 +204,9 @@ fn write_tracks<W: Write + Seek>(
         }
     }
     let length = end.unwrap_or_default().max(mic.frames).max(call.frames);
-    mic.pad(length).and_then(|_| mic.flush()).map_err(|_| ())?;
-    call.pad(length)
-        .and_then(|_| call.flush())
-        .map_err(|_| ())?;
+    let mic_result = mic.finish(length);
+    let call_result = call.finish(length);
+    mic_result.and(call_result).map_err(|_| ())?;
     Ok(Saved {
         mic: mic.audio,
         call: call.audio,
@@ -247,6 +262,127 @@ impl Tracks {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    struct FaultWriter<'a> {
+        output: Cursor<&'a mut Vec<u8>>,
+        fail_at: Option<u64>,
+    }
+
+    impl Write for FaultWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.fail_at == Some(self.output.position()) {
+                self.fail_at = None;
+                return Err(io::Error::other("interrupted write"));
+            }
+            self.output.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()
+        }
+    }
+
+    impl Seek for FaultWriter<'_> {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.output.seek(position)
+        }
+    }
+
+    fn output(bytes: &mut Vec<u8>, fail_at: Option<u64>) -> Track<FaultWriter<'_>> {
+        Track::new(FaultWriter {
+            output: Cursor::new(bytes),
+            fail_at,
+        })
+        .unwrap()
+    }
+
+    fn check_wav(wav: &[u8], samples: &[u8]) {
+        let size = samples.len() as u32;
+        assert_eq!(&wav[4..8], &(size + 36).to_le_bytes());
+        assert_eq!(&wav[40..44], &size.to_le_bytes());
+        assert_eq!(&wav[44..], samples);
+    }
+
+    #[test]
+    fn failed_packet_seals_both_headers_without_replaying_or_accepting_later_audio() {
+        let mut mic = Vec::new();
+        let mut call = Vec::new();
+        let packets = [
+            Packet::Audio(true, 0, vec![1, 0]),
+            Packet::Audio(false, 0, vec![2, 0]),
+            Packet::Audio(false, 1, vec![3, 0]),
+            Packet::Audio(true, 1, vec![4, 0]),
+            Packet::End(2),
+        ];
+        let result = write_tracks(
+            output(&mut mic, None),
+            output(&mut call, Some(46)),
+            packets,
+            || Ok(()),
+        );
+        assert!(result.is_err());
+        check_wav(&mic, &[1, 0]);
+        check_wav(&call, &[2, 0]);
+    }
+
+    #[test]
+    fn failed_final_padding_or_header_still_finishes_the_other_track() {
+        for fail_at in [46, 40] {
+            let mut mic = Vec::new();
+            let mut call = Vec::new();
+            let packets = [
+                Packet::Audio(true, 0, vec![1, 0]),
+                Packet::Audio(false, 0, vec![2, 0]),
+                Packet::End(2),
+            ];
+            let result = write_tracks(
+                output(&mut mic, Some(fail_at)),
+                output(&mut call, None),
+                packets,
+                || Ok(()),
+            );
+            assert!(result.is_err());
+            check_wav(
+                &mic,
+                if fail_at == 46 {
+                    &[1, 0]
+                } else {
+                    &[1, 0, 0, 0]
+                },
+            );
+            check_wav(&call, &[2, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn call_progress_checks_space_even_when_mic_lags() {
+        let mut mic = Vec::new();
+        let mut call = Vec::new();
+        let checks = std::cell::Cell::new(0);
+        let packets = [
+            Packet::Audio(false, 30 * RATE - 1, vec![1, 0]),
+            Packet::Audio(true, 30 * RATE - 1, vec![2, 0]),
+            Packet::Audio(false, 60 * RATE - 1, vec![3, 0]),
+            Packet::Audio(true, 60 * RATE, vec![4, 0]),
+            Packet::End(61 * RATE),
+        ];
+        let saved = write_tracks(
+            output(&mut mic, None),
+            output(&mut call, None),
+            packets,
+            || {
+                checks.set(checks.get() + 1);
+                (checks.get() == 1).then_some(()).ok_or(())
+            },
+        )
+        .unwrap();
+        assert_eq!(checks.get(), 2);
+        assert!(saved.interrupted && saved.call && saved.mic);
+        assert_eq!(mic.len(), 44 + 120 * RATE as usize);
+        assert_eq!(call.len(), mic.len());
+        assert_eq!(&call[call.len() - 2..], &[3, 0]);
+        assert_eq!(&mic[mic.len() - 2..], &[0, 0]);
+    }
 
     #[test]
     fn valid_pcm_header_and_aligned_silence() {
