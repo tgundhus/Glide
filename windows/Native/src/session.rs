@@ -686,6 +686,42 @@ impl Host {
         Ok(steps)
     }
 
+    fn resolve_steps(
+        &mut self,
+        steps: &[plan::Step],
+        stop: &AtomicBool,
+    ) -> Result<Option<Vec<workflow::Action>>, String> {
+        if stop.load(Ordering::Acquire) {
+            return Err(STOPPED.into());
+        }
+        // The executor can recheck an exact Start entry, but cannot tell if a
+        // new app makes an alias, role or favorite ambiguous. Resolve the whole
+        // workflow against one snapshot before looking up any live windows.
+        if (self.pending.is_some() || self.scan_failed)
+            && steps.iter().any(|step| match step {
+                plan::Step::Launch(name) | plan::Step::Focus(name) => {
+                    !matches!(name.as_str(), "calculator" | "notepad" | "file explorer")
+                        && !self.catalog.exact_installed(name)
+                }
+                plan::Step::Purpose(_) => true,
+                _ => false,
+            })
+            && !self.await_catalog(stop)?
+        {
+            return Err("I couldn’t verify the installed apps. Try the app’s name.".into());
+        }
+        let mut actions = workflow::resolve(steps, &self.catalog, &self.prefs);
+        if actions.is_none()
+            && self.pending.is_some()
+            && (self.prefs.desktop_mail || self.prefs.anonymous)
+            && steps.iter().any(|step| step.mail_view().is_some())
+            && self.await_catalog(stop)?
+        {
+            actions = workflow::resolve(steps, &self.catalog, &self.prefs);
+        }
+        Ok(actions)
+    }
+
     fn run_steps(
         &mut self,
         steps: &[plan::Step],
@@ -697,26 +733,7 @@ impl Host {
         if steps.is_empty() {
             return Ok(None);
         }
-        let mut actions = workflow::resolve(steps, &self.catalog, &self.prefs);
-        if actions.is_none()
-            && self.pending.is_some()
-            && steps.iter().any(|step| {
-                matches!(
-                    step,
-                    plan::Step::Launch(_) | plan::Step::Purpose(_) | plan::Step::Focus(_)
-                ) || ((self.prefs.desktop_mail || self.prefs.anonymous)
-                    && step.mail_view().is_some())
-            })
-        {
-            if self.await_catalog(stop)? {
-                actions = workflow::resolve(steps, &self.catalog, &self.prefs);
-            } else if app_purpose(text) {
-                // The role fallback would otherwise wait on the same pending
-                // index a second time, doubling the scan budget.
-                return Err("I couldn’t verify the installed apps. Try the app’s name.".into());
-            }
-        }
-        if let Some(actions) = actions {
+        if let Some(actions) = self.resolve_steps(steps, stop)? {
             self.chat.clear();
             if let [workflow::Action::Answer(answer)] = &actions[..] {
                 self.read_answer(input, text, answer, stop);
@@ -1783,6 +1800,67 @@ mod tests {
             assert!(matches!(result, Ok(Reply::Done(answer)) if answer == "Session cleared."));
             assert!(gate.is_stopped());
         }
+    }
+
+    #[test]
+    fn pending_scan_can_invalidate_an_entire_previously_resolved_plan() {
+        use plan::Step::{Focus, Launch, Purpose};
+        let stop = AtomicBool::new(false);
+        for step in [
+            Launch("grok bot".into()),
+            Launch("notes".into()),
+            Purpose("open a tool for taking notes".into()),
+            Focus("grok bot".into()),
+        ] {
+            let mut host = catalog_host(&["GrokBot", "OneNote"]);
+            assert!(host.catalog.resolve("grok bot").is_some());
+            assert!(host.catalog.resolve("notes").is_some());
+            let (tx, rx) = mpsc::channel();
+            host.pending = Some(rx);
+            tx.send(catalog::synthetic_apps(&[
+                "GrokBot", "Grok Bot", "OneNote", "Notion",
+            ]))
+            .unwrap();
+            let steps = [Launch("calculator".into()), step];
+            assert!(host.resolve_steps(&steps, &stop).unwrap().is_none());
+            assert!(host.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn failed_refresh_blocks_favorites_and_roles_but_keeps_exact_launches_fast() {
+        use plan::Step::Launch;
+        let mut host = catalog_host(&["OneNote", "paint.net"]);
+        host.catalog.import(&json!({"Favorites":[
+            {"Name":"Example", "Path":r"C:\Fixture\Example.exe", "Fingerprint":"A".repeat(64)}
+        ]}));
+        assert!(host.catalog.resolve("Example").is_some());
+        let stop = AtomicBool::new(false);
+        let direct =
+            ["paint.net", "calculator", "notepad", "file explorer"].map(|name| Launch(name.into()));
+        host.pending = Some(mpsc::channel().1);
+        assert_eq!(
+            host.resolve_steps(&direct, &stop).unwrap().unwrap().len(),
+            4
+        );
+        assert!(host.pending.is_some());
+        let notes = [Launch("notes".into())];
+        assert_eq!(
+            host.resolve_steps(&notes, &AtomicBool::new(true))
+                .unwrap_err(),
+            STOPPED
+        );
+        assert!(host.pending.is_some());
+        assert!(host.resolve_steps(&notes, &stop).is_err());
+        assert!(host.scan_failed && host.pending.is_none());
+        assert!(
+            host.resolve_steps(&[Launch("Example".into())], &stop)
+                .is_err()
+        );
+        assert_eq!(
+            host.resolve_steps(&direct, &stop).unwrap().unwrap().len(),
+            4
+        );
     }
 
     #[test]
