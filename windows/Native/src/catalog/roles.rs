@@ -1,4 +1,4 @@
-use super::{App, Catalog, Entry, OUTLOOK, TEAMS, unique};
+use super::{App, Catalog, OUTLOOK, TEAMS, unique};
 use std::{
     collections::{HashMap, HashSet},
     sync::LazyLock,
@@ -71,6 +71,7 @@ pub(super) const ALL: &[Role] = &[
             "mailbox",
             "innboks",
             "innboksen",
+            "inboxen",
             "innboksa",
         ],
         apps: &[
@@ -448,24 +449,33 @@ impl Role {
             }
             DefaultApp::None => {}
         }
-        // The index removes ambiguous names. Without this check a second
-        // copy of one candidate would make a different app look unique.
-        if !catalog.duplicates.is_empty()
-            && self
-                .apps
-                .iter()
-                .any(|name| catalog.duplicates.contains(&name.to_lowercase()))
+        // A filtered or unreadable candidate cannot make another app unique.
+        if (!catalog.duplicates.is_empty() || !catalog.unavailable.is_empty())
+            && self.apps.iter().any(|name| {
+                let key = name.to_lowercase();
+                catalog.duplicates.contains(&key) || catalog.unavailable.contains(&key)
+            })
         {
             return None;
         }
-        let candidate = |name: &&str| -> Option<&Entry> {
-            if name.contains('!') {
-                catalog.packaged(name)
-            } else {
-                catalog.apps.get(&name.to_lowercase())
-            }
-        };
-        unique(self.apps.iter().filter_map(candidate)).map(App::installed)
+        let named = self
+            .apps
+            .iter()
+            .filter(|name| !name.contains('!'))
+            .filter_map(|name| catalog.apps.get(&name.to_lowercase()));
+        // Preserve every label for a matching package until the final
+        // uniqueness check. An ambiguous package is not an absent one.
+        let packaged = self
+            .apps
+            .iter()
+            .filter(|id| id.contains('!'))
+            .flat_map(|id| {
+                catalog
+                    .apps
+                    .values()
+                    .filter(move |entry| !entry.package.is_empty() && entry.id == *id)
+            });
+        unique(named.chain(packaged)).map(App::installed)
     }
 }
 
@@ -599,15 +609,32 @@ pub(super) fn description(text: &str) -> Option<(&'static str, &str, &str)> {
 
 // Preserve catalog order and expose only related alternatives to Veya. The
 // evidence must come from the user's words, never from observed window text.
-pub(super) fn purpose(text: &str) -> Result<Option<&'static str>, ()> {
+pub(super) fn purpose(mut lower: &str) -> Result<Option<&'static str>, ()> {
     let mut hint = None;
-    for word in text.to_lowercase().split_whitespace() {
-        if let Some(role) = named(word) {
+    // Match the longest catalog alias before considering individual words.
+    // "file browser" is a file manager and "PDF files" is one purpose.
+    while !lower.is_empty() {
+        let mut end = lower.find(' ').unwrap_or(lower.len());
+        let mut found = named(&lower[..end]);
+        for boundary in lower
+            .match_indices(' ')
+            .map(|(i, _)| i)
+            .chain(std::iter::once(lower.len()))
+            .skip(1)
+            .take(2)
+        {
+            if let Some(role) = named(&lower[..boundary]) {
+                end = boundary;
+                found = Some(role);
+            }
+        }
+        if let Some(role) = found {
             if hint.is_some_and(|id| id != role.id) {
                 return Err(());
             }
             hint = Some(role.id);
         }
+        lower = lower[end..].trim_start();
     }
     Ok(hint)
 }

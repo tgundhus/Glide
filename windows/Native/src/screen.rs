@@ -238,19 +238,36 @@ pub(crate) fn valid_label(s: &str) -> bool {
         })
 }
 
-pub(crate) fn matches_label(requested: &str, name: &str) -> bool {
-    // Ignore only ellipses and actual key chords. A parenthesis containing arbitrary
-    // words can change the meaning of a control and must not be stripped.
+pub(crate) fn direct_control(requested: &str, name: &str) -> bool {
+    crate::plan::direct_press(requested) && valid_label(name) && matches_label(requested, name)
+}
+
+fn key_hint(suffix: &str) -> bool {
     static KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?i)\A\((?:(?:Ctrl|Shift|Alt|Win)[+-]){1,4}(?:[a-z0-9]|F(?:[1-9]|1[0-9]|2[0-4])|Enter|Space|Tab|Esc|Backspace|Delete|Up|Down|Left|Right)\)\z"
     ).unwrap()
     });
+    KEY.is_match(suffix)
+}
+
+// Only discard an actual key chord when ranking a visible label. Keep the
+// complete UIA name for presentation and verification.
+pub(crate) fn without_key_hint(name: &str) -> &str {
+    if let Some(at) = name.rfind('(')
+        && key_hint(&name[at..])
+    {
+        return name[..at].trim_end();
+    }
+    name
+}
+
+pub(crate) fn matches_label(requested: &str, name: &str) -> bool {
     name.to_lowercase()
         .strip_prefix(&requested.to_lowercase())
         .is_some_and(|rest| {
             let suffix = rest.trim_start();
-            matches!(suffix, "" | "..." | "…") || KEY.is_match(suffix)
+            matches!(suffix, "" | "..." | "…") || key_hint(suffix)
         })
 }
 
@@ -384,13 +401,13 @@ pub fn find_control(window: isize, pid: u32, label: &str) -> Result<(String, [i3
 }
 
 /// Visible [left, top, right, bottom] in virtual desktop coordinates, including negative origins.
-pub fn find(window: isize, pid: u32, label: &str) -> Result<[i32; 4], String> {
+pub(crate) fn find(window: isize, pid: u32, label: &str) -> Result<Control, String> {
     if !valid_label(label) {
         return Err("Name one visible control.".into());
     }
     let label = label.to_owned();
     observe(window, pid, 1100, move |view| {
-        Ok(resolve(view, &label, false, false)?.ok_or(E_FAIL)?.bounds)
+        Ok(resolve(view, &label, false, true)?.ok_or(E_FAIL)?)
     })
 }
 
@@ -791,6 +808,24 @@ pub fn read_tomorrow(window: isize, pid: u32) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_navigation_allows_only_a_matching_label_with_a_shortcut_or_ellipsis() {
+        for found in ["Search (Ctrl+F)", "SEARCH…", "Search...", "Search"] {
+            assert!(direct_control("Search", found));
+        }
+        assert!(direct_control("Søk", "Søk (Ctrl+Shift+F)"));
+        for other in [
+            "Search and delete",
+            "Search (all accounts)",
+            "Search (Ctrl+F) Save",
+            "Settings",
+            "Search\n",
+        ] {
+            assert!(!direct_control("Search", other));
+        }
+        assert!(!direct_control("Send", "Send (Ctrl+Enter)"));
+    }
 
     #[test]
     fn only_a_plain_label_and_an_actual_shortcut_hint_match() {

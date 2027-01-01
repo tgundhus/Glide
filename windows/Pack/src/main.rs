@@ -37,6 +37,8 @@ Run from the source checkout. Use an unused staging folder and a verified
 local dependency cache. Only verify trusted local builds, as verification
 executes the staged Glide binary. Release and export verify real inference.
 Install Veya English or set CLICKY_VEYA_MODEL to an extracted English model.
+Keep the CPU runtime in runtimes/win-x64. The optional runtimes/vulkan-win-x64
+folder must contain all five Vulkan DLLs listed by pins.
 
 Unsigned builds and one-step release are for private testing. For distribution,
 prepare once, externally sign both helper copies in Glide/runtime, then prepare

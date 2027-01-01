@@ -1,6 +1,114 @@
 use super::{Step::*, parse};
 
 #[test]
+fn only_recognized_navigation_buttons_can_skip_a_preview() {
+    for text in [
+        "Click Refund",
+        "Click Place Bid",
+        "Click Withdraw",
+        "Klikk på Legg inn bud",
+        "Klikk på Refunder",
+        "Click Unblock",
+        "Click Finalize transfer",
+        "Press Redeem",
+        "Click Custom action",
+        "Click Search and delete",
+        "Press Send_now",
+    ] {
+        assert!(parse(text).is_none(), "{text}");
+        assert!(
+            parse(&format!("Open Notepad then {text}")).is_none(),
+            "{text}"
+        );
+        if !text.contains(" and ") {
+            assert!(crate::navigation::parse(text).is_some(), "{text}");
+        }
+    }
+    for name in ["Help", "Search", "Settings", "Nedlastinger", "Prosjektsøk"] {
+        assert!(super::direct_press(name), "{name}");
+        assert!(
+            matches!(parse(&format!("Click {name}")).as_deref(), Some([Click(_)])),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_dated_view_satisfies_a_repeated_calendar_destination() {
+    for text in [
+        "Open my calendar and show me today's meetings.",
+        "Åpne kalenderen og vis meg dagens avtaler",
+    ] {
+        assert_eq!(parse(text), Some(vec![Calendar { today: true }]), "{text}");
+    }
+    assert_eq!(
+        parse("Open my inbox and show me today's meetings."),
+        Some(vec![Mail, Calendar { today: true }])
+    );
+}
+
+#[test]
+fn inbox_calendar_and_day_need_only_two_verified_views() {
+    for text in [
+        "Open my email, open my calendar and show me today's meetings",
+        "Åpne innboksen, åpne kalenderen og vis meg dagens avtaler",
+    ] {
+        assert_eq!(
+            parse(text),
+            Some(vec![Mail, Calendar { today: true }]),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        parse("Open my calendar and tell me what appointments I have today"),
+        Some(vec![Calendar { today: true }])
+    );
+    assert_eq!(
+        parse("Check my calendar today and then open my calendar"),
+        Some(vec![Calendar { today: true }, Calendar { today: false }])
+    );
+    assert!(parse("Open my email, open my calendar and invite everyone").is_none());
+}
+
+#[test]
+fn browser_pairs_and_spoken_inbox_require_the_entire_command() {
+    for text in [
+        "neste fane og zoom inn",
+        "neste fanne og zoom inn",
+        "next tab and then zoom in",
+        "neste fane, og så zoom inn",
+    ] {
+        assert_eq!(
+            super::direct_plan(text),
+            Some(vec![Browser("next_tab".into()), Browser("zoom_in".into())]),
+            "{text}"
+        );
+    }
+    for text in [
+        "neste fane og send",
+        "ikke neste fanne og zoom inn",
+        "neste fanne og send",
+        "next tab and zoom in and click",
+        "åpne posten min",
+        "åpne posten min og send",
+        "ikke åpne posten min og sjekk kalenderen min i dag",
+    ] {
+        assert!(super::direct_plan(text).is_none(), "{text}");
+    }
+    for text in [
+        "Sett fokus på søkefeltet",
+        "Fokuser på søkeboksen",
+        "Focus the product search field",
+    ] {
+        assert!(
+            parse(text).is_none(),
+            "app plan shadowed control request {text}"
+        );
+        assert!(crate::navigation::parse(text).is_some(), "{text}");
+    }
+}
+
+#[test]
 fn mail_and_calendar_are_scoped_to_complete_requests() {
     for text in [
         "Open my email and check my calendar for today.",
@@ -11,6 +119,9 @@ fn mail_and_calendar_are_scoped_to_complete_requests() {
         "Open my mailbox and see if I have any appointments today",
         "Open my inbox and after that tell me if I have meetings on my calendar today",
         "Åpne e-posten min og sjekk kalenderen min i dag",
+        "Åpne Inboxen og sjekk kalenderen min i dag.",
+        "Åpne posten min og sjekk kalenderen min i dag.",
+        "Åpne posten og vis meg dagens kalender.",
         "Kan du åpne innboksen min og så vise meg dagens kalender?",
         "Gå inn på e-postinnboksen min og sjekk hva som står på kalenderen min i dag",
         "Kan du åpne opp mailen min og vise meg hvilke møter jeg har i dag?",
@@ -29,6 +140,7 @@ fn mail_and_calendar_are_scoped_to_complete_requests() {
         "I need to check my mail",
         "Vis meg eposten min",
         "Åpne innboksa mi",
+        "Åpne Inboxen min.",
         "Vis postkassa mi",
     ] {
         assert_eq!(parse(text), Some(vec![Mail]), "{text}");
@@ -73,6 +185,7 @@ fn mail_and_calendar_are_scoped_to_complete_requests() {
         "Åpne innboksen og sjekk hva som står på kalenderen til Ola i dag",
         "Open my email then click Archive",
         "Åpne innboksen og klikk Videresend",
+        "Åpne Inboxen og les den siste meldingen.",
     ] {
         assert_eq!(parse(text), None, "{text}");
     }
@@ -208,6 +321,8 @@ fn bilingual_common_actions_and_windows() {
         ("Gå tilbake til Outlook", Focus("Outlook".into())),
         ("Go back to the previous page", Browser("back".into())),
         ("Kan du gå til neste fane?", Browser("next_tab".into())),
+        ("Gå til forrige fanen.", Browser("previous_tab".into())),
+        ("Gå til neste fanen.", Browser("next_tab".into())),
         (
             "Alright, zoom in a little, please.",
             Browser("zoom_in".into()),
@@ -308,6 +423,116 @@ fn dictation_stays_one_literal_line() {
     ] {
         assert_eq!(parse(text), None, "{text}");
     }
+}
+
+#[test]
+fn dictated_dotted_products_obey_the_same_app_scope_as_typed_names() {
+    for phrase in [
+        "Launch Battle dot net",
+        "Start Battle punktum net",
+        "Fire up Battle.net",
+        "Open Battle dot net app",
+        "Åpne Battle punktum net-appen",
+    ] {
+        assert_eq!(
+            super::parse_with_catalog(phrase, |_| panic!("explicit app request")),
+            Some(vec![Launch("Battle.net".into())]),
+            "{phrase}"
+        );
+    }
+    for phrase in [
+        "Open paint dot net",
+        "Bring up paint.net",
+        "Pull up paint dot net",
+        "Hent opp paint.net",
+        "Åpne paint punktum net.",
+    ] {
+        let present = super::parse_with_catalog(phrase, |name| name == "paint.net");
+        assert_eq!(present, Some(vec![Launch("paint.net".into())]), "{phrase}");
+        assert_eq!(
+            parse(phrase),
+            Some(vec![Website("https://paint.net/".into())]),
+            "{phrase}"
+        );
+    }
+    for phrase in [
+        "Visit paint dot net",
+        "Open paint dot net in my browser",
+        "Åpne paint punktum net i nettleseren",
+        "Open https://paint.net",
+    ] {
+        assert_eq!(
+            super::parse_with_catalog(phrase, |_| panic!("explicit web request")),
+            Some(vec![Website("https://paint.net/".into())]),
+            "{phrase}"
+        );
+    }
+}
+
+#[test]
+fn focus_requires_an_indexed_dotted_product_and_never_opens_a_site() {
+    for phrase in [
+        "Switch to Battle.net",
+        "Focus Battle dot net app",
+        "Bring the Battle.net window into focus",
+        "Bytt til Battle.net-appen",
+        "Sett Battle punktum net i fokus",
+    ] {
+        assert_eq!(
+            super::parse_with_catalog(phrase, |name| name == "Battle.net"),
+            Some(vec![Focus("Battle.net".into())]),
+            "{phrase}"
+        );
+        assert_eq!(parse(phrase), None, "{phrase}");
+    }
+    let workflow = "Open Calculator then switch to paint.net";
+    assert_eq!(
+        super::parse_with_catalog(workflow, |name| name == "paint.net"),
+        Some(vec![Launch("calculator".into()), Focus("paint.net".into())])
+    );
+    assert_eq!(parse(workflow), None);
+    for phrase in [
+        "Focus https://paint.net",
+        "Bytt til paint.net/fil",
+        "Switch to paint.net in my browser",
+        "Focus paint.net then send a message",
+    ] {
+        assert_eq!(
+            super::parse_with_catalog(phrase, |_| true),
+            None,
+            "{phrase}"
+        );
+    }
+}
+
+#[test]
+fn norwegian_app_descriptions_require_a_separator() {
+    for label in ["Lappen", "Happen", "Butikkvinduet", "Treningsprogrammet"] {
+        assert_eq!(
+            parse(&format!("Åpne {label}")),
+            Some(vec![Launch(label.into())])
+        );
+        assert_eq!(
+            parse(&format!("Bytt til {label}")),
+            Some(vec![Focus(label.into())])
+        );
+    }
+    for phrase in ["Åpne Lappen-appen", "Åpne Lappen appen", "Open Lappen app"] {
+        assert_eq!(parse(phrase), Some(vec![Launch("Lappen".into())]));
+    }
+    assert_eq!(
+        parse("Bytt til Edge-vinduet"),
+        Some(vec![Focus("Edge".into())])
+    );
+    assert_eq!(parse("Åpne Teamsappen"), Some(vec![Launch("Teams".into())]));
+    assert_eq!(
+        parse("Bytt til Edgevinduet"),
+        Some(vec![Focus("Edge".into())])
+    );
+    assert_eq!(
+        super::parse_with_catalog("Åpne Teamsappen", |label| label == "Teamsappen"),
+        Some(vec![Launch("Teamsappen".into())])
+    );
 }
 
 #[test]

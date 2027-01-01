@@ -20,6 +20,8 @@ const INFO: usize = 65;
 const OLLAMA: usize = 66;
 const STUDIO: usize = 67;
 const FORGET: usize = 68;
+const OLLAMA_URL: &str = "http://127.0.0.1:11434/v1/chat/completions";
+const STUDIO_URL: &str = "http://127.0.0.1:1234/v1/chat/completions";
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Source {
@@ -182,7 +184,7 @@ impl Panel<'_> {
                     174,
                     "Local endpoint",
                     if endpoint.is_empty() {
-                        "http://127.0.0.1:11434/v1/chat/completions"
+                        OLLAMA_URL
                     } else {
                         &endpoint
                     },
@@ -193,7 +195,7 @@ impl Panel<'_> {
                     LOCAL_MODEL,
                     221,
                     "Model ID",
-                    &self.value("LocalModel"),
+                    &self.local_model(&endpoint),
                     128,
                     "Use the exact ID of a model running on this PC.",
                 );
@@ -214,16 +216,11 @@ impl Panel<'_> {
                     512,
                     "Your Clicky Worker URL ending in /v1/chat/completions. Keep vendor keys on the Worker.",
                 );
-                let model = self.value("Model");
                 field(
                     MODEL,
                     166,
                     "Model ID",
-                    if model.is_empty() && !vendor.is_empty() {
-                        "auto-fast"
-                    } else {
-                        &model
-                    },
+                    &self.gateway_model(vendor),
                     128,
                     "Use a model ID supported by the gateway.",
                 );
@@ -249,6 +246,16 @@ impl Panel<'_> {
         }
     }
 
+    fn local_model(&self, endpoint: &str) -> String {
+        if let Some(model) = self.local_models.borrow().get(endpoint) {
+            return model.clone();
+        }
+        if !endpoint.is_empty() && endpoint == self.value("LocalEndpoint") {
+            return self.value("LocalModel");
+        }
+        String::new()
+    }
+
     pub(super) fn edited_field(&self, id: usize) {
         if !(CODEX_PATH..=TOKEN).contains(&id) {
             return;
@@ -258,6 +265,21 @@ impl Panel<'_> {
         if id == URL {
             // A pasted token belongs only to the endpoint the user saw.
             self.set_text(TOKEN, "");
+        } else if id == LOCAL_URL {
+            // Preset clicks and manually edited URLs use the same change notification.
+            let model = self.local_model(&self.text(LOCAL_URL));
+            if model != self.text(LOCAL_MODEL) {
+                self.set_text(LOCAL_MODEL, &model);
+            }
+        } else if id == LOCAL_MODEL {
+            let endpoint = self.text(LOCAL_URL);
+            if matches!(endpoint.as_str(), OLLAMA_URL | STUDIO_URL)
+                || (!endpoint.is_empty() && endpoint == self.value("LocalEndpoint"))
+            {
+                self.local_models
+                    .borrow_mut()
+                    .insert(endpoint, self.text(LOCAL_MODEL));
+            }
         }
         self.note("");
     }
@@ -289,40 +311,63 @@ impl Panel<'_> {
                 Ok(jobs::Event::Text(client::readiness(&selected, cancel)))
             });
         } else if explicit && source == Source::Server {
-            let endpoint = self.text(LOCAL_URL);
-            let profile = json!({"Client":"server","LocalEndpoint":&endpoint,"LocalModel":"check"});
-            if provider::label(&profile).is_none() {
+            let Some((port, addresses)) = provider::local_probe(&self.text(LOCAL_URL)) else {
                 self.note("Use a localhost /v1/chat/completions URL.");
                 return;
-            }
-            let Some((scheme, rest)) = endpoint.split_once("://") else {
-                return;
             };
-            let host = rest.split('/').next().unwrap_or_default();
-            let ipv6 = host.starts_with('[');
-            let port = host
-                .rsplit_once(':')
-                .and_then(|(_, port)| port.parse::<u16>().ok())
-                .unwrap_or(if scheme == "https" { 443 } else { 80 });
-            self.start_job(None, "Checking local server…", move |_, _| {
-                use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
-                let ip = if ipv6 {
-                    IpAddr::V6(Ipv6Addr::LOCALHOST)
-                } else {
-                    IpAddr::V4(Ipv4Addr::LOCALHOST)
-                };
-                TcpStream::connect_timeout(
-                    &(ip, port).into(),
-                    std::time::Duration::from_millis(800),
-                )
-                .map(|_| {
-                    jobs::Event::Text(format!(
-                        "Port {port} is open. Check the model ID in your server."
-                    ))
-                })
-                .map_err(|_| format!("No local server answered on port {port}."))
+            self.start_job(None, "Checking local server…", move |cancel, _| {
+                use std::{net::TcpStream, time::Duration};
+                let timeout = Duration::from_millis(800) / addresses.len() as u32;
+                for &ip in addresses {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Check stopped.".into());
+                    }
+                    if TcpStream::connect_timeout(&(ip, port).into(), timeout).is_ok() {
+                        return Ok(jobs::Event::Text(format!(
+                            "Port {port} is open. Check the model ID in your server."
+                        )));
+                    }
+                }
+                Err(format!("No local server answered on port {port}."))
             });
         }
+    }
+
+    fn gateway_model(&self, vendor: &str) -> String {
+        if let Some(model) = self.gateway_models.borrow().get(vendor) {
+            return model.clone();
+        }
+        let saved = self.value("Model");
+        if self.value("Provider") == vendor && !saved.is_empty() {
+            saved
+        } else if vendor.is_empty() {
+            String::new()
+        } else {
+            "auto-fast".into()
+        }
+    }
+
+    fn switch_provider(&self, selected: Source) {
+        if selected == self.provider.get() {
+            return;
+        }
+        // The gateway vendors share an edit control, but their model IDs
+        // are unrelated. Keep drafts in this panel only, never the token.
+        self.stop_background();
+        if let Source::Gateway(previous) = self.provider.get() {
+            self.gateway_models
+                .borrow_mut()
+                .insert(previous, self.text(MODEL));
+        }
+        self.set_text(TOKEN, "");
+        self.edited.set(true);
+        self.provider.set(selected);
+        self.note("");
+        self.refresh();
+        if let Source::Gateway(vendor) = selected {
+            self.set_text(MODEL, &self.gateway_model(vendor));
+        }
+        self.check_provider(false);
     }
 
     pub(super) fn provider_command(&self, id: usize) {
@@ -332,26 +377,7 @@ impl Panel<'_> {
                 let Some(index) = self.select(SOURCE, &labels) else {
                     return;
                 };
-                let selected = PROVIDERS[index].0;
-                if selected == self.provider.get() {
-                    return;
-                }
-                self.stop_background();
-                self.set_text(TOKEN, "");
-                self.edited.set(true);
-                self.provider.set(selected);
-                self.note("");
-                self.refresh();
-                if let Source::Gateway(vendor) = selected {
-                    let model = self.text(MODEL);
-                    if !vendor.is_empty() && model.is_empty() {
-                        self.set_text(MODEL, "auto-fast");
-                    }
-                    if vendor.is_empty() && model == "auto-fast" {
-                        self.set_text(MODEL, "");
-                    }
-                }
-                self.check_provider(false);
+                self.switch_provider(PROVIDERS[index].0);
             }
             REFRESH => self.check_provider(true),
             SIGN_IN | UPDATE => {
@@ -370,14 +396,14 @@ impl Panel<'_> {
                 });
             }
             OLLAMA | STUDIO => {
-                let port = if id == OLLAMA { 11434 } else { 1234 };
                 self.set_text(
                     LOCAL_URL,
-                    &format!("http://127.0.0.1:{port}/v1/chat/completions"),
+                    if id == OLLAMA { OLLAMA_URL } else { STUDIO_URL },
                 );
                 self.check_provider(true);
             }
             FORGET => {
+                self.gateway_models.borrow_mut().clear();
                 self.set_text(TOKEN, "");
                 self.set_text(URL, "");
                 self.set_text(MODEL, "");
@@ -506,6 +532,91 @@ fn protect(hwnd: HWND, endpoint: &str) -> Result<Option<String>, String> {
         ));
         LocalFree(output.pbData.cast());
         Ok(Some(encoded))
+    }
+}
+
+#[test]
+fn local_presets_keep_model_drafts_scoped_to_the_endpoint_until_save_or_cancel() {
+    let original = json!({
+        "Client":"server", "LocalEndpoint":OLLAMA_URL, "LocalModel":"saved-ollama",
+        "Provider":"openai", "Model":"gateway-model"
+    });
+    for save in [false, true] {
+        let mut profile = original.clone();
+        with_panel(&mut profile, Path::new(""), |ui| {
+            // Exercise the preset's native edit notification without probing a real port.
+            ui.start_job(None, "Checking…", |_, _| {
+                Ok(jobs::Event::Text("Old port".into()))
+            });
+            ui.set_text(LOCAL_URL, STUDIO_URL);
+            ui.poll();
+            assert!(ui.job.borrow().is_none());
+            assert!(ui.status.borrow().is_empty());
+            assert!(ui.text(LOCAL_MODEL).is_empty());
+            assert!(ui.save_provider().is_err());
+            ui.set_text(LOCAL_MODEL, "studio-draft");
+            ui.set_text(LOCAL_URL, STUDIO_URL);
+            assert_eq!(ui.text(LOCAL_MODEL), "studio-draft");
+            ui.set_text(LOCAL_URL, OLLAMA_URL);
+            assert_eq!(ui.text(LOCAL_MODEL), "saved-ollama");
+            ui.set_text(LOCAL_MODEL, "ollama-draft");
+            ui.switch_provider(Source::Off);
+            ui.switch_provider(Source::Server);
+            ui.set_text(LOCAL_URL, STUDIO_URL);
+            assert_eq!(ui.text(LOCAL_MODEL), "studio-draft");
+            ui.set_text(LOCAL_URL, OLLAMA_URL);
+            assert_eq!(ui.text(LOCAL_MODEL), "ollama-draft");
+            ui.set_text(LOCAL_URL, STUDIO_URL);
+            ui.command(if save { SAVE } else { CANCEL });
+            assert_eq!(ui.exit.get(), Some(save));
+            Ok(save)
+        })
+        .unwrap();
+        if save {
+            assert_eq!(profile["LocalEndpoint"], STUDIO_URL);
+            assert_eq!(profile["LocalModel"], "studio-draft");
+            assert_eq!(profile["Model"], "gateway-model");
+            assert!(!profile.to_string().contains("ollama-draft"));
+        } else {
+            assert_eq!(profile, original);
+        }
+    }
+}
+
+#[test]
+fn gateway_model_edits_follow_the_selected_vendor_until_save_or_cancel() {
+    let original = json!({
+        "Endpoint":"https://gateway.example.com/v1/chat/completions",
+        "Model":"saved-openai","Provider":"openai","EncryptedToken":"saved"
+    });
+    for save in [false, true] {
+        let mut profile = original.clone();
+        with_panel(&mut profile, Path::new(""), |ui| {
+            assert_eq!(ui.text(MODEL), "saved-openai");
+            ui.set_text(MODEL, "edited-openai");
+            ui.switch_provider(Source::Gateway("gemini"));
+            assert_eq!(ui.text(MODEL), "auto-fast");
+            ui.set_text(MODEL, "edited-gemini");
+            ui.switch_provider(Source::Gateway(""));
+            assert!(ui.text(MODEL).is_empty());
+            ui.switch_provider(Source::Off);
+            ui.switch_provider(Source::Gateway("openai"));
+            assert_eq!(ui.text(MODEL), "edited-openai");
+            ui.switch_provider(Source::Gateway("gemini"));
+            assert_eq!(ui.text(MODEL), "edited-gemini");
+            ui.command(if save { SAVE } else { CANCEL });
+            assert_eq!(ui.exit.get(), Some(save));
+            Ok(save)
+        })
+        .unwrap();
+        if save {
+            assert_eq!(profile["Provider"], "gemini");
+            assert_eq!(profile["Model"], "edited-gemini");
+            assert_eq!(profile["EncryptedToken"], "saved");
+            assert!(!profile.to_string().contains("edited-openai"));
+        } else {
+            assert_eq!(profile, original);
+        }
     }
 }
 

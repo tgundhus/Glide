@@ -14,6 +14,8 @@ pub(super) fn matches(command: &str) -> bool {
 
 impl Host {
     pub(super) fn status(&mut self) -> Reply {
+        self.chat.clear();
+        self.app_subject = Default::default();
         self.refresh_catalog();
         self.model.get(&self.dir, self.prefs.anonymous);
         let state = match &self.model {
@@ -27,11 +29,7 @@ impl Host {
         } else {
             "Will restart on next command"
         };
-        let speech = if voice::installed(&self.dir).is_some() {
-            "Model installed"
-        } else {
-            "Set up in Downloads"
-        };
+        let speech = voice::status(&self.dir);
         let apps = if self.pending.is_some() {
             "Indexing apps…".to_string()
         } else {

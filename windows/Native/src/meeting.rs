@@ -11,7 +11,7 @@ use request::Action;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -40,6 +40,14 @@ impl Drop for Apartment {
 
 fn tr(no: bool, en: &str, nb: &str) -> String {
     if no { nb.to_owned() } else { en.to_owned() }
+}
+
+fn stopping(no: bool) -> String {
+    tr(
+        no,
+        "Stopping and saving locally…",
+        "Stopper og lagrer lokalt…",
+    )
 }
 
 fn transcript_status(no: bool, status: transcript::SpeakerStatus) -> String {
@@ -73,20 +81,47 @@ fn is_set(stop: &AtomicBool) -> bool {
     stop.load(Ordering::Acquire)
 }
 
+// Reserve a slot before capture so a completed recording always has room to
+// finish locally. Up to two older calls may still be processing or in review.
+const MAX_JOBS: usize = 3;
+
 #[derive(Default)]
 pub struct Assistant {
-    job: Option<Arc<Job>>,
+    jobs: Vec<Arc<Job>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Starting,
+    Recording(&'static str),
+    Saving { text: bool },
+    Queued,
+    Transcribing,
+    Reviewing,
+    Finished,
+}
+
+impl Phase {
+    fn owns_capture(self) -> bool {
+        matches!(self, Self::Starting | Self::Recording(_))
+    }
+
+    fn pending_text(self) -> bool {
+        matches!(
+            self,
+            Self::Saving { text: true } | Self::Queued | Self::Transcribing
+        )
+    }
 }
 
 struct Job {
     stop: Arc<AtomicBool>,
     anonymous: Arc<AtomicBool>,
     quit: AtomicBool,
+    superseded: AtomicBool,
     cancel_text: Arc<AtomicBool>,
-    recording: AtomicBool,
-    text_pending: AtomicBool,
-    busy: AtomicBool,
-    status: Mutex<String>,
+    status: Mutex<(Phase, String)>,
+    changed: Condvar,
     no: bool,
 }
 
@@ -96,22 +131,55 @@ impl Job {
             stop: Arc::new(AtomicBool::new(false)),
             anonymous: Arc::new(AtomicBool::new(anonymous)),
             quit: AtomicBool::new(false),
+            superseded: AtomicBool::new(false),
             cancel_text: Arc::new(AtomicBool::new(false)),
-            recording: AtomicBool::new(false),
-            text_pending: AtomicBool::new(false),
-            busy: AtomicBool::new(true),
-            status: Mutex::new(tr(no, "Checking the call…", "Sjekker samtalen…")),
+            status: Mutex::new((
+                Phase::Starting,
+                tr(no, "Checking the call…", "Sjekker samtalen…"),
+            )),
+            changed: Condvar::new(),
             no,
         }
     }
-    fn update(&self, text: String) {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = text;
+    fn update(&self, phase: Phase, text: String) {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = (phase, text);
+        self.changed.notify_all();
+    }
+    fn phase(&self) -> Phase {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).0
     }
     fn message(&self) -> String {
-        self.status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        // The stop button and spoken commands set the same signal. Keep
+        // capture ownership until the audio thread releases both streams.
+        if matches!(status.0, Phase::Recording(_)) && is_set(&self.stop) {
+            return stopping(self.no);
+        }
+        status.1.clone()
+    }
+    // No capture thread ever waits on a prior job. Once the WAV files are
+    // closed, serialize decoding in capture order. An open review releases
+    // the decoder but keeps later speaker dialogs from stacking on top of it.
+    fn wait_behind(
+        &self,
+        earlier: &[Arc<Job>],
+        blocked: impl Fn(Phase) -> bool,
+        cancel: &AtomicBool,
+    ) -> bool {
+        for prior in earlier {
+            let mut state = prior.status.lock().unwrap_or_else(|e| e.into_inner());
+            while blocked(state.0) {
+                if is_set(cancel) || is_set(&self.quit) {
+                    return false;
+                }
+                state = prior
+                    .changed
+                    .wait_timeout(state, Duration::from_millis(100))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        !is_set(cancel) && !is_set(&self.quit)
     }
     fn quit(&self) {
         self.stop.store(true, Ordering::Release);
@@ -120,7 +188,7 @@ impl Job {
         self.quit.store(true, Ordering::Release);
     }
     fn cancel_transcription(&self) -> bool {
-        if !is_set(&self.text_pending) {
+        if !self.phase().pending_text() {
             return false;
         }
         self.cancel_text.store(true, Ordering::Release);
@@ -130,40 +198,86 @@ impl Job {
 
 impl Drop for Assistant {
     fn drop(&mut self) {
-        if let Some(job) = &self.job {
+        for job in &self.jobs {
             job.quit();
-            // Give the two streams a chance to close and repair both WAV headers.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while is_set(&job.busy) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
+        }
+        // One shared deadline, regardless of queue depth.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.jobs.iter().any(|j| j.phase() != Phase::Finished) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
 
-pub fn matches(text: &str) -> bool {
-    request::parse(text).is_some()
+pub struct Command(Action, bool);
+
+pub fn parse(text: &str) -> Option<Command> {
+    request::parse(text).map(|(action, no)| Command(action, no))
 }
 
 impl Assistant {
-    pub fn active(&self) -> bool {
-        self.job.as_ref().is_some_and(|j| is_set(&j.recording))
+    fn recording(&self) -> Option<(&Job, &'static str)> {
+        self.jobs.iter().find_map(|job| match job.phase() {
+            Phase::Recording(app) => Some((job.as_ref(), app)),
+            _ => None,
+        })
     }
+
+    pub fn active(&self) -> bool {
+        self.recording().is_some()
+    }
+
     pub fn anonymous(&mut self) {
-        if let Some(job) = &self.job {
+        for job in &self.jobs {
             job.anonymous.store(true, Ordering::Release);
         }
     }
 
+    fn check_start(&self, no: bool) -> Result<(), String> {
+        if self.jobs.iter().any(|j| j.phase().owns_capture()) {
+            return Err(tr(
+                no,
+                "New recording didn’t start. Stop the current recording first.",
+                "Nytt opptak startet ikke. Stopp det pågående opptaket først.",
+            ));
+        }
+        if self
+            .jobs
+            .iter()
+            .filter(|j| j.phase() != Phase::Finished)
+            .count()
+            >= MAX_JOBS
+        {
+            return Err(tr(
+                no,
+                "Recording didn’t start. Finish a speaker review or wait for a transcript, then try again.",
+                "Opptaket startet ikke. Fullfør en talergjennomgang eller vent på en transkripsjon og prøv igjen.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn status(&self) -> Option<String> {
+        self.recording()
+            .map(|(job, _)| job)
+            .or_else(|| {
+                self.jobs
+                    .iter()
+                    .map(Arc::as_ref)
+                    .find(|j| j.phase().pending_text())
+            })
+            .or_else(|| self.jobs.last().map(Arc::as_ref))
+            .map(Job::message)
+    }
+
     pub fn handle(
         &mut self,
-        text: &str,
+        Command(action, no): Command,
         origin: (isize, u32),
         dir: &Path,
         prefs: &Prefs,
         stop: &AtomicBool,
-    ) -> Option<Result<String, String>> {
-        let (action, no) = request::parse(text)?;
+    ) -> Result<String, String> {
         if prefs.anonymous {
             self.anonymous();
         }
@@ -174,42 +288,54 @@ impl Assistant {
                 "Ingen møteopptak pågår.",
             )
         };
-        Some(match action {
-            Action::Stop => Ok(
-                if let Some(job) = self.job.as_ref().filter(|_| self.active()) {
-                    job.stop.store(true, Ordering::Release);
-                    tr(
-                        no,
-                        "Stopping and saving locally…",
-                        "Stopper og lagrer lokalt…",
-                    )
-                } else {
-                    none()
-                },
-            ),
-            Action::Status => Ok(self.job.as_ref().map_or_else(none, |j| j.message())),
-            Action::CancelText => Ok(
-                if self
-                    .job
-                    .as_ref()
-                    .is_some_and(|job| job.cancel_transcription())
+        let still_recording = |job: &Job, app: &str| {
+            if is_set(&job.stop) {
+                return stopping(no);
+            }
+            format!(
+                "{app} {}",
+                tr(
+                    no,
+                    "is still recording. Say “Stop recording” to stop it.",
+                    "tas fortsatt opp. Si «Stopp opptaket» for å avslutte.",
+                )
+            )
+        };
+        match action {
+            Action::Stop(scope) => Ok(match self.recording() {
+                None => none(),
+                Some((job, app))
+                    if scope
+                        .as_deref()
+                        .is_some_and(|s| !app.eq_ignore_ascii_case(s)) =>
                 {
-                    tr(no, "Cancelling transcription…", "Avbryter transkribering…")
-                } else {
-                    tr(
-                        no,
-                        "No transcription is running.",
-                        "Ingen transkribering pågår.",
-                    )
-                },
-            ),
-            Action::Help => Ok(tr(
-                no,
-                "Say “Record my meeting” or “Stop recording”.",
-                "Si «Ta opp møtet» eller «Stopp opptaket».",
-            )),
+                    still_recording(job, app)
+                }
+                Some((job, _)) => {
+                    job.stop.store(true, Ordering::Release);
+                    stopping(no)
+                }
+            }),
+            Action::Status => Ok(self.status().unwrap_or_else(none)),
+            Action::CancelText => Ok(if self.jobs.iter().any(|job| job.cancel_transcription()) {
+                tr(no, "Cancelling transcription…", "Avbryter transkribering…")
+            } else {
+                tr(
+                    no,
+                    "No transcription is running.",
+                    "Ingen transkribering pågår.",
+                )
+            }),
+            Action::Help => Ok(match self.recording() {
+                Some((job, app)) => still_recording(job, app),
+                None => tr(
+                    no,
+                    "Say “Record my meeting” or “Stop recording”.",
+                    "Si «Ta opp møtet» eller «Stopp opptaket».",
+                ),
+            }),
             Action::Start(app) => self.start(app, origin, dir, prefs, stop, no),
-        })
+        }
     }
 
     fn start(
@@ -221,12 +347,7 @@ impl Assistant {
         stop: &AtomicBool,
         no: bool,
     ) -> Result<String, String> {
-        if let Some(previous) = &self.job {
-            if is_set(&previous.busy) {
-                return Ok(previous.message());
-            }
-            previous.quit();
-        }
+        self.check_start(no)?;
         if !prefs.context {
             return Err(tr(
                 no,
@@ -256,7 +377,6 @@ impl Assistant {
         if is_set(stop) {
             return Err(abort());
         }
-        let job = Arc::new(Job::new(no, prefs.anonymous));
         let plan = Plan {
             source: Arc::new(source),
             origin,
@@ -265,6 +385,34 @@ impl Assistant {
             speakers,
             names: names && speakers && !prefs.anonymous,
         };
+        self.launch(no, prefs.anonymous, stop, move |job, earlier, ready| {
+            record(job, plan, earlier, ready)
+        })
+    }
+
+    fn launch(
+        &mut self,
+        no: bool,
+        anonymous: bool,
+        stop: &AtomicBool,
+        run: impl FnOnce(&Job, &[Arc<Job>], mpsc::SyncSender<()>) -> Result<(), ()> + Send + 'static,
+    ) -> Result<String, String> {
+        self.check_start(no)?;
+        self.jobs.retain(|job| {
+            if job.phase() == Phase::Finished {
+                job.quit();
+                false
+            } else {
+                true
+            }
+        });
+        // An earlier review may finish while the next call is in progress.
+        // It must not take keyboard focus from the new call.
+        for prior in &self.jobs {
+            prior.superseded.store(true, Ordering::Release);
+        }
+        let earlier = self.jobs.clone();
+        let job = Arc::new(Job::new(no, anonymous));
         let failed = || {
             tr(
                 no,
@@ -278,26 +426,35 @@ impl Assistant {
             .name("meeting-audio".into())
             .spawn(move || {
                 let _done = Done(worker.clone());
-                if record(&worker, plan, ready).is_err() {
-                    worker.update(tr(
-                        no,
-                        "Recording interrupted. Check local files.",
-                        "Opptaket ble avbrutt. Sjekk lokale filer.",
-                    ));
+                if run(&worker, &earlier, ready).is_err() {
+                    worker.update(
+                        Phase::Finished,
+                        tr(
+                            no,
+                            "Recording interrupted. Check local files.",
+                            "Opptaket ble avbrutt. Sjekk lokale filer.",
+                        ),
+                    );
                 }
             })
             .map_err(|_| failed())?;
-        self.job = Some(job.clone());
+        self.jobs.push(job.clone());
         let deadline = Instant::now() + Duration::from_secs(15);
         while !is_set(stop) && Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(()) => return Ok(job.message()),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                // Esc can arrive while the ready notification is in flight.
+                // Do not detach a new recording after the user cancelled it.
+                Ok(()) if !is_set(stop) && Instant::now() < deadline => return Ok(job.message()),
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
             }
         }
         job.quit();
-        Err(if is_set(stop) { abort() } else { failed() })
+        Err(if is_set(stop) {
+            tr(no, "Recording cancelled.", "Opptak avbrutt.")
+        } else {
+            failed()
+        })
     }
 }
 
@@ -339,9 +496,8 @@ struct Done(Arc<Job>);
 impl Drop for Done {
     fn drop(&mut self) {
         self.0.stop.store(true, Ordering::Release);
-        self.0.recording.store(false, Ordering::Release);
-        self.0.text_pending.store(false, Ordering::Release);
-        self.0.busy.store(false, Ordering::Release);
+        self.0.status.lock().unwrap_or_else(|e| e.into_inner()).0 = Phase::Finished;
+        self.0.changed.notify_all();
     }
 }
 
@@ -387,7 +543,12 @@ fn monitor(source: Arc<Target>, job: &Job) -> Result<mpsc::Receiver<Instant>, ()
     Ok(rx)
 }
 
-fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> {
+fn record(
+    job: &Job,
+    plan: Plan,
+    earlier: &[Arc<Job>],
+    ready: mpsc::SyncSender<()>,
+) -> Result<(), ()> {
     let _mta = Apartment::new()?;
     let no = job.no;
     let source = &plan.source;
@@ -408,11 +569,10 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
     }
     let started = streams.start(&job.stop)?;
     panel.started(started);
-    job.recording.store(true, Ordering::Release);
-    job.update(format!(
-        "{} {app}",
-        if no { "Tar opp" } else { "Recording" }
-    ));
+    job.update(
+        Phase::Recording(app),
+        format!("{} {app}", if no { "Tar opp" } else { "Recording" }),
+    );
     ready.send(()).map_err(|_| ())?;
     drop(ready);
     let evidence = if plan.names && !is_set(&job.anonymous) {
@@ -465,11 +625,16 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
     job.stop.store(true, Ordering::Release);
     let end = streams.elapsed_frames(started);
     drop(streams);
-    job.text_pending.store(plan.text, Ordering::Release);
-    job.recording.store(false, Ordering::Release);
     drop(panel);
-    job.update(tr(no, "Saving audio…", "Lagrer lyd…"));
-    let (mic, call) = tracks.finish(end)?;
+    // Only release the capture slot after both WASAPI clients and their
+    // dedicated stop indicator have been torn down.
+    job.update(
+        Phase::Saving { text: plan.text },
+        tr(no, "Saving audio…", "Lagrer lyd…"),
+    );
+    let saved = tracks.finish(end)?;
+    interrupted |= saved.interrupted;
+    let (mic, call) = (saved.mic, saved.call);
     let warning = match (interrupted, mic, call) {
         (true, _, _) => tr(
             no,
@@ -487,8 +652,22 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
     };
     let mut status = tr(no, "Audio saved.", "Lyd lagret.");
     let mut review = None;
-    if plan.text && (mic || call) && !is_set(&job.cancel_text) {
-        job.update(tr(no, "Transcribing locally…", "Transkriberer lokalt…"));
+    let transcribe = plan.text && (mic || call);
+    if transcribe {
+        job.update(
+            Phase::Queued,
+            tr(
+                no,
+                "Audio saved. Waiting to transcribe…",
+                "Lyd lagret. Venter på transkribering…",
+            ),
+        );
+    }
+    if transcribe && job.wait_behind(earlier, Phase::pending_text, &job.cancel_text) {
+        job.update(
+            Phase::Transcribing,
+            tr(no, "Transcribing locally…", "Transkriberer lokalt…"),
+        );
         let progress = indicator::Progress::open(no, job.cancel_text.clone());
         let result = transcript::write(
             &plan.dir,
@@ -501,13 +680,15 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
                 if let Some(panel) = &progress {
                     panel.percent(percent);
                 }
-                job.update(format!(
-                    "{} {percent}%",
-                    if no { "Transkriberer" } else { "Transcribing" }
-                ));
+                job.update(
+                    Phase::Transcribing,
+                    format!(
+                        "{} {percent}%",
+                        if no { "Transkriberer" } else { "Transcribing" }
+                    ),
+                );
             },
         );
-        job.text_pending.store(false, Ordering::Release);
         drop(progress);
         match result {
             Ok(report) => {
@@ -529,22 +710,28 @@ fn record(job: &Job, plan: Plan, ready: mpsc::SyncSender<()>) -> Result<(), ()> 
                 )
             }
         }
-    } else {
-        job.text_pending.store(false, Ordering::Release);
+    } else if transcribe {
+        status = tr(
+            no,
+            "Transcription cancelled. Audio saved.",
+            "Transkribering avbrutt. Lyd lagret.",
+        );
     }
     if !warning.is_empty() {
         status.push(' ');
         status.push_str(&warning);
     }
-    job.update(status.clone());
     if let Some(review) = review
         && !is_set(&job.anonymous)
         && !is_set(&job.cancel_text)
         && !is_set(&job.quit)
     {
-        transcript::review(review, job.anonymous.clone(), no);
+        job.update(Phase::Reviewing, status.clone());
+        if job.wait_behind(earlier, |phase| phase != Phase::Finished, &job.anonymous) {
+            transcript::review(review, job.anonymous.clone(), no, &job.superseded);
+        }
     }
-    job.busy.store(false, Ordering::Release);
+    job.update(Phase::Finished, status.clone());
     if !is_set(&job.quit) {
         indicator::finished(&folder.path, no, &status, &job.quit);
     }
@@ -584,15 +771,198 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_between_start_and_ready_does_not_leave_capture_running() {
+        let mut assistant = Assistant::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let result = assistant.launch(false, false, &cancel, move |job, _, ready| {
+            job.update(Phase::Recording("Teams"), "Recording".into());
+            signal.store(true, Ordering::Release);
+            let _ = ready.send(());
+            Ok(())
+        });
+        assert_eq!(result, Err("Recording cancelled.".into()));
+        assert!(is_set(&assistant.jobs[0].stop));
+        assert!(is_set(&assistant.jobs[0].quit));
+    }
+
+    #[test]
+    fn a_signalled_stop_reports_progress_without_releasing_capture_early() {
+        for no in [false, true] {
+            let job = Arc::new(Job::new(no, false));
+            job.update(Phase::Recording("Teams"), "Recording Teams".into());
+            let assistant = Assistant {
+                jobs: vec![job.clone()],
+            };
+            job.stop.store(true, Ordering::Release);
+            let message = assistant.status().unwrap();
+            let active = assistant.active();
+            let blocked = assistant.check_start(no).is_err();
+            job.update(Phase::Saving { text: true }, "Saving".into());
+            let saving = assistant.status().unwrap();
+            drop(Done(job));
+            assert!(message.starts_with(if no { "Stopper" } else { "Stopping" }));
+            assert!(active && blocked);
+            assert_eq!(saving, "Saving");
+            assert!(!assistant.active());
+        }
+    }
+
+    #[test]
+    fn scoped_stop_checks_the_bound_app_even_after_a_foreground_switch() {
+        let job = Arc::new(Job::new(false, false));
+        job.update(Phase::Recording("Teams"), String::new());
+        let mut assistant = Assistant {
+            jobs: vec![job.clone()],
+        };
+        let prefs = Prefs::from_settings(Some(&serde_json::json!({})));
+        let mut ask = |text: &str| {
+            assistant
+                .handle(
+                    parse(text).unwrap(),
+                    (0, 0),
+                    Path::new(""),
+                    &prefs,
+                    &AtomicBool::new(false),
+                )
+                .unwrap()
+        };
+        assert!(ask("Stop recording on Slack").contains("Teams"));
+        assert!(
+            ask("Stop the recording of my Teams meeting in Zoom")
+                .contains("Teams is still recording")
+        );
+        assert!(
+            ask("Don't stop the recording of my Teams meeting")
+                .contains("Teams is still recording")
+        );
+        assert!(ask("Ikke stopp opptaket av Teams").contains("Teams tas fortsatt opp"));
+        assert!(ask("Stop the other recording").contains("Teams is still recording"));
+        assert!(!is_set(&job.stop));
+        assert!(ask("Stopp Teams-opptaket").contains("Stopper"));
+        assert!(is_set(&job.stop));
+        assert!(!is_set(&job.cancel_text));
+        drop(Done(job));
+    }
+
+    #[test]
+    fn two_calls_have_distinct_stops_while_the_first_awaits_review() {
+        let mut assistant = Assistant::default();
+        let cancel = AtomicBool::new(false);
+        let (release_first, review) = mpsc::channel();
+        assistant
+            .launch(false, false, &cancel, move |job, prior, ready| {
+                assert!(prior.is_empty());
+                job.update(Phase::Recording("Teams"), "Recording A".into());
+                job.stop.store(true, Ordering::Release);
+                job.update(Phase::Reviewing, "Review A".into());
+                ready.send(()).unwrap();
+                let _ = review.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+            .unwrap();
+        let first = assistant.jobs[0].clone();
+        assert_eq!(first.phase(), Phase::Reviewing);
+        let (indicator, button) = mpsc::channel();
+        let (release_second, finish) = mpsc::channel();
+        let result = assistant
+            .launch(false, false, &cancel, move |job, earlier, ready| {
+                assert_eq!(earlier.len(), 1);
+                assert!(job.wait_behind(earlier, Phase::pending_text, &job.cancel_text));
+                indicator.send(job.stop.clone()).unwrap();
+                job.update(Phase::Recording("Slack"), "Recording B".into());
+                ready.send(()).unwrap();
+                let _ = finish.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(result, "Recording B");
+        assert_eq!(assistant.status().as_deref(), Some("Recording B"));
+        assert!(assistant.active());
+        assert!(
+            assistant
+                .check_start(false)
+                .unwrap_err()
+                .contains("didn’t start")
+        );
+        assert!(is_set(&first.superseded));
+        assert!(!is_set(&first.quit));
+        let stop_button = button.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(!Arc::ptr_eq(&first.stop, &stop_button));
+        assert!(Arc::ptr_eq(&assistant.jobs[1].stop, &stop_button));
+        assert!(!is_set(&stop_button));
+        let prefs = Prefs::from_settings(Some(&serde_json::json!({})));
+        assistant
+            .handle(
+                parse("Stop recording").unwrap(),
+                (0, 0),
+                Path::new(""),
+                &prefs,
+                &cancel,
+            )
+            .unwrap();
+        assert!(is_set(&stop_button));
+        assert!(!is_set(&first.cancel_text));
+        assistant.anonymous();
+        assert!(assistant.jobs.iter().all(|j| is_set(&j.anonymous)));
+        release_second.send(()).unwrap();
+        release_first.send(()).unwrap();
+        drop(assistant);
+        assert!(is_set(&first.quit));
+    }
+
+    #[test]
+    fn queue_rejects_a_fourth_call_and_cancellation_targets_the_oldest_pending_transcript() {
+        let mut assistant = Assistant::default();
+        let phases = [Phase::Reviewing, Phase::Transcribing, Phase::Queued];
+        for phase in phases {
+            let job = Arc::new(Job::new(false, false));
+            job.update(phase, format!("{phase:?}"));
+            assistant.jobs.push(job);
+        }
+        let reason = assistant.check_start(false).unwrap_err();
+        assert!(reason.contains("didn’t start"));
+        assert!(
+            assistant
+                .check_start(true)
+                .unwrap_err()
+                .contains("startet ikke")
+        );
+        let prefs = Prefs::from_settings(Some(&serde_json::json!({})));
+        assistant
+            .handle(
+                parse("Cancel transcription").unwrap(),
+                (0, 0),
+                Path::new(""),
+                &prefs,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(!is_set(&assistant.jobs[0].cancel_text));
+        assert!(is_set(&assistant.jobs[1].cancel_text));
+        assert!(!is_set(&assistant.jobs[2].cancel_text));
+        let jobs = assistant.jobs.clone();
+        for job in &jobs {
+            drop(Done(job.clone()));
+        }
+        assert_eq!(assistant.check_start(false), Ok(()));
+        drop(assistant);
+        assert!(
+            jobs.iter()
+                .all(|j| is_set(&j.quit) && is_set(&j.cancel_text))
+        );
+    }
+
+    #[test]
     fn cancellation_is_idempotent_and_only_applies_to_pending_text() {
         let job = Job::new(false, false);
         assert!(!job.cancel_transcription());
         assert!(!is_set(&job.cancel_text));
-        job.text_pending.store(true, Ordering::Release);
+        job.update(Phase::Transcribing, String::new());
         assert!(job.cancel_transcription());
         assert!(is_set(&job.cancel_text));
         assert!(job.cancel_transcription());
-        job.text_pending.store(false, Ordering::Release);
+        job.update(Phase::Finished, String::new());
         assert!(!job.cancel_transcription());
         assert!(!is_set(&job.stop));
     }
@@ -601,9 +971,9 @@ mod tests {
     fn anonymity_latches_for_current_call_without_stopping_audio() {
         let job = Arc::new(Job::new(false, false));
         let mut assistant = Assistant {
-            job: Some(job.clone()),
+            jobs: vec![job.clone()],
         };
-        job.recording.store(true, Ordering::Release);
+        job.update(Phase::Recording("Teams"), String::new());
         assistant.anonymous();
         assert!(assistant.active());
         assert!(is_set(&job.anonymous));
@@ -612,7 +982,7 @@ mod tests {
         drop(Done(job.clone()));
         assert!(!assistant.active());
         assert!(is_set(&job.stop));
-        assert!(!is_set(&job.busy));
+        assert_eq!(job.phase(), Phase::Finished);
         drop(assistant);
         assert!(is_set(&job.quit));
         assert!(is_set(&job.cancel_text));

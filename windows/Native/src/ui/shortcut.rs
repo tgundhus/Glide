@@ -51,16 +51,41 @@ pub(super) fn held((mods, key): (u32, u32)) -> bool {
         .all(|(flag, vk)| mods & flag == 0 || down(vk as i32))
 }
 
-pub(super) fn register(hwnd: HWND, id: i32, choices: &[&str]) -> Option<String> {
-    for name in choices {
-        if let Some((mods, vk)) = parse(name) {
-            // SAFETY: hwnd belongs to the UI thread. Destroying it releases its registrations.
-            if unsafe { RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, vk) } != 0 {
-                return Some((*name).to_owned());
-            }
-        }
-    }
-    None
+pub(super) fn register(hwnd: HWND, bar: &str, voice: &str) -> (Option<String>, Option<String>) {
+    assign(bar, voice, |id, mods, vk| {
+        // SAFETY: hwnd belongs to the UI thread. Destroying it releases its registrations.
+        unsafe { RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, vk) != 0 }
+    })
+}
+
+fn assign(
+    bar: &str,
+    voice: &str,
+    mut register: impl FnMut(i32, u32, u32) -> bool,
+) -> (Option<String>, Option<String>) {
+    let mut reserve = |id, name: &str| {
+        let (mods, vk) = parse(name)?;
+        register(id, mods, vk).then(|| name.to_owned())
+    };
+    // A conflict on one shortcut must not reassign the other action's
+    // saved chord to it. Try both saved choices before either fallback.
+    let bar = reserve(super::KEY_TYPE, bar);
+    let voice = reserve(super::KEY_VOICE, voice);
+    let bar = bar.or_else(|| {
+        ["Ctrl + Space", "Ctrl + Alt + G"]
+            .into_iter()
+            .find_map(|name| reserve(super::KEY_TYPE, name))
+    });
+    let voice = voice.or_else(|| {
+        [
+            "Ctrl + Shift + Space",
+            "Ctrl + Alt + Space",
+            "Ctrl + Shift + G",
+        ]
+        .into_iter()
+        .find_map(|name| reserve(super::KEY_VOICE, name))
+    });
+    (bar, voice)
 }
 
 pub(super) fn notice(
@@ -95,6 +120,27 @@ pub(super) fn notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bar_conflict_cannot_steal_the_saved_voice_chord() {
+        for (saved, fallback) in [
+            ("Ctrl+Space", "Ctrl + Alt + G"),
+            ("Alt+Ctrl+G", "Ctrl + Space"),
+        ] {
+            let mut taken = vec![parse("Ctrl+Shift+Q").unwrap()];
+            let (bar, voice) = assign("Ctrl+Shift+Q", saved, |_, mods, vk| {
+                if taken.contains(&(mods, vk)) {
+                    return false;
+                }
+                taken.push((mods, vk));
+                true
+            });
+            assert_eq!(voice.as_deref(), Some(saved));
+            assert_eq!(bar.as_deref(), Some(fallback));
+            let warning = notice("Ctrl+Shift+Q", bar.as_deref(), saved, voice.as_deref()).unwrap();
+            assert!(!warning.contains("Voice shortcut"));
+        }
+    }
 
     #[test]
     fn reports_each_conflict_with_the_registered_fallback_only() {

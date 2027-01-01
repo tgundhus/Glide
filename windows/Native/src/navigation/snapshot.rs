@@ -1,11 +1,11 @@
 //! Only filtered UIA control names, never Value, document text or window titles.
 use super::{Effect, Node};
 use crate::{
-    catalog::{self, Target},
+    catalog::Target,
     screen::{self, View, check, require},
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Write,
     time::Duration,
 };
@@ -118,13 +118,47 @@ fn classify(
     }
 }
 
+#[derive(Default)]
+struct Labels {
+    counts: HashMap<String, (usize, usize)>,
+    repeated: bool,
+}
+
+impl Labels {
+    // Count before checking bounds or enabled state. A disabled duplicate
+    // must still prevent a different field from appearing unique.
+    fn record(&mut self, label: &str, effect: Effect) -> bool {
+        let (total, fields) = self.counts.entry(label.to_lowercase()).or_default();
+        *total += 1;
+        self.repeated |= *total > 1;
+        if effect == Effect::Focus {
+            *fields += 1;
+            *fields == 1
+        } else {
+            *total == 1
+        }
+    }
+
+    fn finish(self, nodes: &mut Vec<Node>) {
+        if self.repeated {
+            nodes.retain_mut(|node| {
+                let (total, fields) = self.counts[&node.label.to_lowercase()];
+                if total == 1 {
+                    return true;
+                }
+                node.focus_only = node.effect == Effect::Focus && fields == 1;
+                node.focus_only
+            });
+        }
+    }
+}
+
 fn inspect(view: &View, private_tabs: bool, private_lists: bool, content: bool) -> Read<Vec<Node>> {
     let c = &view.client;
     let mut queue = VecDeque::from([(view.root.clone(), false, false)]);
     let mut remaining = 384;
     let mut nodes = Vec::new();
-    let mut names = HashSet::new();
-    let mut repeated = HashSet::new();
+    let mut labels = Labels::default();
     let mut ids = HashSet::new();
     // SAFETY: The foreground-bound, time-limited observation owns all COM objects.
     // Descend only through containers. Never enter editors or private tab trees.
@@ -206,8 +240,7 @@ fn inspect(view: &View, private_tabs: bool, private_lists: bool, content: bool) 
                 if !safe_label(&label) {
                     continue;
                 }
-                if !names.insert(label.to_lowercase()) {
-                    repeated.insert(label.to_lowercase());
+                if !labels.record(&label, effect) {
                     continue;
                 }
                 let r = item.CachedBoundingRectangle()?;
@@ -222,15 +255,14 @@ fn inspect(view: &View, private_tabs: bool, private_lists: bool, content: bool) 
                     role,
                     effect,
                     done,
+                    focus_only: false,
                     id,
                     bounds: [r.left, r.top, r.right, r.bottom],
                 });
             }
         }
     }
-    if !repeated.is_empty() {
-        nodes.retain(|node| !repeated.contains(&node.label.to_lowercase()));
-    }
+    labels.finish(&mut nodes);
     Ok(nodes)
 }
 
@@ -247,18 +279,7 @@ pub(super) fn read_with_limit(
     if timeout == 0 {
         return Err(super::EXPIRED.into());
     }
-    let tabs = catalog::browser(target)
-        || matches!(
-            target.process.as_str(),
-            "notepad"
-                | "explorer"
-                | "winword"
-                | "excel"
-                | "powerpnt"
-                | "code"
-                | "devenv"
-                | "acrord32"
-        );
+    let tabs = crate::visual::tabbed_surface(target);
     let lists = matches!(
         target.process.as_str(),
         "explorer" | "outlook" | "olk" | "hxoutlook" | "thunderbird"
@@ -266,4 +287,103 @@ pub(super) fn read_with_limit(
     screen::observe(target.window, target.pid, timeout, move |view| {
         inspect(view, tabs, lists, content)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{choice, intent::Goal};
+    use super::{Effect, Labels, Node};
+    use crate::visual::tabbed_app;
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn mixed_role_names_survive_observation_for_exact_focus_only() {
+        let observe = |effects: &[Effect]| {
+            let mut names = Labels::default();
+            let mut nodes = Vec::new();
+            for (i, &effect) in effects.iter().enumerate() {
+                let label = if effect == Effect::Focus {
+                    "Search"
+                } else {
+                    "SEARCH"
+                };
+                if names.record(label, effect) {
+                    nodes.push(Node {
+                        effect,
+                        label: label.into(),
+                        role: if effect == Effect::Focus {
+                            "field"
+                        } else {
+                            "button"
+                        },
+                        id: i.to_string(),
+                        bounds: [0, 0, 20, 20],
+                        done: false,
+                        focus_only: false,
+                    });
+                }
+            }
+            names.finish(&mut nodes);
+            nodes
+        };
+        for effects in [
+            [Effect::Focus, Effect::Press],
+            [Effect::Press, Effect::Focus],
+        ] {
+            let nodes = observe(&effects);
+            assert_eq!(nodes.len(), 1);
+            assert!(nodes[0].focus_only);
+            assert_eq!(nodes[0].effect, Effect::Focus);
+            let mut goal = Goal {
+                text: "Focus Search".into(),
+                subject: "Search".into(),
+                effect: Some(Effect::Focus),
+            };
+            assert_eq!(
+                choice::exact(&goal, &nodes).unwrap().as_ref(),
+                nodes.first()
+            );
+            for effect in [None, Some(Effect::Press), Some(Effect::Point)] {
+                goal.effect = effect;
+                assert!(choice::exact(&goal, &nodes).is_err());
+                assert!(!choice::reaches(&goal, &nodes[0]));
+            }
+            goal.effect = Some(Effect::Focus);
+            goal.subject = "Søk".into();
+            assert!(
+                choice::local(
+                    &goal,
+                    &nodes,
+                    &HashSet::new(),
+                    || panic!("ambiguous translation"),
+                    None,
+                    &AtomicBool::new(false)
+                )
+                .is_none()
+            );
+        }
+        assert!(observe(&[Effect::Focus, Effect::Press, Effect::Focus]).is_empty());
+        assert!(observe(&[Effect::Press, Effect::Press]).is_empty());
+        assert!(!observe(&[Effect::Focus])[0].focus_only);
+    }
+
+    #[test]
+    fn private_tabs_do_not_depend_on_shortcut_support() {
+        for app in [
+            "msedge",
+            "chrome",
+            "chromium",
+            "firefox",
+            "waterfox",
+            "librewolf",
+            "zen",
+            "floorp",
+            "notepad",
+            "explorer",
+        ] {
+            assert!(tabbed_app(app), "{app}");
+        }
+        assert!(!tabbed_app("calculator"));
+    }
 }

@@ -59,12 +59,27 @@ fn field(input: &str) -> Option<Intent> {
     })
 }
 
+impl super::Request {
+    // A split dictation may never turn a suffix in the text into a
+    // destination field or an append instruction.
+    pub(crate) fn writes_literal(command: &str, expected: &str) -> bool {
+        matches!(parse(command), Some(Intent::Write { label, text, append: false })
+            if label.is_empty() && text == expected)
+    }
+
+    pub(crate) fn different_writes(first: &str, second: &str) -> bool {
+        let written =
+            |phrase: &str| parse(phrase).filter(|intent| matches!(intent, Intent::Write { .. }));
+        written(first) != written(second)
+    }
+}
+
 fn goal(text: &str, explicit: bool) -> Option<Goal> {
     if re!(r"^expand on\b").is_match(text) {
         return None;
     }
     let parts = re!(
-        r"^(?:(focus(?: on)?|(?:place|move|put|position) (?:the |my )?(?:cursor|caret) (?:in|on)|fokuser(?: på)?|(?:sett|flytt) markøren i)|",
+        r"^(?:(focus(?: on)?|(?:place|move|put|position) (?:the |my )?(?:cursor|caret) (?:in|on)|fokuser(?: på)?|sett fokus på|(?:sett|flytt) markøren i)|",
         r"(select|choose|switch to|velg|bytt til)|",
         r"(expand|reveal|utvid)|",
         r"(collapse|fold|hide|skjul|lukk)|",
@@ -74,7 +89,7 @@ fn goal(text: &str, explicit: bool) -> Option<Goal> {
     ).captures(text)?;
     let subject = parts[7].trim();
     if !screen::valid_label(subject) || plan::review(subject)
-        || re!(r"\b(?:and|then|og|deretter|på skjermen|instead|eller|or|but|men|avoid|except|without|unless|not|don['’]?t|if|aldri|uten|hvis|ikke|i stedet|in|i|my|mine|min|mitt|to|til|teams|slack|e-?mail|e-?post|kalender|calendar|møte|inbox|melding|message|reply|chat|dm|mottaker|password|passord|secret|token|clipboard|copy|paste|type|write|skriv|lim inn|say|tell|svar|run|kjør)\b|[^\p{L}\p{N} ’'&+()-]").is_match(subject)
+        || re!(r"\b(?:and|then|og|deretter|på skjermen|instead|eller|or|but|men|avoid|except|without|unless|not|don['’]?t|if|aldri|uten|hvis|ikke|i stedet|my|mine|min|mitt|to|til|teams|slack|e-?mail|e-?post|kalender|calendar|møte|inbox|melding|message|reply|chat|dm|mottaker|password|passord|secret|token|clipboard|copy|paste|type|write|skriv|lim inn|say|tell|svar|run|kjør)\b|[^\p{L}\p{N} ’'&+()-]").is_match(subject)
     {return None}
     if parts.get(6).is_some() && !explicit && parts.get(8).is_none() {
         return None;
@@ -92,11 +107,21 @@ fn goal(text: &str, explicit: bool) -> Option<Goal> {
     } else {
         None
     };
-    Some(Goal {
+    let goal = Goal {
         text: text.to_string(),
         subject: subject.to_string(),
         effect,
-    })
+    };
+    // Keep cross-app phrases out of screen navigation. Only an explicit
+    // focus or point may use a known search scope as part of the label.
+    if re!(r"\b(?:in|i)\b").is_match(subject)
+        && !(matches!(effect, Some(Effect::Focus | Effect::Point))
+            && re!(r"^(?:search in (?:the |all )?|søk i (?:alle )?)\p{L}+$").is_match(subject)
+            && super::choice::scoped_search(&goal))
+    {
+        return None;
+    }
+    Some(goal)
 }
 
 pub(super) fn parse(text: &str) -> Option<Intent> {

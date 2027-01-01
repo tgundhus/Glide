@@ -2,7 +2,9 @@
 //! Settings probes are cheap. Installation and inference verify the actual bytes.
 mod archive;
 mod assets;
+pub mod audit;
 mod http;
+pub mod recommend;
 mod stage;
 
 use crate::{synth::voices, veya, voice};
@@ -29,6 +31,7 @@ const LOCAL: &str = "Choose a local folder without shortcuts or linked directori
 const CANCELLED: &str = "Installation cancelled.";
 const NETWORK: &str = "Download interrupted. Check your connection and try again.";
 const BUNDLED: &str = "Run Glide Setup again to repair the bundled model.";
+const RUNTIME_REPAIR: &str = "Run Glide Setup again to restore the required runtime.";
 const CUSTOM: &str = "Check the custom model path and restart Glide.";
 const SPEAKER_REPAIR: &str = "Repair Meeting Assistant in Downloads.";
 type Result<T> = std::result::Result<T, String>;
@@ -81,28 +84,6 @@ impl Pack {
             Self::WhisperTurbo => "875 MB",
             Self::ReplyVoices => "149 MB",
             Self::Meeting => "156 MB + Turbo",
-        }
-    }
-
-    pub fn size_at(self, dir: &Path) -> &'static str {
-        if self == Self::Multilingual {
-            return match (
-                checkpoint_present(Self::English, dir),
-                checkpoint_present(Self::Multilingual, dir),
-            ) {
-                (false, false) => "1.56 GB incl. English",
-                (false, true) => Self::English.size(),
-                _ => self.size(),
-            };
-        }
-        if self != Self::Meeting {
-            return self.size();
-        }
-        match (installed(Self::WhisperTurbo, dir), speakers_installed()) {
-            (true, true) => "Installed",
-            (true, false) => "156 MB",
-            (false, true) => Self::WhisperTurbo.size(),
-            (false, false) => "1.03 GB",
         }
     }
 }
@@ -248,8 +229,17 @@ pub fn install(
     pack: Pack,
     dir: &Path,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(String),
+    mut progress: impl FnMut(String, Option<u8>),
 ) -> Result<()> {
+    // The bundle can change between opening Downloads and clicking Install.
+    if !audit::runtime_ready(pack, dir, cancel) {
+        return Err(if cancel.load(Ordering::Acquire) {
+            CANCELLED
+        } else {
+            RUNTIME_REPAIR
+        }
+        .into());
+    }
     install_pack(pack, dir, cancel, &mut progress, true)
 }
 
@@ -260,7 +250,7 @@ pub(crate) fn add_bilingual(dir: &Path) -> Result<()> {
         Pack::Multilingual,
         dir,
         &AtomicBool::new(false),
-        &mut |_| {},
+        &mut |_, _| {},
         false,
     )
 }
@@ -269,7 +259,7 @@ fn install_pack(
     pack: Pack,
     dir: &Path,
     cancel: &AtomicBool,
-    progress: &mut dyn FnMut(String),
+    progress: &mut dyn FnMut(String, Option<u8>),
     allow_repair: bool,
 ) -> Result<()> {
     let _guard = INSTALLING
@@ -324,13 +314,13 @@ fn install_pack(
             job.runtime(pack, dir)?;
         }
     }
-    (job.progress)("Installed".into());
+    (job.progress)("Installed".into(), None);
     Ok(())
 }
 
 struct Job<'a> {
     cancel: &'a AtomicBool,
-    progress: &'a mut dyn FnMut(String),
+    progress: &'a mut dyn FnMut(String, Option<u8>),
     deadline: Instant,
 }
 
@@ -346,7 +336,7 @@ impl Job<'_> {
     }
 
     fn report(&mut self, text: &str) -> Result<()> {
-        (self.progress)(text.into());
+        (self.progress)(text.into(), None);
         self.check()
     }
 
@@ -364,7 +354,9 @@ impl Job<'_> {
         let mut buffer = vec![0u8; max.clamp(1, 128 * 1024) as usize];
         loop {
             self.check()?;
-            let read = input.read(&mut buffer).map_err(|_| input_error)?;
+            let result = input.read(&mut buffer);
+            self.check()?;
+            let read = result.map_err(|_| input_error)?;
             if read == 0 {
                 break;
             }
@@ -381,7 +373,7 @@ impl Job<'_> {
                 let percent = (p.done * 100 / p.total).min(100);
                 if percent > p.shown {
                     p.shown = percent;
-                    (self.progress)(format!("{} · {percent}%", p.label));
+                    (self.progress)(format!("{} · {percent}%", p.label), Some(percent as u8));
                 }
             }
         }
@@ -405,7 +397,7 @@ impl Job<'_> {
     fn download(&mut self, asset: &Asset, path: &Path, progress: &mut Progress) -> Result<File> {
         self.check()?;
         let mut file = stage::create(path)?;
-        let remote = http::get(asset)?;
+        let remote = http::get(asset, self.cancel)?;
         let size = self.copy(
             remote,
             &mut file,

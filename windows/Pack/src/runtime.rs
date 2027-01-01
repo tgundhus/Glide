@@ -14,6 +14,15 @@ use zip::ZipArchive;
 type Pins = BTreeMap<String, String>;
 const VOICE: &str = include_str!("../../Native/src/voice.rs");
 const VEYA: &str = include_str!("../../Native/src/veya.rs");
+pub(super) const VULKAN: &[&str] = &[
+    "ggml-base-whisper.dll",
+    "ggml-cpu-whisper.dll",
+    "ggml-vulkan-whisper.dll",
+    "ggml-whisper.dll",
+    "whisper.dll",
+];
+pub(super) const VULKAN_PACKAGE: &str = "Whisper.net.Runtime.Vulkan 1.9.1";
+const VULKAN_DIR: &str = "runtimes/vulkan-win-x64/";
 
 #[rustfmt::skip]
 const BASE: &[(&str, &str)] = &[
@@ -64,10 +73,11 @@ pub(super) fn pins(models: &str) -> Result<Pins> {
     // Extract pins directly from the same sources the app will compile.
     let dll = Regex::new(r#""([^"]+\.dll)"\s*,\s*"([A-F0-9]{64})""#)?;
     for (key, prefix, files) in [
+        ("VULKAN_DLLS", VULKAN_DIR, VULKAN),
         (
             "VOSK_DLLS",
             "",
-            [
+            &[
                 "libgcc_s_seh-1.dll",
                 "libstdc++-6.dll",
                 "libwinpthread-1.dll",
@@ -77,7 +87,7 @@ pub(super) fn pins(models: &str) -> Result<Pins> {
         (
             "WHISPER_DLLS",
             "runtimes/win-x64/",
-            [
+            &[
                 "ggml-base-whisper.dll",
                 "ggml-cpu-whisper.dll",
                 "ggml-whisper.dll",
@@ -89,7 +99,7 @@ pub(super) fn pins(models: &str) -> Result<Pins> {
         if found.len() != files.len() {
             return Err(format!("Review the changed {key} manifest").into());
         }
-        for name in files {
+        for &name in files {
             let hash = found
                 .iter()
                 .find(|p| &p[1] == name)
@@ -102,6 +112,16 @@ pub(super) fn pins(models: &str) -> Result<Pins> {
         .ok_or("Missing ONNX Runtime pin")?;
     pins.insert("onnxruntime.dll".into(), onnx[1].into());
     Ok(pins)
+}
+
+// Missing Vulkan support is a valid CPU-only release. Once a Vulkan directory
+// is present, every file in the manifest is required and checked by copy().
+fn selected_pins(models: &str, vulkan: bool) -> Result<Pins> {
+    let mut selected = pins(models)?;
+    if !vulkan {
+        selected.retain(|name, _| !name.starts_with(VULKAN_DIR));
+    }
+    Ok(selected)
 }
 
 pub(super) fn plain(path: &Path) -> Result<fs::Metadata> {
@@ -426,10 +446,15 @@ https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.30.0
 Vosk 0.3.38
 https://www.nuget.org/packages/Vosk/0.3.38
 Whisper.net.Runtime 1.9.1 (CPU)
-https://www.nuget.org/packages/Whisper.net.Runtime/1.9.1
-
-Microsoft Visual C++ Runtime"
+https://www.nuget.org/packages/Whisper.net.Runtime/1.9.1"
     )?;
+    if root.join(VULKAN_DIR).is_dir() {
+        writeln!(
+            packages,
+            "{VULKAN_PACKAGE}\nhttps://www.nuget.org/packages/Whisper.net.Runtime.Vulkan/1.9.1"
+        )?;
+    }
+    writeln!(packages, "\nMicrosoft Visual C++ Runtime")?;
     // These exact files are pinned in BASE. Review the version when updating pins.
     for (name, _) in BASE.iter().filter(|(n, _)| n.ends_with(".dll")) {
         writeln!(packages, "{name} 14.44.35211.0")?;
@@ -454,8 +479,8 @@ and licenses in their installed directories.
 ONNX Runtime uses ONNX-LICENSE.txt and ONNX-ThirdPartyNotices.txt.
 https://github.com/microsoft/onnxruntime
 
-Whisper.net.Runtime uses Whisper.net-LICENSE.txt. The Whisper models,
-whisper.cpp and ggml use MIT.txt.
+The Whisper.net CPU runtime and optional Vulkan runtime use
+Whisper.net-LICENSE.txt. The Whisper models, whisper.cpp and ggml use MIT.txt.
 https://github.com/sandrohanea/whisper.net
 https://github.com/openai/whisper
 https://github.com/ggml-org/whisper.cpp
@@ -513,11 +538,15 @@ fn publish(target: &Path, fill: impl FnOnce(&Path) -> Result<()>) -> Result<()> 
 }
 
 pub fn import(archive: &Path, deps: &Path, models: &str) -> Result<()> {
-    let selected = pins(models)?;
     let mut zip = ZipArchive::new(read_locked(archive)?)?;
     if zip.has_duplicate_names() || zip.has_overlapping_entries()? {
         return Err("Duplicate or overlapping entries in the release archive".into());
     }
+    let prefix = format!("Glide/runtime/{VULKAN_DIR}");
+    let vulkan = zip
+        .file_names_raw()
+        .any(|n| n.starts_with(prefix.as_bytes()));
+    let selected = selected_pins(models, vulkan)?;
     // The archive is never executed or extracted by path. Only trusted,
     // predefined names and byte-identical, pinned contents can reach the cache.
     publish(deps, |temp| {
@@ -533,12 +562,12 @@ pub fn import(archive: &Path, deps: &Path, models: &str) -> Result<()> {
 }
 
 pub fn stage(runtime: &Path, windows: &Path, veya: &Path, deps: &Path, models: &str) -> Result<()> {
-    let selected = pins(models)?;
     if !deps.is_absolute() || !plain(deps)?.is_dir() {
         return Err("Choose an absolute path to the local dependency folder".into());
     }
     check_cache(deps, deps, &pins("Bilingual")?)?;
     let cache = deps.canonicalize()?;
+    let selected = selected_pins(models, cache.join(VULKAN_DIR).try_exists()?)?;
     let parent = runtime.parent().ok_or("Missing runtime parent")?;
     if parent.canonicalize()?.starts_with(&cache) {
         return Err("Choose a runtime stage outside of the dependency folder".into());
@@ -560,9 +589,9 @@ mod tests {
 
     #[test]
     fn native_pins_and_model_tiers_agree() {
-        let minimal = pins("None").unwrap();
-        let english = pins("English").unwrap();
-        let all = pins("Bilingual").unwrap();
+        let minimal = selected_pins("None", false).unwrap();
+        let english = selected_pins("English", false).unwrap();
+        let all = selected_pins("Bilingual", false).unwrap();
         assert_eq!((minimal.len(), english.len(), all.len()), (20, 22, 24));
         assert!(minimal.contains_key("runtimes/win-x64/whisper.dll"));
         assert!(minimal.contains_key("libvosk.dll"));
@@ -575,6 +604,20 @@ mod tests {
         }
         assert!(all.contains_key("veya-multilingual-int8.zip"));
         assert!(pins("unknown").is_err());
+    }
+
+    #[test]
+    fn vulkan_adds_a_separate_pinned_runtime_to_every_tier() {
+        for tier in ["None", "English", "Bilingual"] {
+            let cpu = selected_pins(tier, false).unwrap();
+            let both = selected_pins(tier, true).unwrap();
+            assert_eq!(both.len(), cpu.len() + VULKAN.len());
+            for name in VULKAN {
+                let key = format!("{VULKAN_DIR}{name}");
+                assert!(!cpu.contains_key(&key));
+                assert_ne!(both.get(&key), cpu.get(&format!("runtimes/win-x64/{name}")));
+            }
+        }
     }
 
     #[test]

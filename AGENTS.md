@@ -89,24 +89,27 @@ Windows source paths below are relative to `windows/` except for the Worker.
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `Native/src/main.rs`, `session.rs`, `session/status.rs`, `ui.rs`, `pointer.rs` | ~90, ~1,200, ~70, ~890, ~670 | Rust entry point, task sessions, local status, command bar and companion |
-| `Native/src/natural.rs`, `plan.rs`, `calculator.rs`, `workflow.rs` | ~560, ~660, ~350, ~270 | English and Norwegian commands, local sums and action sequences |
-| `Native/src/workflow/browser.rs` | ~410 | Verify stable tab, document, scroll and zoom changes before dependent actions |
-| `Native/src/catalog.rs`, `catalog/{roles,windows_live,tests}.rs` | ~410, ~540, ~460, ~400 | Start entries, unambiguous roles, live window selection and synthetic bilingual routing checks |
-| `Native/src/screen.rs`, `navigation.rs`, `planning.rs` | ~810, ~550, ~200 | Live controls, local navigation and reviewed proposals |
-| `Native/src/voice.rs`, `voice/{continuous,hints}.rs`, `veya.rs`, `executor.rs` | ~1,130, ~970, ~200, ~750, ~530 | Speech recognition and segmentation, local vocabulary, language-aware model requests and helper transport |
+| `Native/src/main.rs`, `session.rs`, `session/status.rs`, `ui.rs`, `pointer.rs` | ~90, ~2,200, ~70, ~890, ~670 | Rust entry point, task sessions, local status, command bar and companion |
+| `Native/src/session/facts.rs` | ~680 | Local date and time answers, active app identification and version follow-ups |
+| `Native/src/natural.rs`, `plan.rs`, `calculator.rs`, `workflow.rs` | ~560, ~1,050, ~350, ~360 | English and Norwegian commands, local sums and action sequences |
+| `Native/src/workflow/browser.rs` | ~810 | Verify stable tab, document, scroll and zoom changes before dependent actions |
+| `Native/src/catalog.rs`, `catalog/{roles,windows_live,tests}.rs` | ~580, ~730, ~490, ~880 | Start entries, unambiguous roles, live window selection and synthetic bilingual routing checks |
+| `Native/src/screen.rs`, `navigation.rs`, `planning.rs` | ~980, ~830, ~200 | Live controls, local navigation and reviewed proposals |
+| `Native/src/navigation/{intent,choice,snapshot}.rs` | ~260, ~1,130, ~390 | Bilingual control requests, ranking and filtered UI Automation observations |
+| `Native/src/voice.rs`, `voice/{continuous,hints}.rs`, `veya.rs`, `executor.rs` | ~1,130, ~1,830, ~200, ~860, ~530 | Speech recognition and segmentation, local vocabulary, language-aware model requests and helper transport |
 | `Native/src/settings_ui.rs`, `settings_ui/paint.rs`, `profile.rs` | ~660, ~310, ~210 | Quick settings, rendering and profile writes |
-| `Native/src/advanced.rs`, `advanced/{widgets,providers,apps,jobs}.rs` | ~880, ~590, ~540, ~350, ~190 | Full native settings, masked tokens, shortcuts, approved apps and asynchronous jobs |
+| `Native/src/advanced.rs`, `advanced/{widgets,providers,apps,jobs}.rs` | ~880, ~590, ~650, ~350, ~270 | Full native settings, masked tokens, shortcuts, approved apps and asynchronous jobs |
 | `Native/src/aliases.rs`, `advanced/vocabulary.rs` | ~470, ~290 | Strict reviewed JSON imports, encrypted spelling hints and staged Apps edits. Hints never authorize a target |
-| `Native/src/downloads.rs`, `memory.rs` | ~610, ~490 | Verified pack installation and opt-in local activity history |
-| `Native/src/mail.rs`, `mail/{browser,compose,navigation}.rs` | ~370, ~480, ~340, ~550 | Account and browser evidence, pending mail drafts and calendar routing |
+| `Native/src/downloads.rs`, `memory.rs` | ~610, ~700 | Verified pack installation and opt-in local activity history |
+| `Native/src/mail.rs`, `mail/{browser,compose,navigation}.rs` | ~370, ~780, ~340, ~910 | Account and browser evidence, pending mail drafts and calendar routing |
 | `Native/src/messages.rs`, `messages/teams.rs` | ~420, ~530 | Chat selection, current recipient checks and draft policy |
-| `Native/src/meeting.rs`, `transcript.rs`, `transcript/{memory,names,review}.rs` | ~620, ~240, ~260, ~600, ~430 | Bound call recording, speaker analysis status, verified name matching and opt-in named transcripts |
-| `Native/src/chat.rs`, `questions.rs` | ~430, ~650 | Question routing, foreground checks and scoped in-memory history |
-| `Native/src/client.rs`, `client/{models,process,trust,wire}.rs` | ~600, ~430, ~480, ~400, ~710 | Verified CLI providers, model selection, attachments and transport |
-| `Native/src/provider.rs`, `provider/{wire,winhttp,tests}.rs` | ~210, ~240, ~310, ~480 | Loopback and gateway questions, streamed responses and fixtures |
+| `Native/src/meeting.rs`, `transcript.rs`, `transcript/{memory,names,review}.rs` | ~990, ~240, ~260, ~600, ~430 | Bound call recording, speaker analysis status, verified name matching and opt-in named transcripts |
+| `Native/src/meeting/{request,tracks}.rs` | ~350, ~460 | Local meeting commands and recovery of the microphone and call WAV files after interrupted writes |
+| `Native/src/chat.rs`, `chat/response.rs`, `questions.rs` | ~610, ~45, ~1,360 | Question routing, shared reply validation, foreground checks and scoped in-memory history |
+| `Native/src/client.rs`, `client/{models,process,trust,wire}.rs` | ~600, ~430, ~480, ~400, ~750 | Verified CLI providers, model selection, attachments and transport |
+| `Native/src/provider.rs`, `provider/{wire,winhttp,tests}.rs` | ~220, ~320, ~320, ~620 | Loopback and gateway questions, streamed responses and fixtures |
 | `Native/src/visual.rs`, `visual/{identity,frame}.rs` | ~280, ~310, ~280 | Window identity, single-window capture and JPEG encoding |
-| `Native/src/reply.rs`, `synth.rs`, `synth/{voices,phonemes,model}.rs` | ~790, ~150, ~260, ~220, ~280 | Speech playback, isolated Piper worker, verified packs and ONNX inference |
+| `Native/src/reply.rs`, `synth.rs`, `synth/{voices,phonemes,model}.rs` | ~1,220, ~150, ~260, ~220, ~280 | Speech playback, isolated Piper worker, verified packs and ONNX inference |
 | `Executor/src/main.rs`, `protocol.rs`, `input.rs` | ~210, ~680, ~370 | Bounded transport, approved actions and verified input |
 | `Executor/src/activate.rs`, `launch.rs`, `catalog.rs`, `start_items.rs`, `favorite.rs` | ~410, ~380, ~210, ~160, ~90 | Recheck app identity and activate the intended destination |
 | `Executor/src/navigation.rs`, `button.rs`, `field.rs`, `notepad.rs`, `calculator.rs` | ~300, ~220, ~190, ~340, ~140 | Control verification, focused text insertion and bounded app operations |

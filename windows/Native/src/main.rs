@@ -51,13 +51,20 @@ pub struct Prefs {
     pub share_window: bool,
 }
 
-pub enum Request {
+pub(crate) enum Request {
     Submit {
         text: String,
         origin: isize,
         pid: u32,
     },
+    ReviewedVoice {
+        text: String,
+        origin: isize,
+        pid: u32,
+        language: Option<synth::Language>,
+    },
     Settings,
+    Setup,
     Status,
     Voice {
         origin: isize,
@@ -73,7 +80,7 @@ pub enum Request {
     Cancel,
     Quit,
 }
-pub enum Reply {
+pub(crate) enum Reply {
     Status(String),
     Done(String),
     Hide,
@@ -82,6 +89,7 @@ pub enum Reply {
     VoiceAnswer(String),
     Resume(Prefs),
     Suggest(String),
+    VoiceReview(String, Option<synth::Language>, (isize, u32)),
     ReviewNavigation(String, std::time::Instant),
 }
 

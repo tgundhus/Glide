@@ -35,6 +35,82 @@ const POLL: Duration = Duration::from_millis(8);
 const RENDER_TIMEOUT: Duration = Duration::from_secs(12);
 const IDLE: Duration = Duration::from_secs(120);
 
+// An unmistakable command verb outweighs the audio language guess. Names
+// and quoted message bodies must never change that decision.
+fn command_prefix(first: &str) -> Option<Language> {
+    match first {
+        "åpne" | "opne" | "bytt" | "pek" | "klikk" | "trykk" | "forklar" => {
+            Some(Language::Norwegian)
+        }
+        "open" | "launch" | "go" | "point" | "click" | "press" | "explain" => {
+            Some(Language::English)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn spoken_locale(text: &str, detected: Option<Language>) -> Option<Language> {
+    use Language::{English, Norwegian};
+
+    let mut words = crate::natural::without_wake(text.trim_start())
+        .split_whitespace()
+        .peekable();
+    words.next_if(|word| {
+        let lead = word.trim_end_matches(',');
+        lead.eq_ignore_ascii_case("please") || lead.eq_ignore_ascii_case("vennligst")
+    });
+    let first = words.next().unwrap_or_default().to_lowercase();
+    let Some(second) = words.next() else {
+        return command_prefix(&first).or(detected);
+    };
+    // Only the lead-in is a reliable cue. The target may be an English
+    // control in a Norwegian request, a person's name or quoted text.
+    if let Some(("what" | "who" | "where" | "how" | "why" | "when", "s" | "re" | "ll" | "d")) =
+        first.split_once(['\'', '’'])
+    {
+        return Some(English);
+    }
+    match first.as_str() {
+        "can" | "could" | "will" | "would" if second.eq_ignore_ascii_case("you") => Some(English),
+        "kan" | "kunne" | "vil" if second.eq_ignore_ascii_case("du") => Some(Norwegian),
+        "hva" | "hvem" | "hvor" | "hvordan" | "hvilken" | "hvilket" | "hvilke" | "hvorfor"
+        | "når" | "kva" | "kven" | "korleis" | "søk" | "skriv" | "sjekk" | "vis" | "rull" => {
+            Some(Norwegian)
+        }
+        "what" | "who" | "where" | "how" | "which" | "why" | "when" | "search" | "write"
+        | "check" | "show" | "scroll" => Some(English),
+        "send" | "reply" | "svar" => {
+            let Some(third) = words.next() else {
+                return detected;
+            };
+            let next = second.to_lowercase();
+            match (first.as_str(), next.as_str(), third.to_lowercase().as_str()) {
+                ("send" | "reply", "to", _) => Some(English),
+                ("svar", "til" | "på" | "i", _) => Some(Norwegian),
+                ("send", "en", "melding" | "beskjed" | "e-post" | "epost")
+                | ("send", "melding" | "beskjed" | "e-post" | "epost", "til") => Some(Norwegian),
+                ("send", "a" | "an", "message" | "note" | "email" | "text") => Some(English),
+                // In “Send Til a message”, Til is the recipient.
+                ("send", "til", "a" | "an" | "the") => detected,
+                ("send", "til", _) if matches!(second, "til" | "TIL") => Some(Norwegian),
+                _ => detected,
+            }
+        }
+        "gå" | "zoom" | "neste" | "forrige" | "ny" | "next" | "previous" | "new" => {
+            let next = second.trim_end_matches(['.', '?', '!']).to_lowercase();
+            match (first.as_str(), next.as_str()) {
+                ("gå", "til" | "tilbake" | "frem" | "fram") => Some(Norwegian),
+                ("neste" | "forrige" | "ny", "fane" | "fanen" | "fanne") => Some(Norwegian),
+                ("next" | "previous" | "new", "tab") => Some(English),
+                ("zoom", "inn" | "ut") if words.next().is_none() => Some(Norwegian),
+                ("zoom", "in" | "out") if words.next().is_none() => Some(English),
+                _ => detected,
+            }
+        }
+        _ => command_prefix(&first).or(detected),
+    }
+}
+
 // Keep ReplyLanguage's whole-word rules. Quoted labels and URLs often use
 // another language and the spelling of a person's name isn't a language hint.
 fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
@@ -72,16 +148,10 @@ fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
         let Some(word) = caps.name("word") else {
             continue;
         };
-        if word.start() == 0 {
-            match word.as_str() {
-                "åpne" | "opne" | "bytt" | "pek" | "klikk" | "trykk" | "forklar" => {
-                    return Some(Norwegian);
-                }
-                "open" | "launch" | "go" | "point" | "click" | "press" | "explain" => {
-                    return Some(English);
-                }
-                _ => {}
-            }
+        if word.start() == 0
+            && let Some(lang) = command_prefix(word.as_str())
+        {
+            return Some(lang);
         }
         score += i32::from(NO.contains(word.as_str())) - i32::from(EN.contains(word.as_str()));
     }
@@ -96,16 +166,121 @@ fn language(text: &str, fallback: Option<Language>) -> Option<Language> {
 // and short replies often have no language signal. A clear command in the
 // transcript outranks a conflicting language guess on a short recording.
 fn reply_language(question: &str, answer: &str, detected: Option<Language>) -> Option<Language> {
-    language(answer, None).or_else(|| language(question, detected))
+    language(answer, None)
+        .or_else(|| crate::questions::requested_language(question))
+        .or_else(|| spoken_locale(question, None))
+        .or_else(|| language(question, detected))
+}
+
+// A destination may contain balanced parentheses. The first unmatched
+// close ends the link, even when another parenthetical immediately follows.
+fn spoken_labels(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("](") {
+        return text.into();
+    }
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\[([^\[\]\r\n]*)\]\(\s*(<)?(?:https?://|www\.)").unwrap()
+    });
+    // A title can wrap to the next line. Never consume a blank line or
+    // the start of a separate paragraph when a link is incomplete.
+    static TITLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(?:[ \t]+|[ \t]*\r?\n[ \t]*)",
+            r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?"#,
+            r"[ \t]*(?:\r?\n[ \t]*)?\)",
+        ))
+        .unwrap()
+    });
+    let mut spoken = String::new();
+    let mut start = 0;
+    for link in LINK.captures_iter(text) {
+        let prefix = link.get(0).unwrap();
+        if prefix.start() < start {
+            continue;
+        }
+        let tail = &text[prefix.end()..];
+        let angle = link.get(2).is_some();
+        let mut depth = 0;
+        let mut escaped = false;
+        let mut end = None;
+        for (i, ch) in tail.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                // Inside <...> even unpaired parentheses belong to the URL.
+                '>' if angle => {
+                    end = TITLE.find(&tail[i + 1..]).map(|m| i + 1 + m.end());
+                    break;
+                }
+                '<' | '\r' | '\n' if angle => break,
+                _ if angle => {}
+                '(' => depth += 1,
+                ')' if depth == 0 => {
+                    end = Some(i + 1);
+                    break;
+                }
+                ')' => depth -= 1,
+                _ if ch.is_whitespace() => {
+                    end = TITLE.find(&tail[i..]).map(|m| i + m.end());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { continue };
+        spoken.push_str(&text[start..prefix.start()]);
+        if spoken.ends_with(char::is_alphanumeric) {
+            spoken.push(' ');
+        }
+        spoken.push_str(&link[1]);
+        start = prefix.end() + end;
+        if text[start..].starts_with(['(', '[']) || text[start..].starts_with(char::is_alphanumeric)
+        {
+            spoken.push(' ');
+        }
+    }
+    if start == 0 {
+        return text.into();
+    }
+    spoken.push_str(&text[start..]);
+    spoken.into()
 }
 
 // The worker accepts at most 240 UTF-16 code units per phrase. Prefer a
 // sentence boundary, then a space, and never cut a surrogate pair.
-fn phrases(text: &str) -> Vec<String> {
+fn split_phrases(labels: &str) -> Vec<String> {
     static PLAIN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[\p{Cc}\p{Cf}<>\[\]*_\x60]").unwrap());
+    // Square brackets can be part of a query, including repeated filters.
+    static URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(?:https?://|www\.)[^\s<>]+").unwrap());
+    let spoken = URL.replace_all(labels, |link: &regex::Captures<'_>| {
+        let url = &link[0];
+        let mut depth = 0;
+        let mut end = 0;
+        for (index, ch) in url.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                '.' | '!' | '?' | ';' | ':' | ',' | ')' => continue,
+                _ => {}
+            }
+            end = index + ch.len_utf8();
+        }
+        let core = &url[..end];
+        let site = core
+            .strip_prefix("www.")
+            .or_else(|| core.split_once("://").map(|(_, host)| host))
+            .unwrap_or(core);
+        let host = site.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = host.rsplit('@').next().unwrap_or_default();
+        format!("{host}{}", &url[core.len()..])
+    });
     let cleaned = PLAIN
-        .replace_all(text, " ")
+        .replace_all(&spoken, " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -207,7 +382,9 @@ impl Speaker {
         {
             return;
         }
-        let Some(language) = reply_language(question, answer, detected) else {
+        // Hidden citation titles must not decide which voice reads the label.
+        let answer = spoken_labels(answer);
+        let Some(language) = reply_language(question, &answer, detected) else {
             return;
         };
         if self.wake.is_none() {
@@ -234,7 +411,7 @@ impl Speaker {
             }),
             dir: dir.to_owned(),
             language,
-            answer: answer.to_owned(),
+            answer: answer.into_owned(),
             cancel: cancel.clone(),
         });
         self.cancel = Some(cancel);
@@ -268,7 +445,7 @@ fn run(rx: Receiver<()>, pending: Arc<Mutex<Option<Job>>>, playback: Arc<Playbac
         let Some(job) = pending.lock().ok().and_then(|mut slot| slot.take()) else {
             continue;
         };
-        let parts = phrases(&job.answer);
+        let parts = split_phrases(&job.answer);
         if parts.is_empty() || job.cancel.load(Ordering::Acquire) {
             continue;
         }
@@ -572,6 +749,10 @@ mod tests {
     use super::*;
     use Language::*;
 
+    fn phrases(text: &str) -> Vec<String> {
+        split_phrases(&spoken_labels(text))
+    }
+
     #[test]
     fn choose_the_spoken_language_and_ignore_quoted_controls_and_names() {
         for text in [
@@ -612,6 +793,154 @@ mod tests {
         assert_eq!(
             language("Good morning!", language("Hva er svaret?", None)),
             Some(English)
+        );
+    }
+
+    #[test]
+    fn wake_words_leave_the_command_in_charge_of_the_voice() {
+        for (text, expected, wrong) in [
+            ("Hei Glide, vis meg New Tab in Edge", Norwegian, English),
+            ("Glide, hva er klokka?", Norwegian, English),
+            ("Hey, Glide: show me Neste fane og Søk", English, Norwegian),
+            ("Glide, please open Kalenderen", English, Norwegian),
+            ("Hei Glide, kan du vise meg Open with?", Norwegian, English),
+        ] {
+            assert_eq!(spoken_locale(text, Some(wrong)), Some(expected), "{text}");
+            assert_eq!(
+                reply_language(text, "42.", Some(wrong)),
+                Some(expected),
+                "{text}"
+            );
+        }
+        assert_eq!(spoken_locale("Glide, Will Smith", None), None);
+        assert_eq!(spoken_locale("Hi, what a day", None), None);
+    }
+
+    #[test]
+    fn a_spoken_request_outranks_a_wrong_audio_guess_and_foreign_control_labels() {
+        for (question, expected, wrong) in [
+            ("Vis meg kalenderen", Norwegian, English),
+            ("Hva er klokka?", Norwegian, English),
+            ("Vis meg New Tab in Microsoft Edge", Norwegian, English),
+            ("Skriv Open the next page", Norwegian, English),
+            ("Show me Neste fane og Søk", English, Norwegian),
+            ("What does Åpne en ny fane mean?", English, Norwegian),
+            ("Write Hei og takk for hjelpen", English, Norwegian),
+        ] {
+            assert_eq!(
+                spoken_locale(question, Some(wrong)),
+                Some(expected),
+                "{question}"
+            );
+            assert_eq!(
+                reply_language(question, "42.", Some(wrong)),
+                Some(expected),
+                "{question}"
+            );
+        }
+        assert_eq!(spoken_locale("Will Smith", None), None);
+        assert_eq!(spoken_locale("Finn Hansen", None), None);
+        assert_eq!(
+            reply_language("Hva betyr det?", "The answer is yes.", None),
+            Some(English)
+        );
+    }
+
+    #[test]
+    fn message_leads_outweigh_names_and_the_literal_body() {
+        for text in [
+            "Hei Glide, send en melding til Johan: Can you call me?",
+            "SEND MELDING TIL JOHAN",
+            "Send til Åse: Open the next tab",
+            "Svar på meldingen: What is the time?",
+            "Svar i Teams: I can help",
+            "Send en epost til Johan",
+        ] {
+            assert_eq!(
+                spoken_locale(text, Some(English)),
+                Some(Norwegian),
+                "{text}"
+            );
+            assert_eq!(reply_language(text, "42.", Some(English)), Some(Norwegian));
+        }
+        for text in [
+            "Please send a message to Åse: Jeg kommer snart",
+            "Reply to Johan: Hei, hva skjer?",
+        ] {
+            assert_eq!(
+                spoken_locale(text, Some(Norwegian)),
+                Some(English),
+                "{text}"
+            );
+            assert_eq!(reply_language(text, "42.", Some(Norwegian)), Some(English));
+        }
+        for text in [
+            "Send Til a message",
+            "Send Til my report",
+            "Send Åse",
+            "Reply to",
+        ] {
+            assert_eq!(spoken_locale(text, None), None, "{text}");
+            assert_eq!(spoken_locale(text, Some(English)), Some(English), "{text}");
+        }
+    }
+
+    #[test]
+    fn short_navigation_commands_use_their_own_language() {
+        for (text, expected, wrong) in [
+            ("Gå til Calendar", Norwegian, English),
+            ("Glide, zoom inn.", Norwegian, English),
+            ("ZOOM UT", Norwegian, English),
+            ("Neste fane!", Norwegian, English),
+            ("Zoom in", English, Norwegian),
+            ("Zoom out.", English, Norwegian),
+            ("Next tab", English, Norwegian),
+        ] {
+            assert_eq!(spoken_locale(text, Some(wrong)), Some(expected), "{text}");
+            assert_eq!(reply_language(text, "42.", Some(wrong)), Some(expected));
+        }
+        for name in ["Zoom Inn hotel", "Zoom Support", "New York", "«Neste fane»"] {
+            assert_eq!(spoken_locale(name, None), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn english_question_contractions_survive_foreign_controls() {
+        for text in [
+            "What's Neste fane og Søk?",
+            "Hey Glide, how’s Åse?",
+            "WHERE’S kalenderen?",
+            "Who’ll read the message?",
+        ] {
+            assert_eq!(
+                spoken_locale(text, Some(Norwegian)),
+                Some(English),
+                "{text}"
+            );
+            assert_eq!(reply_language(text, "42.", Some(Norwegian)), Some(English));
+        }
+        assert_eq!(spoken_locale("Will's Calendar", None), None);
+        assert_eq!(spoken_locale("«What's next?»", None), None);
+    }
+
+    #[test]
+    fn explicit_language_followups_set_the_voice_for_ambiguous_answers() {
+        use Language::*;
+        assert_eq!(
+            reply_language("Glide, på   engelsk, takk.", "2026", Some(Norwegian)),
+            Some(English)
+        );
+        assert_eq!(
+            reply_language("Hei, Glide — på engelsk, takk!", "2026", Some(Norwegian)),
+            Some(English)
+        );
+        assert_eq!(
+            reply_language("Hey Glide: in Norwegian please", "2026", Some(English)),
+            Some(Norwegian)
+        );
+        assert_eq!(
+            reply_language("In Norwegian please", "2026", Some(English)),
+            Some(Norwegian)
         );
     }
 
@@ -691,6 +1020,112 @@ mod tests {
         assert_eq!(
             reply_language("Hva betyr «meeting»?", "42.", Some(English)),
             Some(Norwegian)
+        );
+    }
+
+    #[test]
+    fn spoken_citations_keep_labels_and_skip_paths_and_queries_in_both_languages() {
+        let link = format!("https://example.org/guide?reference={}", "a".repeat(800));
+        assert_eq!(
+            phrases(&format!("Se [veiledningen]({link}). Fortsett til høyre.")),
+            ["Se veiledningen.", "Fortsett til høyre."]
+        );
+        assert_eq!(
+            phrases(&format!("See {link}. Then go left.")),
+            ["See example.org.", "Then go left."]
+        );
+        assert_eq!(
+            phrases("Les [først](https://example.org/a_(b)) og [så](https://example.org/b)."),
+            ["Les først og så."]
+        );
+        assert_eq!(
+            phrases("See www.example.com/docs?q=query, then continue."),
+            ["See example.com, then continue."]
+        );
+        assert_eq!(
+            phrases("Open [https://example.com/a?x=42](https://example.com/b)."),
+            ["Open example.com."]
+        );
+    }
+
+    #[test]
+    fn wrapped_citation_titles_are_not_read_out_or_joined_to_the_next_word() {
+        for title in [
+            "\n  \"See the next page\"",
+            "\r\n  \"See the next page\"",
+            " 'See the next page'",
+            " (See the next page)",
+        ] {
+            let text = format!("Les [her](https://example.org/guide{title})nå.");
+            assert_eq!(phrases(&text), ["Les her nå."], "{title:?}");
+            let text = format!("Se [her](<https://example.org/a(b>{title}). Ferdig.");
+            assert_eq!(phrases(&text), ["Se her.", "Ferdig."], "{title:?}");
+        }
+        assert_eq!(
+            phrases("Les [her](https://example.org/a)først. Deretter [der](https://example.org)."),
+            ["Les her først.", "Deretter der."]
+        );
+        assert_eq!(
+            phrases("Read [here](https://example.org/item) (optional)."),
+            ["Read here (optional)."]
+        );
+        let incomplete = "Read [here](https://example.org/item\n\n\"New paragraph\")";
+        assert_eq!(spoken_labels(incomplete), incomplete);
+    }
+
+    #[test]
+    fn a_hidden_citation_title_cannot_switch_the_queued_voice() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let mut speaker = Speaker {
+            gate: None,
+            wake: Some(tx),
+            pending: Default::default(),
+            cancel: None,
+            playback: Default::default(),
+        };
+        speaker.speak(
+            Path::new(r"C:\Glide\runtime"),
+            "Hva er svaret?",
+            "[42](https://example.org/item (Here is the answer))",
+            Some(English),
+        );
+        let pending = speaker.pending.lock().unwrap();
+        let job = pending.as_ref().unwrap();
+        assert_eq!(job.language, Norwegian);
+        assert_eq!(job.answer, "42");
+    }
+
+    #[test]
+    fn spoken_links_preserve_neighboring_words_and_hide_bracketed_queries() {
+        assert_eq!(
+            phrases("Read [Guide](https://example.org/a)(optional)."),
+            ["Read Guide (optional)."]
+        );
+        assert_eq!(
+            phrases("See https://example.org/items?filters[]=red. Then continue."),
+            ["See example.org.", "Then continue."]
+        );
+        assert_eq!(
+            phrases(
+                "Se [én](https://example.org/a_(b_(c)))[to](https://example.org/?key[]=value)."
+            ),
+            ["Se én to."]
+        );
+        assert_eq!(
+            phrases(r#"Les [her](<https://example.org/?q[]=v> "Tittel (mer)") nå."#),
+            ["Les her nå."]
+        );
+        assert_eq!(
+            phrases("Read [Guide](<https://example.org/a)b?filters=red>)(optional)."),
+            ["Read Guide (optional)."]
+        );
+        assert_eq!(
+            phrases(r#"Les [her](<https://example.org/a(b?q[]=red> "Mer") og fortsett."#),
+            ["Les her og fortsett."]
+        );
+        assert_eq!(
+            phrases("Read (https://example.org/doc_(part)). Then see www.example.org/a?x[]=42!"),
+            ["Read (example.org).", "Then see example.org!"]
         );
     }
 

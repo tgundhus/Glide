@@ -44,6 +44,7 @@ impl Profile {
             "ReviewVoice",
             "VoiceToggle",
             "Spoken",
+            "AutoDraft",
             "AutoAsk",
             "ShareWindow",
             "ShareScreen",
@@ -170,6 +171,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_automatic_draft_settings_cannot_enable_chat_writes() {
+        let folder = std::env::temp_dir().join(format!("glide-draft-prefs-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("glide.json");
+        for value in [json!("false"), json!(null), json!(0), json!({})] {
+            let input = json!({"AutoDraft":value}).to_string();
+            fs::write(&path, &input).unwrap();
+            assert!(Profile::at(path.clone()).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), input);
+        }
+        for enabled in [false, true] {
+            fs::write(&path, json!({"AutoDraft":enabled}).to_string()).unwrap();
+            let profile = Profile::at(path.clone()).unwrap();
+            assert_eq!(
+                Prefs::from_settings(Some(&profile.value)).auto_draft,
+                enabled
+            );
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
     fn shared_profile_preserves_unrelated_keys_and_refuses_stale_writes() {
         let folder = std::env::temp_dir().join(format!("glide-prefs-{}", std::process::id()));
         fs::create_dir(&folder).unwrap();
@@ -181,8 +205,10 @@ mod tests {
         assert!(!path.exists());
         let mut input =
             json!({"EncryptedToken":"unchanged","RecentChat":true,"Future":{"list":[1,"ø"]}});
-        fs::write(&path, input.to_string()).unwrap();
+        input["VoiceMode"] = "turbo-no".into();
+        fs::write(&path, format!("\u{feff}{input}")).unwrap();
         let stale = load().unwrap();
+        assert_eq!(stale.value["VoiceMode"], "turbo-no");
         prefs.anonymous = true;
         load().unwrap().save(&prefs).unwrap();
         input["AnonymousMode"] = true.into();

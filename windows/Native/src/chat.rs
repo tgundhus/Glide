@@ -13,6 +13,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) mod response;
+
 const CHANGED: &str = "The active window or settings changed. Ask again in the original app.";
 const CANCELLED: &str = "Stopped.";
 
@@ -26,11 +28,13 @@ pub struct Consent {
     target: Target,
     image: bool,
     stamp: Option<[u8; 32]>,
+    page: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
 pub struct Chat {
     history: History,
+    page: Option<[u8; 32]>,
 }
 
 struct Turn<'a> {
@@ -42,13 +46,61 @@ struct Turn<'a> {
     stop: &'a AtomicBool,
 }
 
+fn consent_prompt(
+    text: &str,
+    provider: &str,
+    image_of: Option<&str>,
+    wants_image: bool,
+    with_history: bool,
+) -> String {
+    let scope = match image_of {
+        Some(process) => format!("this question and one image of {process}"),
+        None if wants_image => "this question without a screenshot".into(),
+        None => "this question".into(),
+    };
+    let history = if with_history {
+        " with recent chat"
+    } else {
+        ""
+    };
+    format!("Send {scope}{history} to {provider}?\n“{text}”")
+}
+
+// The tab can change between approval and the transport opening a connection.
+// Recheck the lightweight profile and foreground guard after the UIA read.
+fn delivery_guard(
+    page: Option<[u8; 32]>,
+    observe: impl Fn() -> Result<Option<[u8; 32]>, &'static str>,
+    current: impl Fn() -> bool,
+) -> impl Fn() -> bool {
+    move || (page.is_none() || observe() == Ok(page)) && current()
+}
+
 impl Chat {
+    #[cfg(test)]
+    pub(crate) fn awaiting_choice() -> Self {
+        let mut chat = Self::default();
+        chat.history.remember(
+            "What is a solar eclipse?",
+            "Short or detailed?",
+            &Target {
+                window: 11,
+                pid: 22,
+                process: "brave".into(),
+            },
+            "example",
+            false,
+        );
+        chat
+    }
+
     pub fn expires_in(&self) -> Option<std::time::Duration> {
         self.history.expires_in()
     }
 
     pub fn clear(&mut self) {
         self.history.clear();
+        self.page = None;
     }
 
     // Only an exact, freshly reviewed question may replace automatic routing.
@@ -73,7 +125,12 @@ impl Chat {
         // Always recheck the persisted settings before a review, capture or provider call.
         let identity = prefs.profile_key.as_str();
         let remember = prefs.recent_chat && !prefs.anonymous;
-        let route = self.history.route(text, &target, identity, remember);
+        let (route, previous_surface) = self
+            .history
+            .scoped_route(text, &target, identity, remember, || {
+                visual::review_stamp(&target)
+            })
+            .ok_or("The document changed. Ask a new question about the current window.")?;
         if route == Route::Review {
             return Ok(None);
         }
@@ -86,15 +143,29 @@ impl Chat {
         let image = wants_image && prefs.context && prefs.share_window;
         let game = image && visual::supported(&target);
         let stamp = if image && !game {
-            Some(visual::review_stamp(&target).ok_or("I can’t verify this window for sharing.")?)
+            Some(
+                previous_surface
+                    .or_else(|| visual::review_stamp(&target))
+                    .ok_or("I can’t verify this window for sharing.")?,
+            )
+        } else {
+            previous_surface
+        };
+        let page = if stamp.is_some() {
+            visual::review_page(&target).inspect_err(|_| self.clear())?
         } else {
             None
         };
+        if previous_surface.is_some() && self.page != page {
+            self.clear();
+            return Err(CHANGED.into());
+        }
         if let Some(prior) = consent {
             if prior.target != target
                 || prior.text != text
                 || prior.image != image
                 || prior.stamp != stamp
+                || prior.page != page
             {
                 self.clear();
                 return Err(CHANGED.into());
@@ -103,34 +174,26 @@ impl Chat {
             || (wants_image && !game)
             || (image && profile.value["ShareScreen"] == true)
         {
-            let scope = if image {
-                format!("this question and one image of {}", target.process)
-            } else if wants_image {
-                "this question without a screenshot".into()
-            } else {
-                "this question".into()
-            };
-            let history = if remember
+            let with_history = remember
                 && self
                     .history
                     .messages(text, &target, identity, true, image)
                     .len()
-                    > 2
-            {
-                " with recent chat"
-            } else {
-                ""
-            };
+                    > 2;
             return Ok(Some(Response::Review(
-                format!(
-                    "Send {scope}{history} to {}?\\n“{text}”",
-                    prefs.provider_name
+                consent_prompt(
+                    text,
+                    &prefs.provider_name,
+                    image.then_some(target.process.as_str()),
+                    wants_image,
+                    with_history,
                 ),
                 Consent {
                     text: text.into(),
                     target,
                     image,
                     stamp,
+                    page,
                 },
             )));
         }
@@ -142,11 +205,12 @@ impl Chat {
         let current = move || {
             catalog::foreground().as_ref() == Some(&pinned)
                 && guard()
+                && (stamp.is_none() || visual::review_stamp(&pinned) == stamp)
                 && (!image
                     || if game {
                         visual::supported(&pinned)
                     } else {
-                        visual::review_stamp(&pinned) == stamp && visual::reviewable(&pinned)
+                        visual::reviewable(&pinned)
                     })
         };
         let turn = Turn {
@@ -164,23 +228,41 @@ impl Chat {
                 if game {
                     visual::capture(&target, stop)
                 } else {
-                    visual::capture_reviewed(&target, stop)
+                    visual::capture_reviewed(&target, stop, stamp.ok_or(CHANGED)?, page)
                 }
             },
             |messages| {
+                // Both transports recheck just before handing over bytes,
+                // after any connection or client startup delay.
+                let destination = target.clone();
+                let deliver =
+                    delivery_guard(page, move || visual::review_page(&destination), current);
                 status(if image {
                     format!("{} · Current window", prefs.provider_name)
                 } else {
                     format!("Waiting for {}…", prefs.provider_name)
                 });
-                if let Some(client) = cli {
-                    client.ask(messages, stop, current)
+                let answer = if let Some(client) = cli {
+                    client.ask(messages, stop, deliver)
                 } else {
-                    provider::ask_checked(&profile.value, messages, stop, current)
+                    provider::ask_checked(&profile.value, messages, stop, deliver)
+                }?;
+                if page.is_some() && visual::review_page(&target) != Ok(page) {
+                    return Err(CHANGED.into());
                 }
+                Ok(answer)
             },
         )
-        .map(|a| Some(Response::Answer(a)))
+        .map(|answer| {
+            self.page = if remember { page } else { None };
+            if image
+                && remember
+                && let Some(scope) = stamp
+            {
+                self.history.bind_review(scope);
+            }
+            Some(Response::Answer(answer))
+        })
     }
 
     fn exchange(
@@ -247,12 +329,54 @@ impl Chat {
 mod tests {
     use super::*;
 
+    #[test]
+    fn consent_quotes_the_literal_question_on_its_own_line() {
+        let text = r"Hva betyr \n?";
+        for (image, wants_image, scope) in [
+            (Some("wow"), true, "this question and one image of wow"),
+            (None, true, "this question without a screenshot"),
+            (None, false, "this question"),
+        ] {
+            for (with_history, history) in [(true, " with recent chat"), (false, "")] {
+                let prompt = consent_prompt(text, "Demo", image, wants_image, with_history);
+                assert_eq!(prompt, format!("Send {scope}{history} to Demo?\n“{text}”"));
+            }
+        }
+    }
+
     fn game() -> Target {
         Target {
             window: 15,
             pid: 97,
             process: "wow".into(),
         }
+    }
+
+    #[test]
+    fn a_tab_switch_during_provider_startup_stops_the_handoff() {
+        use std::cell::Cell;
+        let original = Some([1; 32]);
+        let page = Cell::new(Ok(original));
+        let ready = delivery_guard(original, || page.get(), || true);
+        assert!(ready());
+        page.set(Ok(Some([2; 32])));
+        assert!(!ready());
+        page.set(Ok(None));
+        assert!(!ready());
+        page.set(Err("unavailable"));
+        assert!(!ready());
+        let foreground = Cell::new(true);
+        let changed = delivery_guard(
+            original,
+            || {
+                foreground.set(false);
+                Ok(original)
+            },
+            || foreground.get(),
+        );
+        assert!(!changed());
+        let text_only = delivery_guard(None, || panic!("no page to observe"), || true);
+        assert!(text_only());
     }
 
     #[test]
@@ -318,6 +442,64 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn visual_followups_refresh_evidence_without_replaying_old_frames_or_links() {
+        let mut chat = Chat::default();
+        let target = game();
+        let stop = AtomicBool::new(false);
+        let turn = |text| Turn {
+            text,
+            target: &target,
+            identity: "cli",
+            image: true,
+            remember: true,
+            stop: &stop,
+        };
+        let first = "How do I finish this quest?";
+        let cited = "See https://example.org. Find the bridge.";
+        let shown = chat
+            .exchange(
+                turn(first),
+                || true,
+                || Ok(("Earlier window".into(), vec![1, 2, 3])),
+                |_| Ok(cited.into()),
+            )
+            .unwrap();
+        assert_eq!(shown, cited);
+        for follow in [
+            "What's next?",
+            "And now?",
+            "Hva nå?",
+            "Hva er neste steg?",
+            "Og nå?",
+        ] {
+            chat.exchange(
+                turn(follow),
+                || true,
+                || Ok(("New window frame".into(), vec![4, 5, 6])),
+                |messages| {
+                    assert_eq!(messages[1]["content"], first);
+                    assert!(
+                        messages[2]["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains("Find the bridge.")
+                    );
+                    let prompt = format!("{messages:?}");
+                    assert!(!prompt.contains("example.org"));
+                    assert!(!prompt.contains("Earlier window"));
+                    assert_eq!(prompt.matches("base64,").count(), 1);
+                    assert_eq!(
+                        messages.last().unwrap()["content"][1]["text"],
+                        "New window frame"
+                    );
+                    Ok("Keep going.".into())
+                },
+            )
+            .unwrap();
+        }
     }
 
     #[test]

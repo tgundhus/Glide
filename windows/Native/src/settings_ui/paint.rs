@@ -104,7 +104,8 @@ impl Panel<'_> {
             );
             for &Row(item, top, ..) in ROWS {
                 let (left, width) = match item {
-                    More => (10, 210),
+                    More => (10, 99),
+                    Downloads => (115, 102),
                     Cancel => (223, 75),
                     Save => (304, 76),
                     _ => (10, WIDTH - 20),
@@ -241,22 +242,11 @@ impl Panel<'_> {
                         self.color(COLOR_HIGHLIGHT, if down { 0x55504d } else { 0x403c39 }),
                     );
                     fg = self.color(COLOR_HIGHLIGHTTEXT, text);
-                } else if item == More {
+                } else if matches!(item, More | Downloads) {
                     fg = self.color(COLOR_HOTLIGHT, 0xffc5a7);
                 }
                 if item.command() {
-                    label(
-                        if item == More {
-                            "All settings & downloads"
-                        } else {
-                            title
-                        },
-                        px(8),
-                        w - px(8),
-                        if item == More { DT_LEFT } else { DT_CENTER },
-                        true,
-                        fg,
-                    );
+                    label(title, px(8), w - px(8), DT_CENTER, true, fg);
                 } else if disabled {
                     label(item.paused_title(), px(8), w - px(8), DT_LEFT, false, fg);
                 } else {

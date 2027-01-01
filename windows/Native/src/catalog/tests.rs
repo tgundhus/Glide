@@ -10,6 +10,55 @@ fn desktop(name: &str, path: &str) -> Entry {
     }
 }
 
+pub(crate) fn synthetic_apps(names: &[&str]) -> Catalog {
+    Catalog::index(
+        names
+            .iter()
+            .map(|name| desktop(name, r"C:\Fixture\app.exe"))
+            .collect(),
+        |_| None,
+    )
+}
+
+#[test]
+fn shortcut_plans_use_the_executable_instead_of_the_start_label() {
+    let apps = Catalog::index(
+        vec![
+            desktop("Work Browser", r"C:\Fixture\MSedge.EXE"),
+            desktop("Brave", r"C:\Fixture\editor.exe"),
+        ],
+        |_| None,
+    );
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    let compile = |text| crate::workflow::compile(text, &apps, &prefs);
+    assert!(compile("Open Work Browser then next tab").is_some());
+    assert!(compile("Open Brave").is_some());
+    assert!(compile("Open Brave then next tab").is_none());
+    assert!(compile("Open Brave then open Work Browser then next tab").is_some());
+    assert!(compile("Open Work Browser then open Calculator then next tab").is_none());
+}
+
+#[test]
+fn fast_lookup_requires_an_exact_unambiguous_start_entry() {
+    let mut catalog = Catalog::index(
+        vec![
+            desktop("paint.net", r"C:\Fixture\paint.exe"),
+            desktop("Microsoft Edge", r"C:\Fixture\msedge.exe"),
+            desktop("Duplicate.app", r"C:\Fixture\first.exe"),
+            desktop("duplicate.app", r"C:\Fixture\second.exe"),
+        ],
+        |_| None,
+    );
+    assert!(catalog.exact_installed("PAINT.NET"));
+    for name in ["Edge", "browser", "duplicate.app", "notepad", "unknown.app"] {
+        assert!(!catalog.exact_installed(name), "{name}");
+    }
+    catalog.import(&json!({"Favorites":[
+        {"Name":"paint.net", "Path":r"C:\Other\paint.net.exe", "Fingerprint":"A".repeat(64)}
+    ]}));
+    assert!(!catalog.exact_installed("paint.net"));
+}
+
 fn package(name: &str, id: &str) -> Entry {
     Entry {
         name: name.to_owned(),
@@ -61,6 +110,59 @@ fn dotted_product_names_respect_explicit_web_intent_and_ambiguity() {
     }
     let duplicate = Catalog::index(vec![paint.clone(), paint], |_| None);
     assert!(compile("Open paint.net", &duplicate, &prefs).is_none());
+}
+
+#[test]
+fn unavailable_start_labels_never_become_web_navigation_or_model_guesses() {
+    use crate::workflow::{Action, compile};
+    let blocked = |label| {
+        let mut entry = desktop(label, r"C:\Apps\editor.exe");
+        entry.arguments = "--open-profile".into();
+        entry
+    };
+    let mut catalog = Catalog::index(vec![blocked("Paint.NET"), blocked("Draftpad")], |_| None);
+    // A label obtained before the shell failed to read the remaining metadata.
+    catalog.unavailable.insert("missing.app".into());
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    assert_eq!(catalog.indexed_count(), 0);
+    for text in ["Open paint.net", "Åpne PAINT.NET", "Open missing.app"] {
+        assert!(compile(text, &catalog, &prefs).is_none(), "{text}");
+    }
+    for text in ["Visit paint.net", "Open https://paint.net", "Open vg.no"] {
+        assert!(
+            matches!(
+                compile(text, &catalog, &prefs).as_deref(),
+                Some([Action::Site(_)])
+            ),
+            "{text}"
+        );
+    }
+    assert!(!catalog.may_rank_role("Open the Draftpad app"));
+    assert!(!catalog.may_rank_role("Open a program for writing in Draftpad"));
+    catalog.replace_apps(Catalog::builtins());
+    assert!(!catalog.has_direct_name("Paint.NET"));
+}
+
+#[test]
+fn memory_labels_require_unique_desktop_targets_and_package_ids() {
+    let catalog = Catalog::index(
+        vec![
+            desktop("Unique", r"C:\Apps\one.exe"),
+            desktop("Shared", r"C:\Apps\shared.exe"),
+            desktop("Other", r"C:\APPS\SHARED.EXE"),
+            package("Teams", TEAMS),
+            package("Teams Two", TEAMS),
+            package("Outlook", OUTLOOK),
+        ],
+        |_| None,
+    );
+    let index = catalog.memory_index();
+    for label in ["Unique", "Outlook"] {
+        assert!(index.contains(label), "{label}");
+    }
+    for label in ["Shared", "Other", "Teams", "Teams Two", "Missing", "unique"] {
+        assert!(!index.contains(label), "{label}");
+    }
 }
 
 #[test]
@@ -189,11 +291,40 @@ fn late_favorite_cannot_become_the_destination_of_a_cached_role() {
 }
 
 #[test]
+fn ranking_lists_follow_favorite_edits_and_background_scans() {
+    let snapshot = || synthetic_apps(&["OneNote", "Excel"]);
+    let mut catalog = snapshot();
+    let original = catalog.role_options.clone();
+    let original_groups = catalog.shortlists.clone();
+    let is_offered = |catalog: &Catalog| {
+        catalog
+            .role_options
+            .iter()
+            .chain(catalog.shortlists.values().flatten())
+            .any(|(id, _)| id == "notes")
+    };
+    assert!(is_offered(&catalog));
+    let favorite = json!({"Name":"Notes","Path":r"C:\Apps\Notes.exe","Fingerprint":"B".repeat(64)});
+    for entries in [json!([favorite]), json!([favorite, favorite])] {
+        catalog.import(&json!({"Favorites":entries}));
+        assert!(!is_offered(&catalog));
+        catalog.replace_apps(snapshot());
+        assert!(!is_offered(&catalog));
+        assert!(catalog.bound_role("notes").is_none());
+        catalog.import(&Value::Null);
+        assert_eq!(catalog.role_options, original);
+        assert_eq!(catalog.shortlists, original_groups);
+    }
+}
+
+#[test]
 fn unverified_default_does_not_make_the_only_other_browser_the_default() {
     let edge = desktop("Microsoft Edge", r"C:\Apps\msedge.exe");
     for handler in [Err(()), Ok(Some(r"C:\Other\firefox.exe".to_owned()))] {
         let catalog =
-            Catalog::index_snapshot(vec![edge.clone()], HashSet::new(), |_| handler.clone());
+            Catalog::index_snapshot(vec![edge.clone()], HashSet::new(), HashSet::new(), |_| {
+                handler.clone()
+            });
         assert!(catalog.resolve("my browser").is_none());
         assert!(catalog.resolve("nettleseren").is_none());
         assert!(
@@ -264,10 +395,69 @@ fn duplicate_aliases_and_role_candidates_do_not_disappear_into_fallbacks() {
     let catalog = Catalog::index_snapshot(
         vec![package("Microsoft Teams", TEAMS)],
         HashSet::from(["teams".into()]),
+        HashSet::new(),
         |_| Ok(None),
     );
     assert!(catalog.resolve("Teams").is_none());
     assert!(catalog.resolve("Microsoft Teams").is_some());
+}
+
+#[test]
+fn blocked_start_labels_cannot_redirect_aliases_or_make_other_apps_unique() {
+    let mut blocked = desktop("Chrome", r"C:\Apps\chrome.exe");
+    blocked.arguments = "--profile-directory=Work".into();
+    let chrome = desktop("Google Chrome", r"C:\Browser\chrome.exe");
+    let catalog = Catalog::index_snapshot(
+        vec![
+            blocked,
+            chrome.clone(),
+            package("Microsoft Teams", TEAMS),
+            desktop("Spotify", r"C:\Apps\spotify.exe"),
+        ],
+        HashSet::new(),
+        HashSet::from(["slack".into(), "music".into(), "calculator".into()]),
+        |_| Ok(None),
+    );
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    for request in [
+        "Open Chrome",
+        "Åpne nettleseren",
+        "Open a program to browse the web",
+        "Open chat",
+        "Åpne musikk",
+        "Open Calculator then open Chrome",
+    ] {
+        assert!(
+            crate::workflow::compile(request, &catalog, &prefs).is_none(),
+            "{request}"
+        );
+    }
+    assert!(
+        !catalog
+            .role_options
+            .iter()
+            .any(|(id, _)| matches!(id.as_str(), "browser" | "chat" | "music"))
+    );
+    assert!(catalog.resolve("Calculator").is_some());
+    assert_eq!(
+        catalog.resolve("Google Chrome").unwrap().installed_entry(),
+        Some(&chrome)
+    );
+    assert_eq!(catalog.resolve("Teams").unwrap().name, "Microsoft Teams");
+}
+
+#[test]
+fn ambiguous_package_ids_cannot_make_an_alternative_the_only_chat_app() {
+    let first = package("Teams Work", TEAMS);
+    let second = package("Teams Personal", TEAMS);
+    let slack = desktop("Slack", r"C:\Apps\slack.exe");
+    let catalog = Catalog::index(vec![first, second, slack], |_| None);
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    assert!(catalog.resolve("teams").is_none());
+    assert!(catalog.resolve("chat").is_none());
+    assert!(catalog.bound_role("chat").is_none());
+    assert!(crate::workflow::compile("Open chat", &catalog, &prefs).is_none());
+    assert_eq!(catalog.resolve("Slack").unwrap().name, "Slack");
 }
 
 #[test]
@@ -276,6 +466,7 @@ fn literal_requests_never_fall_through_to_other_model_options() {
         vec![
             desktop("Microsoft Edge", r"C:\Apps\msedge.exe"),
             desktop("Google Chrome", r"C:\Apps\chrome.exe"),
+            desktop("Photos", r"C:\Apps\photos.exe"),
             desktop("Editor", r"C:\Apps\editor.exe"),
             desktop("Editor", r"C:\Other\editor.exe"),
         ],
@@ -288,17 +479,21 @@ fn literal_requests_never_fall_through_to_other_model_options() {
         "Open the Editor app",
         "Open a Chrome app",
         "Open the Slack app",
+        "Open a Slack  app",
         "Åpne Teams app",
         "Open the music player",
         "Åpne en bildeviser app",
     ] {
-        assert!(!catalog.can_suggest_role(request), "{request}");
+        for ending in ["", ".", "!", "?", "?!"] {
+            let text = format!("{request}{ending}");
+            assert!(!catalog.may_rank_role(&text), "{text}");
+        }
     }
     for request in [
         "Open a tool for reading books",
         "Åpne et program for å redigere bilder",
     ] {
-        assert!(catalog.can_suggest_role(request), "{request}");
+        assert!(catalog.may_rank_role(request), "{request}");
     }
 }
 
@@ -465,9 +660,13 @@ fn descriptions_never_grant_a_second_action_or_override_an_identity() {
         assert_eq!(catalog.described_role(request), None, "{request}");
     }
     assert!(catalog.resolve("word processor").is_none());
-    assert!(!catalog.can_suggest_role("Open an app to play music"));
-    assert!(!catalog.can_suggest_role("Open a tool for editing documents in Word"));
-    assert!(!catalog.can_suggest_role("Open an app for editing slides in PowerPoint"));
+    for request in [
+        "Open an app to play music",
+        "Open a tool for editing documents in Word.",
+        "Open an app for editing slides in PowerPoint!",
+    ] {
+        assert!(catalog.role_query(request).is_none(), "{request}");
+    }
     assert_eq!(catalog.resolve("Word").unwrap().name, "Word");
 }
 
@@ -503,13 +702,42 @@ fn purpose_hints_narrow_choices_without_silently_substituting_roles() {
         ("Åpne et program for å lage presentasjoner", "presentations"),
         ("Open a program to play music", "music"),
         ("Åpne et program for å spille musikk", "music"),
+        ("Open something for organizing PDF files", "pdf_reader"),
+        ("Åpne noe for å vise PDF filer", "pdf_reader"),
+        ("Open a tool to use as a file browser", "files"),
+        ("Open something with a plain text editor", "text_editor"),
+        ("Open an app to use as a word processor", "documents"),
     ] {
-        assert_eq!(roles::purpose(text), Ok(Some(id)));
+        assert_eq!(roles::purpose(&text.to_lowercase()), Ok(Some(id)), "{text}");
         assert!(roles::related(id).contains(&id));
         assert!(roles::related(id).len() < roles::ALL.len());
     }
     assert!(roles::purpose("open something for video meetings").is_err());
+    assert!(roles::purpose("open something for pdf files with music").is_err());
     assert_eq!(roles::purpose("open something for drawing"), Ok(None));
+}
+
+#[test]
+fn punctuated_role_queries_keep_the_same_identity_hint_and_worker_input() {
+    let empty = Catalog::builtins();
+    assert!(!empty.may_rank_role("Åpne et program for å redigere bilder."));
+    assert!(!empty.may_rank_role("Open something for editing PDF files."));
+    assert!(!empty.may_rank_role("Open something for video meetings."));
+    let catalog = synthetic_apps(&["Photos"]);
+    for (text, role) in [
+        ("Open a tool to use as a file browser", "files"),
+        ("Open a tool to use as a file  browser", "files"),
+        ("Åpne et program for å redigere bilder", "photos"),
+    ] {
+        for suffix in ["", ".", "?", " !"] {
+            let spoken = format!("{text}{suffix}");
+            assert_eq!(
+                catalog.role_query(&spoken),
+                Some((text.replace("  ", " ").into(), Some(role))),
+                "{spoken}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -581,7 +809,9 @@ fn real_bilingual_desktop_routes() {
         let mut abstained = 0;
         for (text, expected) in cases {
             let mut first = None;
+            let spoken = format!("{}.", text.replace(' ', "  "));
             for repeat in [false, true] {
+                let text = if repeat { spoken.as_str() } else { text };
                 let start = Instant::now();
                 let choice = catalog
                     .suggest_role(&mut client, text, None, &cancel)
@@ -628,7 +858,7 @@ fn real_bilingual_desktop_routes() {
 #[ignore = "Read local Start catalog, without launching apps or printing names"]
 fn scan_real_apps() {
     let start = std::time::Instant::now();
-    let catalog = load();
+    let catalog = load().expect("Start catalog scan failed");
     let loaded = start.elapsed();
     assert!(!catalog.apps.is_empty());
     assert!(

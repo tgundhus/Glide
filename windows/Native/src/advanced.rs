@@ -3,6 +3,9 @@
 mod apps;
 mod jobs;
 mod providers;
+#[cfg(test)]
+mod render_test;
+mod setup;
 mod vocabulary;
 mod widgets;
 
@@ -60,6 +63,7 @@ const GET_VOICE: usize = 26;
 const CLEAR_NAMES: usize = 27;
 const CLEAR_HISTORY: usize = 28;
 const FIRST_BOOL: usize = 30;
+const SETUP: usize = 199;
 const INSTALL: usize = 200;
 const FLAGS: &[(&str, &str, &str)] = &[
     (
@@ -105,12 +109,12 @@ const FLAGS: &[(&str, &str, &str)] = &[
     (
         "RememberApps",
         "Remember apps I use",
-        "Remember app names when you switch windows, even while Glide is hidden. History is encrypted on this PC for 30 days.",
+        "Save app names as you switch windows, even when Glide is hidden. Whisper can use them for spelling. Encrypted on this PC for 30 days.",
     ),
     (
         "RememberRecent",
         "Remember people and sites",
-        "Save names and website domains only when you interact with Glide. History is encrypted on this PC for 30 days.",
+        "Save names and domains during Glide interactions. Whisper can use names in the same chat workspace. Encrypted on this PC for 30 days.",
     ),
     (
         "Follow",
@@ -140,8 +144,11 @@ struct Panel<'a> {
     failure: Cell<bool>,
     status: RefCell<String>,
     job: RefCell<Option<jobs::Job>>,
+    setup: RefCell<setup::State>,
     closing: Cell<bool>,
     provider: Cell<providers::Source>,
+    gateway_models: RefCell<BTreeMap<&'static str, String>>,
+    local_models: RefCell<BTreeMap<String, String>>,
     edited: Cell<bool>,
     initializing: Cell<bool>,
     mailbox: Cell<usize>,
@@ -248,22 +255,30 @@ impl Panel<'_> {
             DOWNLOADS => self.packs(),
             _ => {}
         }
-        self.item(STATUS, [17, 392, 328, 50], &self.status.borrow(), Note, "");
-        self.item(
-            CANCEL,
-            [354, 402, 80, 34],
-            "Cancel",
-            Action,
-            "Discard unsaved settings (Esc)",
-        );
-        if self.editor.get() == vocabulary::Page::Closed {
+        if self.page.get() == DOWNLOADS && !self.setup.borrow().queue.is_empty() {
+            self.item(STATUS, [19, 394, 510, 25], &self.status.borrow(), Note, "");
+        } else {
+            self.item(STATUS, [17, 392, 328, 50], &self.status.borrow(), Note, "");
             self.item(
-                SAVE,
-                [444, 402, 86, 34],
-                "Save",
-                Primary,
-                "Apply changes and close",
+                CANCEL,
+                [354, 402, 80, 34],
+                "Cancel",
+                Action,
+                "Discard unsaved settings (Esc)",
             );
+            if self.editor.get() == vocabulary::Page::Closed {
+                self.item(
+                    SAVE,
+                    [444, 402, 86, 34],
+                    "Save",
+                    if self.page.get() == DOWNLOADS && !self.setup.borrow().plan.packs.is_empty() {
+                        Action
+                    } else {
+                        Primary
+                    },
+                    "Apply changes and close",
+                );
+            }
         }
         self.finish_layout();
         self.initializing.set(false);
@@ -290,6 +305,9 @@ impl Panel<'_> {
         self.close_editor();
         self.page.set(page);
         self.note("");
+        if page == DOWNLOADS {
+            self.check_packs();
+        }
         self.refresh();
         self.focus(page);
         if page == PROVIDER {
@@ -523,6 +541,7 @@ impl Panel<'_> {
                     Ok(()) => self.exit.set(Some(true)),
                     Err(err) => {
                         if self.page.get() != PROVIDER {
+                            self.stop_background();
                             self.page.set(PROVIDER);
                             self.refresh();
                             self.focus(PROVIDER);
@@ -602,8 +621,10 @@ impl Panel<'_> {
             }
             ShowWindow(self.hwnd, SW_SHOW);
             SetForegroundWindow(self.hwnd);
-            self.focus(PROVIDER);
-            self.check_provider(false);
+            self.focus(self.page.get());
+            if self.page.get() == PROVIDER {
+                self.check_provider(false);
+            }
             let mut msg = MSG::default();
             while self.exit.get().is_none() && !self.failure.get() {
                 // Keep the controller borrow on this stack, outside Win32 callbacks.
@@ -773,8 +794,11 @@ fn with_panel(
             failure: Cell::new(false),
             status: RefCell::new(String::new()),
             job: RefCell::new(None),
+            setup: RefCell::default(),
             closing: Cell::new(false),
             provider: Cell::new(providers::Source::read(profile)),
+            gateway_models: RefCell::default(),
+            local_models: RefCell::default(),
             edited: Cell::new(false),
             initializing: Cell::new(true),
             mailbox: Cell::new(0),
@@ -823,9 +847,15 @@ impl Drop for Panel<'_> {
 pub fn show(
     profile: &mut Value,
     dir: &Path,
+    downloads: bool,
     before_install: impl FnMut(downloads::Pack),
 ) -> Result<bool, String> {
-    with_panel(profile, dir, |panel| panel.run(before_install))
+    with_panel(profile, dir, |panel| {
+        if downloads {
+            panel.change_page(DOWNLOADS);
+        }
+        panel.run(before_install)
+    })
 }
 
 #[test]

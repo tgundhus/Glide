@@ -11,6 +11,7 @@ mod teams;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use intent::{addressed, courtesy, review_spoken_app};
 pub(crate) use teams::verified_teams_header;
 
 use crate::{

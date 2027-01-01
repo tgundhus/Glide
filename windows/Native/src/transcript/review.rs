@@ -257,13 +257,13 @@ impl Window {
     }
 }
 
-pub fn review(review: Review, anonymous: Arc<AtomicBool>, no: bool) {
+pub fn review(review: Review, anonymous: Arc<AtomicBool>, no: bool, superseded: &AtomicBool) {
     if !anonymous.load(Ordering::Acquire) {
-        let _ = show(&review, &anonymous, no);
+        let _ = show(&review, &anonymous, no, superseded);
     }
 }
 
-fn show(review: &Review, anonymous: &AtomicBool, no: bool) -> Option<()> {
+fn show(review: &Review, anonymous: &AtomicBool, no: bool, superseded: &AtomicBool) -> Option<()> {
     let tr = |en: &'static str, norwegian: &'static str| if no { norwegian } else { en };
     let rows = review.rows();
     if rows.is_empty() || rows.len() > 4 {
@@ -361,9 +361,13 @@ fn show(review: &Review, anonymous: &AtomicBool, no: bool) -> Option<()> {
     // SAFETY: The message loop runs on the creating thread. The timer wakes
     // an idle dialog when privacy changes. Read only our own bounded edits.
     unsafe {
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-        SetFocus(GetDlgItem(hwnd, (EDIT + rows[0].number as usize) as i32));
+        if superseded.load(Ordering::Acquire) {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            SetFocus(GetDlgItem(hwnd, (EDIT + rows[0].number as usize) as i32));
+        }
         let mut message = MSG::default();
         while !anonymous.load(Ordering::Acquire) && GetMessageW(&mut message, null_mut(), 0, 0) > 0
         {

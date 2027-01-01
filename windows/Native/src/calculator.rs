@@ -54,7 +54,7 @@ fn request(text: &str) -> Option<Calculation> {
     )).unwrap()
     });
     let start = LEAD.find(text)?.end();
-    arithmetic::calculate(&text[start..], true)
+    arithmetic::calculate(&text[start..], Some(&text[..start]))
 }
 
 pub fn matches(text: &str) -> bool {
@@ -274,6 +274,113 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_amounts_require_the_connectors_and_percent_units_to_agree() {
+        for (lead, expression) in [
+            ("Calculate", "Add 1,200 og 5"),
+            ("Regn ut", "Trekk 5 from 1,200"),
+            ("Regn ut", "Legg sammen to to 1,200"),
+            ("Calculate", "Divide 1,200 på 5"),
+            ("Regn ut", "Gang 1,200 with 5"),
+            ("Calculate", "What is 5 prosent of 1,200?"),
+            ("Regn ut", "Hva er 5 percent av 1,200?"),
+            ("Regn ut", "Hva er 5 per cent av 1,200?"),
+        ] {
+            assert!(crate::plan::parse(expression).is_none(), "{expression}");
+            assert!(
+                request(&format!("{lead} {expression}")).is_none(),
+                "{expression}"
+            );
+        }
+        for (lead, expression, keys) in [
+            ("Calculate", "Add 1,200 to five", "1200+5="),
+            ("Regn ut", "Legg sammen 1,200 og to", "1.2+2="),
+            ("Regn ut", "5 prosent av 1,200", "1.2*0.05="),
+            ("Calculate", "5 per cent of 1,200", "1200*0.05="),
+            ("Calculate", "Add 12 og 5", "12+5="),
+        ] {
+            let calculation = request(&format!("{lead} {expression}")).unwrap();
+            assert_eq!(calculation.keys(), keys, "{expression}");
+            assert_eq!(
+                crate::plan::parse(expression),
+                Some(vec![crate::plan::Step::Answer(calculation.to_string())]),
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn spelled_operands_disambiguate_grouped_amounts_without_confusing_prepositions() {
+        for mixed in [
+            "Calculate 1,200 + fem",
+            "Regn ut 1,200 + five",
+            "Compute 1,200 + to",
+        ] {
+            assert!(request(mixed).is_none(), "{mixed}");
+        }
+        assert_eq!(
+            request("Calculate add 1,200 to five").unwrap().keys(),
+            "1200+5="
+        );
+        assert_eq!(request("Regn ut 1,200 + to").unwrap().keys(), "1.2+2=");
+        for (query, expected) in [
+            ("1,200 minus five", "1200 − 5 = 1195"),
+            ("1,200 minus fem", "1.2 − 5 = -3.8"),
+        ] {
+            assert_eq!(
+                crate::plan::parse(query),
+                Some(vec![crate::plan::Step::Answer(expected.into())])
+            );
+        }
+        assert!(crate::plan::parse("1,200 minus 5").is_none());
+    }
+
+    #[test]
+    fn grouped_amounts_keep_the_same_magnitude_in_local_answers_and_calculator_keys() {
+        for (spoken, question, keys, answer) in [
+            (
+                "Calculate 1,200 + 5.",
+                "What is 1,200 + 5?",
+                "1200+5=",
+                "1200 + 5 = 1205",
+            ),
+            (
+                "Regn ut 1,200 + 5.",
+                "Hva er 1,200 + 5?",
+                "1.2+5=",
+                "1.2 + 5 = 6.2",
+            ),
+            (
+                "Calculate 5 percent of 1,234.50.",
+                "What is 5 percent of 1,234.50?",
+                "1234.5*0.05=",
+                "1234.5 × 0.05 = 61.725",
+            ),
+            (
+                "Calculate subtract 50 from 1,500.",
+                "Subtract 50 from 1,500.",
+                "1500-50=",
+                "1500 − 50 = 1450",
+            ),
+        ] {
+            let calculation = request(spoken).unwrap_or_else(|| panic!("{spoken}"));
+            assert_eq!(calculation.keys(), keys);
+            assert_eq!(calculation.to_string(), answer);
+            assert_eq!(
+                crate::plan::parse(question),
+                Some(vec![crate::plan::Step::Answer(answer.into())])
+            );
+        }
+        for ambiguous in [
+            "Calculate 1,200 pluss 5",
+            "Calculate 1,200 + 2,5",
+            "Calculate 1,23,456 + 2",
+        ] {
+            assert!(request(ambiguous).is_none(), "{ambiguous}");
+        }
+        assert!(crate::plan::parse("1,200 + 5").is_none());
+    }
 
     #[test]
     fn calculator_canonicalizes_explicit_requests_only() {

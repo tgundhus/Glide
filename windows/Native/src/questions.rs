@@ -3,6 +3,7 @@
 use crate::catalog::Target;
 use regex::Regex;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -35,12 +36,16 @@ fn normalize(text: &str) -> String {
         .to_lowercase()
 }
 
-fn phrase(text: &str) -> &str {
+fn after_greeting(text: &str) -> &str {
+    let text = crate::natural::without_wake(text);
     let lead = re!(
         r"^(?:(?:(?:hi|hei|hello|hey)(?: glide)?|glide|please|vennligst|can you|could you|would you|kan du|kunne du)[,.! ]+)+"
     );
-    let start = lead.find(text).map_or(0, |m| m.end());
-    let words = text[start..].trim_end_matches(['?', '.', '!', ' ']);
+    &text[lead.find(text).map_or(0, |m| m.end())..]
+}
+
+fn phrase(text: &str) -> &str {
+    let words = text.trim_end_matches(['?', '.', '!', ' ']);
     // Only unwrap an indirect question. Keep "tell me more" dependent on
     // a thread and let the caller check the entire original request first.
     let indirect = re!(
@@ -169,14 +174,147 @@ struct Thread {
     updated: Instant,
     // Describes the topic only. Attaching an image requires a fresh decision.
     visual_topic: bool,
+    // Only the digest of an explicitly reviewed surface, never its title or pixels.
+    surface: Option<[u8; 32]>,
+    clarification: Clarification,
     turns: Vec<(String, String)>,
 }
 
+// Only a narrow factual yes/no question can turn a bare "no" into an
+// answer. A refusal to share, a command or an offer of help stays local.
+#[derive(PartialEq, Eq)]
+enum Clarification {
+    None,
+    Omitted,
+    Choice,
+    Preference,
+    YesNo,
+}
+
+fn last_question(answer: &str) -> Option<String> {
+    let prefix = answer
+        .trim_end_matches([' ', '\r', '\n', '”', '"', '»', '*'])
+        .strip_suffix('?')?;
+    // Periods in a build number or a decimal don't start a new sentence.
+    let bytes = prefix.as_bytes();
+    let start = prefix
+        .rmatch_indices(['.', '!', '?', '\n'])
+        .find(|&(i, mark)| {
+            !(mark == "."
+                && i > 0
+                && bytes[i - 1].is_ascii_digit()
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
+        })
+        .map_or(0, |(i, _)| i + 1);
+    Some(normalize(&prefix[start..]))
+}
+
+fn clarification(answer: &str) -> Clarification {
+    let Some(question) = last_question(answer) else {
+        return Clarification::None;
+    };
+    // A question mark alone must not make an offer or a permission request
+    // eligible to receive a bare "yes" from the next utterance.
+    if command(&question)
+        || re!(
+            r"\b(?:sure|certain|ready|ok(?:ay)?|all right|alright|agree|consent|allow|approve|proceed|continue|permission|",
+            r"sikker|klar|greit|enig|samtykke|tillatelse|godkjenne|fortsette)\b|",
+            r"^(?:may i|can i|shall i|should i|kan jeg|skal jeg)\b"
+        ).is_match(&question)
+    {
+        return Clarification::None;
+    }
+    let choice = re!(r"\b(?:or|eller)\b").is_match(&question);
+    if re!(r"\b(?:want|prefer|would you like|ønsker|foretrekker|vil du)\b").is_match(&question) {
+        return if choice {
+            Clarification::Preference
+        } else {
+            Clarification::None
+        };
+    }
+    if choice {
+        return Clarification::Choice;
+    }
+    if re!(
+        r"^(?:is (?:it|that|this|there|your|the)|are (?:you|they|those|these)|do you (?:have|see|know|mean|use)|",
+        r"have you|did you|does (?:it|this|that|the)|can you (?:see|hear)|",
+        r"er (?:det|du|den|dette|disse)|har du|ser du|spiller du|mener du|bruker du|kan du se)\b"
+    ).is_match(&question)
+    {
+        Clarification::YesNo
+    } else {
+        Clarification::None
+    }
+}
+
+// The displayed answer stays intact. Only its citation-free, rechecked text
+// may enter a future prompt. Never apply this to a user request.
+fn retained_answer(answer: &str) -> Option<Cow<'_, str>> {
+    if answer.len() > 64 * 1024 {
+        return None;
+    }
+    let text = re!(r"(?i)\]\(\S+\)|(?:https?://|www\.)\S+").replace_all(
+        answer,
+        |m: &regex::Captures<'_>| {
+            if m[0].starts_with("](") {
+                "]"
+            } else if m[0].ends_with('.') {
+                "."
+            } else {
+                ""
+            }
+        },
+    );
+    (text.contains(char::is_alphanumeric) && !private(&normalize(&text))).then_some(text)
+}
+
+// Language-only replies refer to the last answer. Keep this vocabulary
+// closed so neither an unrelated name nor an added action becomes a turn.
+pub(crate) fn requested_language(text: &str) -> Option<crate::synth::Language> {
+    language_choice(phrase(after_greeting(&normalize(text))))
+}
+
+fn language_choice(words: &str) -> Option<crate::synth::Language> {
+    use crate::synth::Language;
+    let request = re!(r"^(?:in (english|norwegian)(?:,? please)?|på (norsk|engelsk)(?:,? takk)?)$")
+        .captures(words)?;
+    let language = request.get(1).or_else(|| request.get(2))?.as_str();
+    Some(if matches!(language, "norsk" | "norwegian") {
+        Language::Norwegian
+    } else {
+        Language::English
+    })
+}
+
 impl Thread {
-    fn continues(&self, text: &str, image: bool) -> bool {
-        let Some((_, answer)) = self.turns.last() else {
+    fn answers_choice(&self, text: &str) -> bool {
+        if !matches!(
+            self.clarification,
+            Clarification::Choice | Clarification::Preference
+        ) {
+            return false;
+        }
+        match text {
+            "both" | "begge" | "first" | "second" | "første" | "andre" => return true,
+            "classic" | "classic era" | "retail" | "english" | "norwegian" | "norsk"
+            | "engelsk" | "short" | "detailed" | "brief" | "long" | "kort" | "lang"
+            | "detaljert" => {}
+            _ => return false,
+        }
+        // Only a safe choice actually offered in the most recent question.
+        // Names or arbitrary quoted strings must never become automatic replies.
+        let Some(question) = self.turns.last().and_then(|(_, a)| last_question(a)) else {
             return false;
         };
+        let words: Vec<_> = question
+            .split(|ch: char| !ch.is_alphabetic())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let reply: Vec<_> = text.split_whitespace().collect();
+        words.windows(reply.len()).any(|part| part == reply)
+    }
+
+    fn continues(&self, text: &str, image: bool) -> bool {
         if re!(r"^(?:new (?:topic|question)|unrelated|change of topic|nytt (?:tema|spørsmål)|bytt tema)\b").is_match(text) {
             return false;
         }
@@ -206,27 +344,15 @@ impl Thread {
         // A short answer to a clarification is not license to relay arbitrary
         // dictated text or names. Only accept limited choices, never free text.
         !image
-            && answer
-                .trim_end_matches([' ', '\r', '\n', '”', '"', '»', '*'])
-                .ends_with('?')
-            && matches!(
+            && ((matches!(
+                self.clarification,
+                Clarification::YesNo | Clarification::Choice
+            ) && matches!(
                 text,
-                "yes"
-                    | "yes please"
-                    | "ja"
-                    | "ja takk"
-                    | "ja gjerne"
-                    | "gjerne"
-                    | "both"
-                    | "begge"
-                    | "first"
-                    | "second"
-                    | "første"
-                    | "andre"
-                    | "classic"
-                    | "classic era"
-                    | "retail"
-            )
+                "yes" | "yes please" | "ja" | "ja takk" | "ja gjerne" | "gjerne"
+            )) || self.answers_choice(text)
+                || (self.clarification != Clarification::Omitted
+                    && language_choice(text).is_some()))
     }
 }
 
@@ -282,8 +408,15 @@ impl History {
             return (Route::Review, false);
         }
         let topic = re!(r"^(?:new (?:topic|question)|nytt (?:tema|spørsmål))[,:.! ]+");
-        let start = topic.find(&normalized);
-        let words = phrase(start.map_or(normalized.as_str(), |m| &normalized[m.end()..]));
+        let request = after_greeting(&normalized);
+        let start = topic.find(request);
+        let words = phrase(start.map_or(request, |m| after_greeting(&request[m.end()..])));
+        let previous = saved.as_ref().filter(|_| start.is_none());
+        if matches!(normalized.trim_end_matches(['.', '!']), "no" | "nei")
+            && previous.is_some_and(|t| t.clarification == Clarification::YesNo)
+        {
+            return (Route::Text, true);
+        }
         let problem = negated_problem(words);
         if words.is_empty() || (!problem && command(&normalized)) {
             return (Route::Review, false);
@@ -299,25 +432,34 @@ impl History {
         {
             return (Route::Review, false);
         }
-        let previous = saved.as_ref().filter(|_| start.is_none());
-        let image = (problem && re!(r"\b(?:this|dette|denne)\b").is_match(words))
-            || visual(words, target)
-            || previous.is_some_and(|thread| {
-                thread.visual_topic
-                    && matches!(
-                        words,
-                        "which version"
-                            | "what version"
-                            | "hvilken versjon"
-                            | "what about now"
-                            | "what about this one"
-                            | "and now"
-                            | "og nå"
-                            | "hva med nå"
-                            | "hva med denne"
-                    )
-            });
-        let follow = previous.is_some_and(|thread| thread.continues(words, image));
+        let refresh = previous.is_some_and(|thread| {
+            thread.visual_topic
+                && matches!(
+                    words,
+                    "which version"
+                        | "what version"
+                        | "hvilken versjon"
+                        | "what about now"
+                        | "what about this one"
+                        | "and now"
+                        | "what now"
+                        | "what's next"
+                        | "what is next"
+                        | "what's the next step"
+                        | "what is the next step"
+                        | "what should i do next"
+                        | "og nå"
+                        | "hva nå"
+                        | "hva er neste steg"
+                        | "hva er neste trinn"
+                        | "hva med nå"
+                        | "hva med denne"
+                )
+        });
+        let image = refresh
+            || (problem && re!(r"\b(?:this|dette|denne)\b").is_match(words))
+            || visual(words, target);
+        let follow = refresh || previous.is_some_and(|thread| thread.continues(words, image));
         let question = re!(
             r"^(?:who|what|which|when|where|why|how|is|are|does|do|can|explain|describe|summari[sz]e|tell me about|help me with|",
             r"hvem|hva|hvilke[nrt]?|hvor|hvorfor|når|hvordan|er|kan|forklar(?:e)?|beskriv(?:e)?|oppsummer(?:e)?|hjelp(?:e)? meg med)\b|",
@@ -333,6 +475,37 @@ impl History {
         (route, follow)
     }
 
+    /// A tab or document can change without changing the top-level HWND.
+    /// Check only when a follow-up would actually reuse reviewed material.
+    pub fn scoped_route(
+        &mut self,
+        text: &str,
+        target: &Target,
+        provider: &str,
+        allow_history: bool,
+        current: impl FnOnce() -> Option<[u8; 32]>,
+    ) -> Option<(Route, Option<[u8; 32]>)> {
+        let (route, follows) = self.classify(text, target, provider, allow_history);
+        let scope = self
+            .0
+            .get_mut()
+            .as_ref()
+            .filter(|_| follows)
+            .and_then(|t| t.surface);
+        if scope.is_some() && current() != scope {
+            self.clear();
+            return None;
+        }
+        Some((route, scope))
+    }
+
+    pub fn bind_review(&mut self, surface: [u8; 32]) {
+        if let Some(thread) = self.0.get_mut() {
+            thread.surface = Some(surface);
+        }
+    }
+
+    #[cfg(test)]
     pub fn route(&self, text: &str, target: &Target, provider: &str, allow_history: bool) -> Route {
         self.classify(text, target, provider, allow_history).0
     }
@@ -369,37 +542,70 @@ impl History {
         attached_image: bool,
     ) {
         let (route, follow) = self.classify(text, target, provider, true);
-        let previous = self.0.get_mut().take();
-        if route == Route::Review
-            || (attached_image && route != Route::Visual)
-            || answer.trim().is_empty()
-            || answer.len() > 64 * 1024
-            || private(&normalize(answer))
-        {
+        if !follow {
+            self.clear();
+        }
+        if route == Route::Review || (attached_image && route != Route::Visual) {
             return;
         }
-        // 9 × (120 + 190) + 400 + 768 = 3958 UTF-16 units at most. The
-        // latest answer gets enough space for the provider's clarification.
-        let previous = previous.filter(|_| follow);
+        let Some(answer) = retained_answer(answer) else {
+            // An omitted exchange cannot authorize a reply to an older
+            // clarification or extend the lifetime of earlier turns.
+            if let Some(thread) = self.0.get_mut() {
+                thread.clarification = Clarification::Omitted;
+            }
+            return;
+        };
+        let previous = self.0.get_mut().take();
         let visual_topic =
             route == Route::Visual || previous.as_ref().is_some_and(|thread| thread.visual_topic);
+        let surface = previous.as_ref().and_then(|t| t.surface);
         let mut turns = previous.map(|thread| thread.turns).unwrap_or_default();
         if turns.len() == 10 {
             turns.remove(0);
         }
-        if let Some((question, answer)) = turns.last_mut() {
-            *question = clip(question, 120);
-            *answer = clip(answer, 190);
-        }
-        turns.push((clip(text, 400), clip(answer, 768)));
+        // Match both transports' per-message limits. Only compact old turns
+        // once the thread actually needs the space.
+        turns.push((clip(text, 600), clip(&answer, 2048)));
+        fit_history(&mut turns);
         *self.0.get_mut() = Some(Thread {
             target: target.clone(),
             provider: provider.to_owned(),
             visual_topic,
+            surface,
+            clarification: clarification(&answer),
             updated: Instant::now(),
             turns,
         });
     }
+}
+
+fn fit_history(turns: &mut [(String, String)]) {
+    let units = |(q, a): &(String, String)| q.encode_utf16().count() + a.encode_utf16().count();
+    let mut excess = turns.iter().map(units).sum::<usize>().saturating_sub(4000);
+    for (question, answer) in turns {
+        if excess == 0 {
+            break;
+        }
+        let q = question.encode_utf16().count();
+        let a = answer.encode_utf16().count();
+        // Keep the latest pair intact even with nine older turns.
+        // 9 × 144 + 600 + 2,048 = 3,944 UTF-16 units.
+        let budget = (q + a).saturating_sub(excess).max(144);
+        if q + a <= budget {
+            continue;
+        }
+        let question_budget = (budget / 3).max(budget.saturating_sub(a));
+        if q > question_budget {
+            *question = clip(question, question_budget);
+        }
+        let answer_budget = budget - question.encode_utf16().count();
+        if a > answer_budget {
+            *answer = clip(answer, answer_budget);
+        }
+        excess = excess.saturating_sub(q + a - budget);
+    }
+    debug_assert_eq!(excess, 0);
 }
 
 // Preserve both ends, including a possible question at the end of an answer.
@@ -450,6 +656,56 @@ mod tests {
             window: 11,
             pid: 22,
             process: process.into(),
+        }
+    }
+
+    #[test]
+    fn reviewed_turns_never_cross_document_changes_or_missing_identity() {
+        let browser = target("brave");
+        for changed in [Some([2; 32]), None] {
+            let mut h = History::default();
+            h.remember(
+                "Summarize this article",
+                "The first article.",
+                &browser,
+                MODEL,
+                true,
+            );
+            h.bind_review([1; 32]);
+            assert_eq!(
+                h.scoped_route("Why?", &browser, MODEL, true, || Some([1; 32])),
+                Some((Route::Text, Some([1; 32])))
+            );
+            h.remember("Why?", "It describes a study.", &browser, MODEL, false);
+            assert!(
+                h.scoped_route("What about now?", &browser, MODEL, true, || changed)
+                    .is_none()
+            );
+            assert!(h.expires_in().is_none());
+            assert_eq!(h.messages("Why?", &browser, MODEL, true, false).len(), 2);
+        }
+    }
+
+    #[test]
+    fn fresh_questions_and_private_sessions_do_not_read_a_window_caption() {
+        let browser = target("brave");
+        for (text, enabled) in [("Who invented the telephone?", true), ("Why?", false)] {
+            let mut h = History::default();
+            h.remember(
+                "Summarize this article",
+                "First article.",
+                &browser,
+                MODEL,
+                true,
+            );
+            h.bind_review([1; 32]);
+            assert_eq!(
+                h.scoped_route(text, &browser, MODEL, enabled, || panic!(
+                    "unrelated surface"
+                )),
+                Some((Route::Text, None))
+            );
+            assert_eq!(h.messages(text, &browser, MODEL, enabled, false).len(), 2);
         }
     }
 
@@ -550,6 +806,9 @@ mod tests {
         for topic in [
             "New question: how does it work?",
             "Nytt spørsmål: hva betyr det?",
+            "Hey Glide: new topic, how does it work?",
+            "Hei, Glide! Nytt spørsmål: hva betyr det?",
+            "Glide — new question: can you explain it?",
         ] {
             assert_eq!(h.messages(topic, &game, MODEL, true, false).len(), 2);
         }
@@ -559,6 +818,7 @@ mod tests {
             "Kan du fortelle meg hva som står i innboksen?",
             "Can you tell me what the password is?",
             "New question: what is it? Then click Continue",
+            "Hey Glide: new topic, what is it? Then send it",
             "Vis meg en guide til dette og send den til Johan",
         ] {
             assert_eq!(
@@ -798,6 +1058,206 @@ mod tests {
     }
 
     #[test]
+    fn cited_clarifications_keep_only_safe_history() {
+        let game = target("Wow");
+        let mut h = History::default();
+        h.remember(FIRST, "This is WoW.", &game, MODEL, true);
+        for citation in [
+            "See https://example.org.",
+            "See [the guide](https://example.org/deep(a)?key=123456).",
+            "See WWW.example.org.",
+        ] {
+            let answer = format!("{citation} Retail or Classic?");
+            h.remember(NEXT, &answer, &game, MODEL, true);
+            let messages = h.messages("Classic", &game, MODEL, true, false);
+            assert!(messages.len() >= 6);
+            assert_eq!(messages[1]["content"], FIRST);
+            assert!(!format!("{messages:?}").contains("example.org"));
+            assert!(
+                messages[messages.len() - 2]["content"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("Retail or Classic?")
+            );
+        }
+        assert!(
+            h.messages("What about https://example.org?", &game, MODEL, true, false)
+                .is_empty()
+        );
+        let count = h.messages("Why?", &game, MODEL, true, false).len();
+        let updated = h.0.get_mut().as_ref().unwrap().updated;
+        for omitted in [
+            "https://example.org",
+            "See https://example.org. My password is private.",
+        ] {
+            h.remember("Why?", omitted, &game, MODEL, false);
+            let messages = h.messages("Why?", &game, MODEL, true, false);
+            assert_eq!(messages.len(), count);
+            assert!(!format!("{messages:?}").contains("private"));
+            assert_eq!(h.0.get_mut().as_ref().unwrap().updated, updated);
+            assert_eq!(h.route("Classic", &game, MODEL, true), Route::Review);
+        }
+        h.remember(
+            "What is Saturn?",
+            "My password is private.",
+            &game,
+            MODEL,
+            false,
+        );
+        assert_eq!(h.messages("Why?", &game, MODEL, true, false).len(), 2);
+    }
+
+    #[test]
+    fn version_numbers_preserve_only_the_final_clarification() {
+        let mut h = History::default();
+        let game = target("Wow");
+        for (prompt, reply) in [
+            ("Are you playing version 11.0.5?", "No"),
+            ("Er det versjon 11.0.5?", "Ja"),
+            ("Classic or Retail 11.0.5?", "Classic"),
+            ("Er det Classic eller Retail 11.0?", "Retail"),
+            ("Version 11.0.5. Is it above 3.5?", "Yes"),
+        ] {
+            h.clear();
+            h.remember(FIRST, prompt, &game, MODEL, true);
+            let messages = h.messages(reply, &game, MODEL, true, false);
+            assert_eq!(messages.len(), 4, "{prompt}");
+            assert_eq!(messages[2]["content"], prompt);
+        }
+        for prompt in [
+            "Are you playing version 11.0.5? Should I proceed?",
+            "Can I send 2.5?",
+            "Is it 11.0.5. Which version?",
+        ] {
+            h.clear();
+            h.remember(FIRST, prompt, &game, MODEL, true);
+            assert_eq!(h.route("Yes", &game, MODEL, true), Route::Review);
+            assert_eq!(h.route("No", &game, MODEL, true), Route::Review);
+        }
+    }
+
+    #[test]
+    fn a_language_followup_requires_a_live_thread_and_only_replays_text() {
+        let mut h = History::default();
+        let game = target("Wow");
+        for request in [
+            "På norsk, takk.",
+            "Glide, på    engelsk!",
+            "In Norwegian please",
+            "Hey Glide: in Norwegian please",
+            "Hei, Glide — på engelsk, takk!",
+            "På engelsk!",
+            "In English?",
+        ] {
+            assert_eq!(h.route(request, &game, MODEL, true), Route::Review);
+            h.remember(FIRST, "This is a game.", &game, MODEL, true);
+            assert_eq!(h.route(request, &game, MODEL, true), Route::Text);
+            let messages = h.messages(request, &game, MODEL, true, false);
+            assert_eq!(messages.len(), 4);
+            assert_eq!(messages[1]["content"], FIRST);
+            assert_eq!(messages[3]["content"], request);
+            assert!(h.messages(request, &game, MODEL, true, true).is_empty());
+            for other in [
+                "På norsk til Johan",
+                "In English and send it",
+                "In French to Alex",
+            ] {
+                assert_eq!(h.route(other, &game, MODEL, true), Route::Review);
+            }
+            h.remember("Why?", "https://example.org", &game, MODEL, false);
+            assert_eq!(h.route(request, &game, MODEL, true), Route::Review);
+            h.remember("Why?", "This explains the game.", &game, MODEL, false);
+            assert_eq!(h.route(request, &game, MODEL, true), Route::Text);
+            assert_eq!(h.route(request, &game, MODEL, false), Route::Review);
+        }
+    }
+
+    #[test]
+    fn short_choices_must_match_the_last_question_and_keep_the_original_language() {
+        let game = target("Wow");
+        let mut h = History::default();
+        for (prompt, reply) in [
+            ("English or Norwegian?", "Norwegian"),
+            ("Foretrekker du norsk eller engelsk?", "Norsk."),
+            (
+                "Would you like a short or detailed explanation?",
+                "Detailed",
+            ),
+            ("Vil du ha kort eller detaljert?", "Kort!"),
+            ("Retail eller Classic Era?", "Classic Era"),
+        ] {
+            h.clear();
+            h.remember(FIRST, prompt, &game, MODEL, true);
+            let messages = h.messages(reply, &game, MODEL, true, false);
+            assert_eq!(messages.len(), 4, "{prompt}");
+            assert_eq!(messages[2]["content"], prompt);
+            assert_eq!(messages[3]["content"], reply);
+            assert!(h.messages(reply, &game, MODEL, true, true).is_empty());
+            h.remember(reply, "Here is a summary.", &game, MODEL, false);
+            assert_eq!(h.route(reply, &game, MODEL, true), Route::Review);
+        }
+        for (prompt, reply) in [
+            ("English or Norwegian?", "Classic"),
+            ("Alex or Kari?", "Kari"),
+            ("English or Norwegian?", "English and send it"),
+            ("Do you prefer English or Norwegian?", "Yes"),
+            ("Classic or retail?", "Classic Era"),
+            ("Which language?", "Norwegian"),
+        ] {
+            h.clear();
+            h.remember(FIRST, prompt, &game, MODEL, true);
+            assert_eq!(h.route(reply, &game, MODEL, true), Route::Review, "{reply}");
+        }
+    }
+
+    #[test]
+    fn negative_answers_need_a_current_informational_question() {
+        let game = target("Wow");
+        let mut h = History::default();
+        for question in [
+            "Are you playing Classic?",
+            "See https://example.org. Er det Classic?",
+        ] {
+            h.clear();
+            h.remember(FIRST, question, &game, MODEL, true);
+            for answer in ["No", "Nei.", "NO!"] {
+                assert_eq!(h.route(answer, &game, MODEL, true), Route::Text);
+                assert_eq!(h.messages(answer, &game, MODEL, true, false).len(), 4);
+                assert!(h.messages(answer, &game, MODEL, true, true).is_empty());
+            }
+            for refusal in [
+                "No, don't send",
+                "Nei takk",
+                "Nei, ikke del det",
+                "Never",
+                "No?",
+            ] {
+                assert_eq!(h.route(refusal, &game, MODEL, true), Route::Review);
+            }
+        }
+        assert_eq!(h.route("No", &target("brave"), MODEL, true), Route::Review);
+        for prompt in [
+            "Which edition?",
+            "Should I continue?",
+            "Should I proceed?",
+            "Vil du at jeg skal fortsette?",
+            "Do you want me to share it?",
+            "Are you sure you want to proceed?",
+            "Er du sikker på at jeg kan fortsette?",
+            "Is it OK to continue?",
+            "It looks like Retail.",
+        ] {
+            h.remember(FIRST, prompt, &game, MODEL, true);
+            assert_eq!(h.route("No", &game, MODEL, true), Route::Review);
+            assert_eq!(h.route("Nei", &game, MODEL, true), Route::Review);
+            assert_eq!(h.route("Yes", &game, MODEL, true), Route::Review);
+            assert_eq!(h.route("Ja gjerne", &game, MODEL, true), Route::Review);
+        }
+        h.remember(FIRST, "Is it Classic?", &game, MODEL, true);
+        assert_eq!(h.route("No", &game, MODEL, false), Route::Review);
+    }
+
+    #[test]
     fn history_cannot_return_after_a_boundary() {
         let game = target("Wow");
         let mut h = History::default();
@@ -839,6 +1299,24 @@ mod tests {
     }
 
     #[test]
+    fn a_short_thread_keeps_the_middle_of_the_answer_within_the_transport_budget() {
+        let game = target("Wow");
+        let mut h = History::default();
+        let question = format!("Explain {}the map.", "these clues ".repeat(42));
+        let answer = format!(
+            "{}Take the eastern tunnel. {}",
+            "Follow the path. ".repeat(45),
+            "Keep going. ".repeat(70)
+        );
+        h.remember(&question, &answer, &game, MODEL, false);
+        h.remember("Why?", "That is the shortest path.", &game, MODEL, false);
+        let messages = h.messages("Tell me more", &game, MODEL, true, false);
+        assert_eq!(messages.len(), 6);
+        assert_eq!(messages[1]["content"], question);
+        assert_eq!(messages[2]["content"], answer.trim());
+    }
+
+    #[test]
     fn ten_turns_fit_worker_utf16_budget_without_splitting_characters() {
         let game = target("Wow");
         let mut h = History::default();
@@ -866,6 +1344,8 @@ mod tests {
                     .unwrap()
                     .starts_with(&format!("Part {turn}."))
             );
+            assert!(pair[0]["content"].as_str().unwrap().encode_utf16().count() <= 600);
+            assert!(pair[1]["content"].as_str().unwrap().encode_utf16().count() <= 2048);
             for part in pair {
                 let content = part["content"].as_str().unwrap();
                 assert!(content.ends_with(&format!("End {turn}.")));

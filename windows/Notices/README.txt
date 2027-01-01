@@ -13,6 +13,13 @@ In runtimes/win-x64
   whisper.dll, ggml-whisper.dll, ggml-base-whisper.dll, ggml-cpu-whisper.dll
   (Whisper.net.Runtime 1.9.1 CPU)
 
+Optional in runtimes/vulkan-win-x64
+  whisper.dll, ggml-whisper.dll, ggml-base-whisper.dll, ggml-cpu-whisper.dll,
+  ggml-vulkan-whisper.dll (Whisper.net.Runtime.Vulkan 1.9.1)
+  Copy all five DLLs from that NuGet package's build/win-x64 directory. Keep
+  the CPU files above in place. Omit the entire Vulkan folder for a CPU build.
+  Only the verified set ships. A partial or mismatched set stops packaging.
+
 In Notices
   ONNX-LICENSE.txt, ONNX-ThirdPartyNotices.txt, Whisper.net-LICENSE.txt,
   MIT.txt, OpenBLAS-LAPACK.txt, libwinpthread.txt
@@ -21,7 +28,8 @@ With --models English, add veya-english-int8.zip and VEYA-NOTICE.txt at the root
 Bilingual also needs veya-multilingual-int8.zip and VEYA-LANGUAGES-NOTICE.txt.
 None packages the native libraries without either checkpoint.
 
-For the paths and SHA-256 digests, run this command from windows.
+For all paths and SHA-256 digests, including optional Vulkan files, run
+this command from windows.
 
   cargo run --offline --locked --release --manifest-path Pack/Cargo.toml -- pins --models Bilingual
 

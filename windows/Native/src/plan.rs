@@ -107,7 +107,9 @@ fn shortcut(phrase: &str) -> Option<&'static str> {
         | "go to the next tab"
         | "take me to the next tab"
         | "neste fane"
+        | "neste fanne"
         | "gå til neste fane"
+        | "gå til neste fanen"
         | "bytt til neste fane"
         | "gå til den neste fanen" => "next_tab",
         "previous tab"
@@ -117,7 +119,9 @@ fn shortcut(phrase: &str) -> Option<&'static str> {
         | "go to the previous tab"
         | "take me to the previous tab"
         | "forrige fane"
+        | "forrige fanne"
         | "gå til forrige fane"
+        | "gå til forrige fanen"
         | "bytt til forrige fane"
         | "gå til den forrige fanen" => "previous_tab",
         "zoom in"
@@ -330,6 +334,8 @@ fn quick_view(phrase: &str, continuation: bool) -> Option<Step> {
             | "emails"
             | "mail"
             | "inbox"
+            | "inboxen"
+            | "inboxen min"
             | "mailbox"
             | "email inbox"
             | "e-post"
@@ -391,10 +397,26 @@ pub(crate) fn quick_views(text: &str) -> Option<Vec<Step>> {
         "; ",
     ] {
         if let Some((first, last)) = text.split_once(join)
-            && quick_view(first.trim_end_matches([',', '.', ';']), false) == Some(Step::Mail)
             && let Some(calendar @ Step::Calendar { .. }) = quick_view(last, true)
         {
-            return Some(vec![Step::Mail, calendar]);
+            let first = first.trim_end_matches([',', '.', ';']);
+            let initial = quick_view(first, false);
+            if initial == Some(Step::Calendar { today: false })
+                && calendar == (Step::Calendar { today: true })
+            {
+                // The dated destination already satisfies the first clause.
+                return Some(vec![calendar]);
+            }
+            // Norwegian ASR can drop the "e" in e-posten. Only a complete
+            // calendar clause disambiguates this from the postal service.
+            if initial == Some(Step::Mail)
+                || matches!(
+                    first,
+                    "åpne posten" | "åpne posten min" | "sjekk posten min" | "gå til posten min"
+                )
+            {
+                return Some(vec![Step::Mail, calendar]);
+            }
         }
     }
     None
@@ -413,7 +435,7 @@ fn view(phrase: &str, continuation: bool) -> Option<Step> {
     );
     if noun.len() != phrase.len() || continuation {
         let noun = without_prefix(noun, re!(r"^(?:my|the|min|mine) +"));
-        if re!(r"^(?:mail(?:box)?|e[ -]?mail(?:s)?|(?:e[ -]?mail |mail )?inbox|e[ -]?post(?:en)?|mailen|(?:e-?post[ -]?)?innboks(?:en|a)?|postkass(?:a|en|e))(?: min| mi)?$").is_match(noun) {
+        if re!(r"^(?:mail(?:box)?|e[ -]?mail(?:s)?|(?:e[ -]?mail |mail )?inbox(?:en)?|e[ -]?post(?:en)?|mailen|(?:e-?post[ -]?)?innboks(?:en|a)?|postkass(?:a|en|e))(?: min| mi)?$").is_match(noun) {
             return Some(Step::Mail);
         }
         if let Some(m) = re!(r"^(?:(today['’]s|dagens) )?(calendar|kalender(?:en)?|schedule|agenda|meetings|appointments|møter|avtaler)(?: min| mine)?(?: (?:for )?(today|i dag|idag))?$").captures(noun) {
@@ -454,6 +476,19 @@ fn view(phrase: &str, continuation: bool) -> Option<Step> {
     })
 }
 
+// Use the same interpretation of dictated dots when checking an app label
+// and a URL. An explicit launch must never become a web visit by spelling it.
+fn spoken_dots(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(' ') {
+        return text.into();
+    }
+    re!(r" (?:dot|punktum) ").replace_all(text, ".")
+}
+
+fn dotted_label(label: &str) -> bool {
+    re!(r"^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+$").is_match(label)
+}
+
 // Match the helper's accepted ASCII URL grammar. Preserve path/query case and
 // require a real host, even when speech omitted the scheme or said "dot".
 fn website(address: &str) -> Option<String> {
@@ -461,7 +496,7 @@ fn website(address: &str) -> Option<String> {
         address,
         re!(r" (?:in (?:(?:my|the) )?(?:default )?browser|i (?:standard)?nettleseren(?: min)?)$"),
     );
-    let spoken = re!(r" (?:dot|punktum) ").replace_all(address, ".");
+    let spoken = spoken_dots(address);
     let (scheme, rest) = spoken
         .split_once("://")
         .unwrap_or(("https", spoken.as_ref()));
@@ -564,7 +599,23 @@ pub fn review(label: &str) -> bool {
         r"logg ut|logg inn|yes|no|ok|okay|confirm|accept|agree|allow|approve|continue|proceed|apply|save|overwrite|replace|run|execute|",
         r"ja|nei|bekreft|godta|tillat|godkjenn|fortsett|bruk|lagre|erstatt|kjør|close|exit|quit|end|leave|hang up|lukk|avslutt|forlat|legg på|",
         r"block|report|unfriend|unfollow|merge|deploy|shut down|restart|sleep|slå av|start på nytt|cancel|avbryt|dismiss|join|logg av|",
+        r"refund|withdraw|withdrawal|bid|unblock|deactivate|revoke|disconnect|charge|",
+        r"refunder|refusjon|uttak|ta ut|bud|opphev blokkering|fjern blokkering|deaktiver|trekk tilbake|koble fra|belast|",
         r"avvis|resend|invite|last ned|download|unlock|sign|connect|authorize|godkjenne|stop|stopp|login|logout|reject|deny|abonner)\b",
+    ).is_match(label)
+}
+
+// Only familiar navigation labels can take the direct press path. A novel
+// label might commit a transaction even when it has no known action verb.
+// Other single presses go through the normal, single-use reviewed preview.
+pub(crate) fn direct_press(label: &str) -> bool {
+    re!(
+        r"^(?:(?:project |product |customer |file |document )?search|find|help|settings|preferences|options|",
+        r"home|menu|downloads|history|bookmarks|favorites|details|overview|about|support|more options|",
+        r"sidebar|filter|filters|sort|view|tools|files|folders|projects|documents|notifications|news|sport|sports|",
+        r"(?:prosjekt|produkt|kunde|fil|dokument)?søk|finn|hjelp|innstillinger|alternativer|hjem|meny|nedlastinger|",
+        r"logg|historikk|bokmerker|favoritter|detaljer|oversikt|om|brukerstøtte|flere alternativer|",
+        r"sidepanel|filtre|sorter|visning|verktøy|filer|mapper|prosjekter|dokumenter|varsler|nyheter)$"
     ).is_match(label)
 }
 
@@ -572,7 +623,7 @@ fn control(text: &str) -> Option<Step> {
     let m = re!(r"^(?:(click(?: on)?|press(?: on)?|tap(?: on)?|hit|push|klikk(?: på)?|trykk(?: på)?)|point to|show me|where is|where['’]s|pek på|vis meg|hvor er) (?:the )?(.+?)(?:[ -](?:button|link|menu item|menu|option|icon|knapp(?:en)?|lenk[ea]n?|meny(?:en)?))?$").captures(text)?;
     let label = m[2].trim();
     if label.is_empty() || label.chars().count() > 100 || label.split_whitespace().count() > 5 ||
-        re!(r"^(?:it|that|this|den|det|denne|dette|my .+|the news|news|nyhetene)$|\b(?:instead|then|in|on|i|på|screen|skjermen|tab|fane|password|passord|passcode|secret|token|key|card|clipboard|calendar|kalender(?:en)?|mail|email|inbox|today|tomorrow|morgen)\b").is_match(label)
+        re!(r"^(?:it|that|this|den|det|denne|dette|my .+|the news|news|nyhetene)$|\b(?:instead|then|in|on|i|på|screen|skjermen|tab|fane|password|passord|passcode|secret|token|key|card|clipboard|calendar|kalender(?:en)?|mail|email|inbox(?:en)?|today|tomorrow|morgen)\b").is_match(label)
         || !re!(r"^[\p{L}\p{N}][\p{L}\p{N} _+-]*$").is_match(label) {
         return None;
     }
@@ -590,7 +641,7 @@ fn control(text: &str) -> Option<Step> {
         return None;
     }
     if m.get(1).is_some() {
-        (!review(label)).then(|| Step::Click(label.to_owned()))
+        direct_press(label).then(|| Step::Click(label.to_owned()))
     } else {
         Some(Step::Point(label.to_owned()))
     }
@@ -607,13 +658,32 @@ fn builtin(name: &str) -> Option<&'static str> {
     }
 }
 
-fn app(name: &str) -> Option<String> {
-    let name = without_prefix(name, re!(r"^(?:my|the|min|mitt|den|det) +"));
-    let name = without_suffix(
+fn without_app_suffix(name: &str) -> &str {
+    // Keep literal names like Lappen intact. Only a separate word or a
+    // hyphen marks the suffix as a description of the requested app.
+    without_suffix(
         name,
-        re!(r"(?: (?:app|application|window|program)|-?(?:appen|vinduet|programmet))$"),
+        re!(r"(?: (?:app|application|window|program)|[ -](?:appen|vinduet|programmet))$"),
     )
-    .trim_end();
+    .trim_end()
+}
+
+fn app_label<'a>(name: &'a str, installed: &mut impl FnMut(&str) -> bool) -> &'a str {
+    let name = without_prefix(name, re!(r"^(?:my|the|min|mitt|den|det) +"));
+    let stripped = without_app_suffix(name);
+    if stripped != name {
+        return stripped;
+    }
+    // A compound like Teamsappen is useful when the base is known, but a
+    // literal Start entry (including a blocked one) always takes precedence.
+    let stem = without_suffix(name, re!(r"(?:appen|vinduet|programmet)$"));
+    if stem != name && crate::catalog::Catalog::known_subject(stem) && !installed(name) {
+        return stem;
+    }
+    name
+}
+
+fn app(name: &str) -> Option<String> {
     if name.eq_ignore_ascii_case("zoom") || name.eq_ignore_ascii_case("zoom workplace") {
         return Some(name.to_owned());
     }
@@ -622,7 +692,7 @@ fn app(name: &str) -> Option<String> {
             r"\b(?:and|then|sjekk|or|og|deretter|så|eller|instead|not|no|if|unless|never|without|ikke|unntatt|hvis|aldri|",
             r"stop|stopp|avbryt|cancel|again|twice|delete|slett|send|skriv|write|type|compose|draft|message|melding|pay|buy|",
             r"kjøp|betal|passord|password|token|secret|search|søk|menu|tab|pane|list|panel|button|page|fane|fanen|meny|knapp|",
-            r"today|tomorrow|morgen|idag|i dag|dagens|address|account|konto|inbox|mail|mailen|mailbox|e-?mails?|e-?post(?:en)?|(?:e-?post)?innboks(?:en|a)?|postkass(?:a|en|e)|",
+            r"today|tomorrow|morgen|idag|i dag|dagens|address|account|konto|inbox(?:en)?|mail|mailen|mailbox|e-?mails?|e-?post(?:en)?|(?:e-?post)?innboks(?:en|a)?|postkass(?:a|en|e)|",
             r"calendar|kalender(?:en)?|schedule|agenda|meetings|appointments|møter|avtaler|but|men|for|from|to|in|with|med|til|på|via)\b",
         ).is_match(name)
         || re!(
@@ -640,9 +710,19 @@ fn app(name: &str) -> Option<String> {
     Some(builtin(&name.to_lowercase()).unwrap_or(name).to_owned())
 }
 
-fn focus(text: &str) -> Option<Step> {
+fn focus(text: &str, installed: &mut impl FnMut(&str) -> bool) -> Option<Step> {
     let captures = re!(r"^(?:(?:focus(?: on)?|activate|switch(?: back)? to|go back to|return to|bring forward|bring back|fokuser(?: på)?|bytt til|sett fokus på|aktiver|gå tilbake til|ta frem|hent fram) (.+)|(?:take|bring|get|put|move|set) (.+?) (?:into focus|in focus|to the front|to the foreground|back up|in front of me|forward)|(?:ta|få|hent|sett) (.+?) (?:frem|fram|i fokus|i forgrunnen))$").captures(text)?;
     let name = captures.iter().skip(1).flatten().next()?.as_str();
+    if re!(r"\b(?:søkefelt(?:et)?|søkeboks(?:en)?|søkelinje[n]?)$").is_match(name) {
+        // Leave a request to focus a visible search field to navigation.
+        return None;
+    }
+    let name = app_label(name, installed);
+    let label = spoken_dots(name);
+    if label.contains('.') {
+        return (dotted_label(&label) && installed(&label))
+            .then(|| Step::Focus(label.into_owned()));
+    }
     app(name).map(Step::Focus)
 }
 
@@ -738,13 +818,18 @@ fn clause(
     }
     let open = opening(text);
     if let Some(value) = open
-        && re!(r"^(?:open|launch|start|åpne|opne) ").is_match(text)
-        && let label = without_suffix(value, re!(r"(?: (?:app|application|program)|-appen)$"))
-        && re!(r"^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+$").is_match(label)
+        && re!(r"^(?:open|launch|start|fire up|pull up|bring up|åpne|opne|hent opp) ")
+            .is_match(text)
     {
+        let bare = without_app_suffix(value);
+        let label = spoken_dots(bare);
         // Explicit URLs, browser phrases and tab lists never use this path.
-        if value != label || re!(r"^(?:launch|start) ").is_match(text) || installed(label) {
-            return Some(Step::Launch(label.into()));
+        if dotted_label(&label)
+            && (value != bare
+                || re!(r"^(?:launch|start|fire up) ").is_match(text)
+                || installed(&label))
+        {
+            return Some(Step::Launch(label.into_owned()));
         }
     }
     let site = open.or_else(|| {
@@ -760,9 +845,9 @@ fn clause(
         if crate::catalog::Catalog::describes_app(&phrase) {
             return Some(Step::Purpose(phrase));
         }
-        return app(name).map(Step::Launch);
+        return app(app_label(name, installed)).map(Step::Launch);
     }
-    if let Some(target) = focus(text) {
+    if let Some(target) = focus(text, installed) {
         return Some(target);
     }
     if let Some(button) = control(text) {
@@ -771,7 +856,7 @@ fn clause(
     // Sequential shorthand is safe for a complete built-in or an explicit
     // site after another site. Never guess an unqualified control or app.
     match previous? {
-        Step::Launch(_) if list_item => app(text).map(Step::Launch),
+        Step::Launch(_) if list_item => app(app_label(text, installed)).map(Step::Launch),
         Step::Launch(_) => builtin(&phrase).map(|name| Step::Launch(name.into())),
         Step::Website(_) => website(text).map(Step::Website),
         _ => None,
@@ -810,6 +895,15 @@ pub(crate) fn direct_plan(phrase: &str) -> Option<Vec<Step>> {
         && let (Some(first), Some(last)) = (quick(first), quick(last))
     {
         return Some(vec![first, last]);
+    }
+    // Both halves must be exact browser shortcuts. Never split app names
+    // or treat quoted text as a second instruction.
+    if let Some((first, last)) = [" and then ", " og så ", " and ", " og "]
+        .iter()
+        .find_map(|join| command.split_once(join))
+        && let (Some(a), Some(b)) = (shortcut(first.trim_end_matches(',')), shortcut(last))
+    {
+        return Some(vec![Step::Browser(a.into()), Step::Browser(b.into())]);
     }
     if let Some(("open" | "åpne" | "opne", address)) = command.split_once(' ')
         && let Some((
@@ -942,6 +1036,18 @@ pub(crate) fn parse_with_catalog(
             .to_ascii_lowercase();
         list_item = matches!(join.as_str(), "" | "and" | "og" | "and also" | "as well as");
         remaining = lead(remaining[split.end()..].trim_start());
+    }
+    // A dated calendar already opens that view. The full parser can reach
+    // this pair after an inbox or via a longer phrase outside quick_views.
+    let views = steps.strip_prefix(&[Step::Mail]).unwrap_or(&steps);
+    if matches!(
+        views,
+        [
+            Step::Calendar { today: false },
+            Step::Calendar { today: true }
+        ]
+    ) {
+        steps.remove(steps.len() - 2);
     }
     Some(steps)
 }

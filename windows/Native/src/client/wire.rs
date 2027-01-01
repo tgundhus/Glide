@@ -1,4 +1,5 @@
 use super::{Client, sources::Sources};
+use crate::chat::response::{Object, plain_text};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
@@ -321,6 +322,8 @@ pub(super) fn valid_plan(text: &str) -> bool {
 struct Header {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default, rename = "error")]
+    _error: (),
 }
 
 pub(super) fn terminal(line: &[u8]) -> Option<bool> {
@@ -328,12 +331,14 @@ pub(super) fn terminal(line: &[u8]) -> Option<bool> {
     struct Event {
         #[serde(rename = "type")]
         kind: String,
-        event: Option<Header>,
+        event: Option<Object<Header>>,
+        #[serde(default, rename = "error")]
+        _error: (),
     }
-    let event: Event = serde_json::from_slice(line).ok()?;
+    let Object(event): Object<Event> = serde_json::from_slice(line).ok()?;
     match event.kind.as_str() {
         "error" => None,
-        "stream_event" if event.event.as_ref()?.kind == "error" => None,
+        "stream_event" if event.event?.0.kind == "error" => None,
         "result" => Some(true),
         _ => Some(false),
     }
@@ -347,6 +352,8 @@ struct ClaudeReply {
     kind: String,
     subtype: String,
     is_error: bool,
+    #[serde(default, rename = "error")]
+    _error: (),
     stop_reason: Option<String>,
     result: String,
 }
@@ -355,7 +362,9 @@ struct ClaudeReply {
 struct CodexEvent {
     #[serde(rename = "type")]
     kind: String,
-    item: Option<CodexItem>,
+    item: Option<Object<CodexItem>>,
+    #[serde(default, rename = "error")]
+    _error: (),
 }
 
 #[derive(serde::Deserialize)]
@@ -364,12 +373,14 @@ struct CodexItem {
     kind: String,
     phase: Option<String>,
     text: Option<String>,
+    #[serde(default, rename = "error")]
+    _error: (),
 }
 
 pub(super) fn answer(client: Client, output: &str) -> Option<String> {
     let text = match client {
         Client::Claude => {
-            let result: ClaudeReply = serde_json::from_str(output).ok()?;
+            let Object(result): Object<ClaudeReply> = serde_json::from_str(output).ok()?;
             if result.kind != "result"
                 || result.is_error
                 || result.subtype != "success"
@@ -391,14 +402,14 @@ pub(super) fn answer(client: Client, output: &str) -> Option<String> {
                 if completed {
                     return None;
                 }
-                let event: CodexEvent = serde_json::from_str(line).ok()?;
+                let Object(event): Object<CodexEvent> = serde_json::from_str(line).ok()?;
                 match event.kind.as_str() {
                     "thread.started" if !thread && !turn => thread = true,
                     "turn.started" if !turn => turn = true,
                     "turn.completed" => completed = true,
                     "item.started" | "item.updated" | "item.completed" => {
                         turn = true;
-                        let item = event.item?;
+                        let Object(item) = event.item?;
                         match item.kind.as_str() {
                             "agent_message" if event.kind == "item.completed" => {
                                 match item.phase.as_deref() {
@@ -423,12 +434,7 @@ pub(super) fn answer(client: Client, output: &str) -> Option<String> {
             final_text?
         }
     };
-    (!text.trim().is_empty()
-        && !text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
-        && text.encode_utf16().count() <= 4096)
-        .then(|| text.trim().to_owned())
+    plain_text(text)
 }
 
 #[cfg(test)]
@@ -675,6 +681,41 @@ mod tests {
         );
         assert_eq!(
             answer(Client::Claude, &completion.replace("false", "true")),
+            None
+        );
+    }
+
+    #[test]
+    fn cli_events_require_named_fields_at_every_level() {
+        let result = r#"["result","success",false,"end_turn","unexpected"]"#;
+        assert_eq!(answer(Client::Claude, result), None);
+        assert_eq!(terminal(br#"["result",null]"#), None);
+        assert_eq!(
+            terminal(br#"{"type":"stream_event","event":["delta"]}"#),
+            None
+        );
+        for event in [
+            r#"["item.completed",{"type":"agent_message","text":"unexpected"}]"#,
+            r#"{"type":"item.completed","item":["agent_message",null,"unexpected"]}"#,
+        ] {
+            let reply = format!("{event}\n{{\"type\":\"turn.completed\"}}");
+            assert_eq!(answer(Client::Codex, &reply), None);
+        }
+    }
+
+    #[test]
+    fn cli_error_payloads_override_success_markers() {
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"partial","error":"failed"}"#;
+        assert_eq!(answer(Client::Claude, result), None);
+        assert_eq!(terminal(result.as_bytes()), None);
+        let item = r#"{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}"#;
+        let done = r#"{"type":"turn.completed","error":{"message":"failed"}}"#;
+        assert_eq!(answer(Client::Codex, &format!("{item}\n{done}")), None);
+        let complete = r#"{"type":"turn.completed","error":null}"#;
+        let good = format!("{item}\n{complete}");
+        assert_eq!(answer(Client::Codex, &good).as_deref(), Some("partial"));
+        assert_eq!(
+            answer(Client::Codex, &good.replace("partial", "ACTION:run")),
             None
         );
     }

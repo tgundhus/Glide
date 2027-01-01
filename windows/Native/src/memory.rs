@@ -1,7 +1,9 @@
 //! Opt-in, local ranking hints. Observations never supply executable targets.
-//! Stored display names and DNS hosts are only returned to explicit local queries.
+//! Display names can prime local speech. DNS hosts stay in explicit local queries.
 mod people;
 mod sites;
+mod speech;
+pub(crate) use speech::SpeechContext;
 mod stamp;
 mod store;
 mod watch;
@@ -166,18 +168,36 @@ fn cached(
     now: u64,
     permitted: impl Fn() -> bool,
 ) -> Result<&mut Vec<Item>, ()> {
-    if slot.is_none() {
-        let mut items = store::read(apps)?;
-        items.sort_by_key(|i| std::cmp::Reverse(i.seen));
-        *slot = Some(items);
+    refresh(
+        slot,
+        now,
+        || store::read(apps),
+        |list| store::write(apps, list, permitted),
+    )
+}
+
+// The speech warmer can finish its read after an observation was recorded.
+// Keep the newer snapshot, and apply the same expiry rule on every load.
+fn refresh(
+    slot: &mut Option<Vec<Item>>,
+    now: u64,
+    read: impl FnOnce() -> Result<Vec<Item>, ()>,
+    persist: impl FnOnce(&[Item]) -> Result<(), ()>,
+) -> Result<&mut Vec<Item>, ()> {
+    let mut items = match slot.take() {
+        Some(items) => items,
+        None => {
+            let mut items = read()?;
+            items.sort_by_key(|i| std::cmp::Reverse(i.seen));
+            items
+        }
+    };
+    let before = items.len();
+    items.retain(|i| i.fresh(now));
+    if before != items.len() {
+        persist(&items)?;
     }
-    let list = slot.as_mut().ok_or(())?;
-    let before = list.len();
-    list.retain(|i| i.fresh(now));
-    if before != list.len() {
-        store::write(apps, list, permitted)?;
-    }
-    Ok(list)
+    Ok(slot.insert(items))
 }
 
 #[derive(Default)]
@@ -296,58 +316,52 @@ impl Memory {
         }
     }
 
-    pub fn query(&mut self, text: &str) -> Option<String> {
-        let (app, frequent) = question(text)?;
+    pub(crate) fn request(&self, text: &str) -> Option<Query> {
+        let (app, order) = question(text)?;
+        Some(Query {
+            app,
+            order,
+            needs_catalog: app == "app" && self.rules.apps,
+        })
+    }
+
+    pub(crate) fn query(&self, request: Query) -> String {
+        let Query { app, order, .. } = request;
         let apps = app == "app";
         if self.rules.anonymous {
-            return Some("Recent activity is paused in Anonymous mode.".into());
+            return "Recent activity is paused in Anonymous mode.".into();
         }
         if !self.rules.allowed(apps) || !enabled(apps) {
-            return Some(
-                if apps {
-                    "Enable app history in Privacy."
-                } else {
-                    "Enable chat and site history in Privacy."
-                }
-                .into(),
-            );
+            return if apps {
+                "Enable app history in Privacy."
+            } else {
+                "Enable chat and site history in Privacy."
+            }
+            .into();
         }
         let version = GENERATION.load(Ordering::Acquire);
         let permitted = || version == GENERATION.load(Ordering::Acquire) && enabled(apps);
         let Ok(mut cache) = CACHE.lock() else {
-            return Some(ERROR.into());
+            return ERROR.into();
         };
         if !permitted() {
-            return Some("Recent activity is paused.".into());
+            return "Recent activity is paused.".into();
         }
         let now = stamp::now();
         let slot = &mut cache[usize::from(apps)];
         let Ok(items) = cached(slot, apps, now, permitted) else {
             *slot = None;
-            return Some(ERROR.into());
+            return ERROR.into();
         };
-        let index = self.session.index();
-        let mut found: Vec<_> = items
-            .iter()
-            .filter(|i| i.app == app && (!apps || index.contains(&i.name)))
-            .collect();
-        if frequent {
-            found.sort_by(|a, b| b.rank(now).total_cmp(&a.rank(now)));
-        }
-        let names = found
-            .iter()
-            .take(5)
-            .map(|i| i.name.as_str())
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let names = recall(items, app, order, now, &self.session.index());
         if !permitted() {
-            return Some("Recent activity is paused.".into());
+            return "Recent activity is paused.".into();
         }
-        Some(if names.is_empty() {
+        if names.is_empty() {
             "No recent matches yet.".into()
         } else {
             names
-        })
+        }
     }
 
     // Pause or clear-session must never erase prior opt-ins or saved history.
@@ -372,46 +386,141 @@ impl Drop for Memory {
     }
 }
 
-fn question(text: &str) -> Option<(&'static str, bool)> {
+pub(crate) struct Query {
+    app: &'static str,
+    order: Order,
+    pub(crate) needs_catalog: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Order {
+    Latest,
+    Recent,
+    Frequent,
+}
+
+fn recall(items: &[Item], app: &str, order: Order, now: u64, index: &MemoryIndex) -> String {
+    let mut matching = items
+        .iter()
+        .filter(|i| i.app == app && (app != "app" || index.contains(&i.name)));
+    // The cache is newest first. A singular request should not disclose
+    // older contacts from the same app or another workspace.
+    if order == Order::Latest {
+        return matching.next().map(|i| i.name.clone()).unwrap_or_default();
+    }
+    let mut found: Vec<_> = matching.collect();
+    if order == Order::Frequent {
+        found.sort_by(|a, b| b.rank(now).total_cmp(&a.rank(now)));
+    }
+    found
+        .iter()
+        .take(5)
+        .map(|i| i.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn question(text: &str) -> Option<(&'static str, Order)> {
     static PEOPLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"^(?:hvem (?:snakket|pratet|chattet) jeg (?:sist )?med (?:på|i)|who did i (?:last )?(?:chat|talk) (?:to|with) (?:in|on)|recent contacts in|siste kontakter i) (teams|slack|mattermost)$").unwrap()
+        Regex::new(concat!(
+            r"^(?:hvem (?:snakket|pratet|chattet) jeg (?:sist med|med sist|med) (?:på|i)|",
+            r"hvem var den siste (?:personen )?jeg (?:snakket|pratet|chattet) med (?:på|i)|",
+            r"who did i (?:last )?(?:chat|talk|speak) (?:to|with) (?:last )?(?:in|on)|",
+            r"who was the last person i (?:chatted|talked|spoke) (?:to|with) (?:in|on)|",
+            r"(?:show (?:me )?)?(?:my )?recent contacts (?:in|on)|",
+            r"(?:vise? (?:meg )?)?(?:mine )?(?:siste|nylige) kontakter (?:i|på)) ",
+            r"(teams|slack|mattermost)$"
+        ))
+        .unwrap()
     });
     if text.len() > 180 || text.chars().any(char::is_control) {
         return None;
     }
-    let normalized = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
-    let phrase = normalized.strip_prefix("please ").unwrap_or(&normalized);
-    match phrase {
-        "recent apps"
-        | "show recent apps"
-        | "show my recent apps"
-        | "siste apper"
-        | "vis siste apper"
-        | "nylige apper"
-        | "vis nylige apper" => Some(("app", false)),
-        "frequent apps"
-        | "my usual apps"
-        | "most used apps"
-        | "show my most used apps"
-        | "mest brukte apper"
-        | "vis ofte brukte apper"
-        | "hvilke apper bruker jeg mest" => Some(("app", true)),
-        "vis siste nettsider"
-        | "recent sites"
-        | "recent websites"
-        | "show recent sites"
-        | "show recent websites"
-        | "vis nylige nettsider" => Some(("web", false)),
-        "frequent sites" | "most visited sites" | "vis ofte brukte nettsider" => {
-            Some(("web", true))
+    let mut normalized = text
+        .trim()
+        .trim_end_matches([' ', '.', '!', '?'])
+        .to_lowercase();
+    if normalized.contains("  ") {
+        normalized = normalized
+            .split(' ')
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let words = normalized
+        .strip_suffix(" please")
+        .or_else(|| normalized.strip_suffix(" takk"))
+        .map_or(normalized.as_str(), |request| request.trim_end_matches(','));
+    // Skip the speech grammar on unrelated commands. Never strip a stop or correction.
+    let last = words.rsplit_once(' ')?.1;
+    if !matches!(
+        last,
+        "apps"
+            | "apper"
+            | "sites"
+            | "websites"
+            | "nettsider"
+            | "teams"
+            | "slack"
+            | "mattermost"
+            | "most"
+            | "mest"
+            | "oftest"
+    ) {
+        return None;
+    }
+    let phrase = crate::messages::courtesy(crate::natural::without_wake(words));
+    // Remove a single display request only for list names. Keep complete
+    // questions intact, including those that ask for just one contact.
+    static DISPLAY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:show (?:me )?(?:my )?|vise? (?:meg )?(?:mine )?|my |mine )").unwrap()
+    });
+    let list = DISPLAY.find(phrase).map_or(phrase, |m| &phrase[m.end()..]);
+    match list {
+        "recent apps" | "siste apper" | "nylige apper" => return Some(("app", Order::Recent)),
+        "frequent apps" | "usual apps" | "most used apps" | "mest brukte apper"
+        | "ofte brukte apper" => return Some(("app", Order::Frequent)),
+        "siste nettsider" | "nylige nettsider" | "recent sites" | "recent websites" => {
+            return Some(("web", Order::Recent));
         }
-        _ => match &PEOPLE.captures(phrase)?[1] {
-            "teams" => Some(("teams", false)),
-            "slack" => Some(("slack", false)),
-            "mattermost" => Some(("mattermost", false)),
-            _ => None,
-        },
+        "frequent sites"
+        | "frequent websites"
+        | "most visited sites"
+        | "most visited websites"
+        | "mest besøkte nettsider"
+        | "ofte brukte nettsider" => return Some(("web", Order::Frequent)),
+        _ => {}
+    }
+    match phrase {
+        "which apps do i use most"
+        | "what apps do i use most"
+        | "which apps do i use the most"
+        | "what apps do i use the most"
+        | "hvilke apper bruker jeg mest" => Some(("app", Order::Frequent)),
+        "what websites do i visit most"
+        | "which websites do i visit most"
+        | "what sites do i visit most"
+        | "which sites do i visit most"
+        | "hvilke nettsider besøker jeg mest"
+        | "hvilke nettsider besøker jeg oftest" => Some(("web", Order::Frequent)),
+        _ => {
+            let app = match &PEOPLE.captures(phrase)?[1] {
+                "teams" => "teams",
+                "slack" => "slack",
+                "mattermost" => "mattermost",
+                _ => return None,
+            };
+            let order = if phrase.starts_with("hvem var den siste ")
+                || phrase
+                    .split_whitespace()
+                    .any(|word| matches!(word, "last" | "sist"))
+            {
+                Order::Latest
+            } else {
+                Order::Recent
+            };
+            Some((app, order))
+        }
     }
 }
 
@@ -479,13 +588,116 @@ mod tests {
         assert_eq!(entries.len(), LIMIT);
     }
     #[test]
+    fn last_contact_returns_one_name_without_listing_other_workspaces() {
+        let index = MemoryIndex::default();
+        let items = [
+            Item::new("slack", &"a".repeat(64), "Another Service", 45),
+            Item::new("teams", &"b".repeat(64), "Åse Moen", 44),
+            Item::new("teams", &"c".repeat(64), "Old Contact", 43),
+        ];
+        let answer = |question_text| {
+            let (app, order) = question(question_text).unwrap();
+            recall(&items, app, order, 46, &index)
+        };
+        for prompt in [
+            "Who did I last chat with on Teams?",
+            "Who did I talk to last in Teams?",
+            "Who was the last person I chatted with on Teams?",
+            "Hvem snakket jeg sist med på Teams?",
+            "Hvem chattet jeg med sist i Teams?",
+            "Hei Glide, hvem snakket jeg sist med på Teams?",
+            "Hvem snakket jeg med sist på Teams?",
+            "Hvem var den siste personen jeg pratet med i Teams?",
+        ] {
+            assert_eq!(answer(prompt), "Åse Moen", "{prompt}");
+        }
+        assert_eq!(answer("Siste kontakter i Teams"), "Åse Moen · Old Contact");
+        assert_eq!(
+            answer("Glide, show recent contacts in Teams."),
+            "Åse Moen · Old Contact"
+        );
+        assert_eq!(answer("Who did I last chat with on Mattermost?"), "");
+    }
+
+    #[test]
+    fn only_enabled_app_recall_needs_the_catalog() {
+        for anonymous in [false, true] {
+            let history = Memory {
+                rules: Rules::read(&serde_json::json!({
+                    "AnonymousMode":anonymous, "RememberApps":true, "RememberRecent":true
+                })),
+                session: Arc::default(),
+                watcher: None,
+            };
+            for (prompt, needs_catalog) in [
+                ("Kan du vise siste apper?", !anonymous),
+                ("Hei Glide, vise mest brukte apper", !anonymous),
+                ("Glide, show recent contacts in Slack", false),
+                ("Hvilke nettsider besøker jeg mest?", false),
+            ] {
+                let request = history.request(prompt).unwrap();
+                assert_eq!(request.needs_catalog, needs_catalog);
+                if anonymous {
+                    assert!(history.query(request).contains("Anonymous mode"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spoken_history_requests_keep_category_and_ranking() {
+        for (prompt, category, order) in [
+            ("Glide, show my recent apps", "app", Order::Recent),
+            ("Could you show me recent apps?", "app", Order::Recent),
+            ("Show me my most visited sites", "web", Order::Frequent),
+            (
+                "Kan du vise meg mine siste nettsider?",
+                "web",
+                Order::Recent,
+            ),
+            ("Glide, please show recent websites!", "web", Order::Recent),
+            (
+                "Hey  Glide: could you  show my recent sites, please?",
+                "web",
+                Order::Recent,
+            ),
+            ("Which apps do I use most?", "app", Order::Frequent),
+            ("What websites do I visit most?", "web", Order::Frequent),
+            ("Hvilke nettsider besøker jeg mest?", "web", Order::Frequent),
+            (
+                "Hei Glide,  kan du vise siste kontakter på Slack?",
+                "slack",
+                Order::Recent,
+            ),
+            (
+                "Show recent contacts in Mattermost",
+                "mattermost",
+                Order::Recent,
+            ),
+        ] {
+            assert_eq!(question(prompt), Some((category, order)), "{prompt}");
+        }
+    }
+
+    #[test]
     fn exact_local_commands_only() {
-        assert_eq!(question("Vis nylige apper."), Some(("app", false)));
+        assert_eq!(question("Vis nylige apper."), Some(("app", Order::Recent)));
         assert_eq!(
             question("Who did I chat with on Teams?"),
-            Some(("teams", false))
+            Some(("teams", Order::Recent))
         );
-        assert_eq!(question("show recent sites"), Some(("web", false)));
-        assert_eq!(question("Write a note saying show recent sites"), None);
+        assert_eq!(question("show recent sites"), Some(("web", Order::Recent)));
+        for prompt in [
+            "Write a note saying show recent sites",
+            "Glide, don't show recent apps",
+            "Hei Glide, ikke vis siste kontakter på Teams",
+            "Glide, show recent contacts in Teams and send them",
+            "Glide, «vis siste apper»",
+            "Glide, show recent websites for Alex",
+            "no, Glide, show my recent apps",
+            "Glide, show recent contacts in Teams\n",
+        ] {
+            assert_eq!(question(prompt), None, "{prompt}");
+        }
     }
 }

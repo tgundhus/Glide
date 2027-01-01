@@ -10,6 +10,8 @@ use windows_sys::Win32::{
 pub(super) enum Style {
     Tab(bool),
     Action,
+    Disabled,
+    Heading,
     Primary,
     Choice,
     Toggle(Option<bool>),
@@ -135,7 +137,7 @@ impl Panel<'_> {
         unsafe {
             if creation {
                 let (class, flags) = match style {
-                    Note | Caption => (w!("STATIC"), 0),
+                    Note | Caption | Heading => (w!("STATIC"), 0),
                     Field(_, false) if matches!(id, vocabulary::PROMPT | vocabulary::INPUT) => (
                         w!("EDIT"),
                         WS_TABSTOP
@@ -207,8 +209,13 @@ impl Panel<'_> {
                 );
             }
             self.controls.borrow_mut().insert(id, control);
-            EnableWindow(hwnd, i32::from(!matches!(style, Toggle(None))));
-            SendMessageW(hwnd, WM_SETFONT, self.fonts.get()[0] as usize, 0);
+            EnableWindow(hwnd, i32::from(!matches!(style, Toggle(None) | Disabled)));
+            SendMessageW(
+                hwnd,
+                WM_SETFONT,
+                self.fonts.get()[usize::from(matches!(style, Heading))] as usize,
+                0,
+            );
             SetWindowPos(
                 hwnd,
                 HWND_BOTTOM,
@@ -380,9 +387,9 @@ impl Panel<'_> {
                 SendMessageW(self.tips, TTM_SETMAXTIPWIDTH, 0, px(340) as isize);
             }
             self.refresh();
-            let ids = self.controls.borrow().keys().copied().collect::<Vec<_>>();
-            for id in ids {
-                SendMessageW(self.child(id), WM_SETFONT, fonts[0] as usize, 0);
+            for (&id, control) in self.controls.borrow().iter() {
+                let font = fonts[usize::from(matches!(control.style, Heading))];
+                SendMessageW(self.child(id), WM_SETFONT, font as usize, 0);
             }
             for font in previous {
                 if !font.is_null() {
@@ -415,6 +422,30 @@ impl Panel<'_> {
         }
     }
 
+    pub(super) fn draw_progress(&self, dc: HDC, brush: HBRUSH) {
+        if self.page.get() != DOWNLOADS {
+            return;
+        }
+        let Some(percent) = self.setup.borrow().percent else {
+            return;
+        };
+        // SAFETY: both handles belong to the current paint. The bar mirrors
+        // the current archive or download, whose percentage is also text.
+        unsafe {
+            let mut bar = RECT {
+                left: self.px(19),
+                top: self.px(423),
+                right: self.px(529),
+                bottom: self.px(428),
+            };
+            SetDCBrushColor(dc, self.color(COLOR_WINDOWTEXT, 0x54504c));
+            FillRect(dc, &bar, brush);
+            bar.right = bar.left + (bar.right - bar.left) * i32::from(percent) / 100;
+            SetDCBrushColor(dc, self.color(COLOR_HIGHLIGHT, 0xffbd97));
+            FillRect(dc, &bar, brush);
+        }
+    }
+
     pub(super) fn paint(&self) {
         // SAFETY: the parent clips its children. Draw the rounded edit
         // surrounds and dividers only in the invalid region.
@@ -436,6 +467,7 @@ impl Panel<'_> {
                     brush,
                 );
             }
+            self.draw_progress(dc, brush);
             SelectObject(dc, brush);
             SelectObject(dc, GetStockObject(NULL_PEN));
             for (&id, control) in self.controls.borrow().iter() {
@@ -503,7 +535,7 @@ impl Panel<'_> {
         let px = |n| self.px(n);
         let hot = row.itemState & (ODS_HOTLIGHT | ODS_SELECTED | ODS_FOCUS) != 0;
         let on = matches!(style, Primary | Tab(true));
-        let dim = matches!(style, Toggle(None));
+        let dim = matches!(style, Toggle(None) | Disabled);
         let fg = if on {
             self.color(COLOR_HIGHLIGHTTEXT, 0x2c1a0f)
         } else if dim {

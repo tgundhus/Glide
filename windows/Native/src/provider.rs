@@ -5,6 +5,7 @@ mod wire;
 use regex::Regex;
 use serde_json::Value;
 use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -96,6 +97,23 @@ fn target(profile: &Value) -> Option<Target> {
         model: model.to_owned(),
         gateway,
     })
+}
+
+// Keep the settings probe on the same canonical host and port as chat.
+// Only the name "localhost" can refer to either loopback address.
+pub(crate) fn local_probe(endpoint: &str) -> Option<(u16, &'static [IpAddr])> {
+    const V4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    const V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let target = target(&serde_json::json!({
+        "Client":"server", "LocalEndpoint":endpoint, "LocalModel":"check"
+    }))?;
+    let addresses: &[IpAddr] = match target.host.as_str() {
+        "localhost" => &[V4, V6],
+        "127.0.0.1" => &[V4],
+        "[::1]" => &[V6],
+        _ => return None,
+    };
+    Some((target.port, addresses))
 }
 
 fn worker_host(host: &str) -> bool {

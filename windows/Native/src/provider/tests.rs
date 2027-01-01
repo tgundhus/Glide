@@ -32,6 +32,25 @@ fn visual() -> [Value; 2] {
 }
 
 #[test]
+fn localhost_probes_both_families_without_redirecting_literal_addresses() {
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    for (url, port, expected) in [
+        ("https://LOCALHOST", 443, vec![v4, v6]),
+        ("http://localhost:1234", 1234, vec![v4, v6]),
+        ("http://127.0.0.1", 80, vec![v4]),
+        ("http://[::1]:11434", 11434, vec![v6]),
+    ] {
+        assert_eq!(
+            local_probe(&format!("{url}/v1/chat/completions")),
+            Some((port, expected.as_slice()))
+        );
+    }
+    assert!(local_probe("https://worker.example/v1/chat/completions").is_none());
+    assert!(local_probe("http://localhost:0/v1/chat/completions").is_none());
+}
+
+#[test]
 fn selected_server_never_falls_back_to_a_saved_gateway() {
     let mut p = profile(11434);
     assert_eq!(label(&p).as_deref(), Some("Ollama"));
@@ -107,6 +126,127 @@ fn rejects_incomplete_streams_actions_and_tools() {
         let bytes = serde_json::to_vec(&json!({"choices":[{"message":msg}]})).unwrap();
         assert!(wire::json_answer(&bytes).is_err());
     }
+}
+
+#[test]
+fn streamed_choices_never_merge_alternates_or_publish_error_text() {
+    let first = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"First\"}}]}\n\n";
+    for tail in [
+        r#"data: {"choices":[{"index":1,"delta":{"content":"Other answer"}}]}"#,
+        r#"data: {"choices":[{"index":0,"delta":{},"error":{"message":"failed"}}]}"#,
+        r#"data: {"choices":[{"delta":{"error":{"message":"failed"}}}]}"#,
+        "event: error\ndata: [DONE]",
+    ] {
+        let wire = format!("{first}{tail}\n\ndata: [DONE]\n\n");
+        let mut stream = wire::Stream::default();
+        let mut result = Ok(false);
+        for chunk in wire.as_bytes().chunks(3) {
+            result = stream.feed(chunk);
+            if result != Ok(false) {
+                break;
+            }
+        }
+        assert_eq!(result, Err(INVALID), "{tail}");
+    }
+    let mut stream = wire::Stream::default();
+    assert!(!stream.feed(first.as_bytes()).unwrap());
+    assert!(stream.feed(b"data: [DONE]\n\n").unwrap());
+    assert_eq!(stream.finish().unwrap(), "First");
+    assert!(
+        wire::json_answer(br#"{"choices":[{"index":1,"message":{"content":"Other"}}]}"#).is_err()
+    );
+}
+
+#[test]
+fn duplicate_reply_fields_cannot_hide_an_error_or_replace_the_answer() {
+    for json in [
+        r#"{"error":{"message":"failed"},"\u0065rror":null,"choices":[{"message":{"content":"partial"}}]}"#,
+        r#"{"choices":[{"index":1,"index":0,"message":{"content":"other"}}]}"#,
+        r#"{"choices":[{"message":{"content":"first","content":"second"}}]}"#,
+        r#"{"choices":[{"message":{"tool_calls":[{}],"tool_calls":[],"content":"partial"}}]}"#,
+        r#"{"choices":[{"finish_reason":"length","finish_reason":"stop","message":{"content":"partial"}}]}"#,
+    ] {
+        assert_eq!(wire::json_answer(json.as_bytes()), Err(INVALID));
+        let frame = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json.replace("\"message\":{", "\"delta\":{")
+        );
+        assert_eq!(wire::Stream::default().feed(frame.as_bytes()), Err(INVALID));
+    }
+    let valid = br#"{"error":null,"choices":[{"message":{"content":"ok","tool_calls":[]}}]}"#;
+    assert_eq!(wire::json_answer(valid).unwrap(), "ok");
+}
+
+#[test]
+fn typed_answers_skip_vendor_metadata_and_require_one_named_choice() {
+    let body = json!({
+        "id": 7, "model":"demo", "usage": {"tokens":12},
+        "choices":[{"index":0, "message":{"role":"assistant","content":"på tur",
+            "tool_calls":null,"reasoning":"omitted"},"logprobs":[1,2],"finish_reason":"stop"}]
+    });
+    assert_eq!(
+        wire::json_answer(body.to_string().as_bytes()).unwrap(),
+        "på tur"
+    );
+    for invalid in [
+        r#"{"choices":[{"message":{"content":"one"}},{"message":{"content":"two"}}]}"#,
+        r#"{"choices":[{"index":null,"message":{"content":"ambiguous"}}]}"#,
+        r#"{"choices":[{"message":["assistant","wrong",null,null,null,null]}]}"#,
+        r#"{"choices":[[0,null,null,{"content":"wrong"},null]]}"#,
+        r#"[null,null,[{"message":{"content":"wrong"}}]]"#,
+    ] {
+        assert_eq!(wire::json_answer(invalid.as_bytes()), Err(INVALID));
+    }
+    let mut stream = wire::Stream::default();
+    for _ in 0..256 {
+        assert!(!stream.feed("data: {\"id\":7,\"vendor\":{\"extra\":42},\"choices\":[{\"delta\":{\"content\":\"ø\"}}]}\n\n".as_bytes()).unwrap());
+    }
+    assert!(stream.feed(b"data: [DONE]\n\n").unwrap());
+    assert_eq!(stream.finish().unwrap(), "ø".repeat(256));
+}
+
+#[test]
+fn streams_keep_one_completion_even_when_choice_zero_repeats() {
+    let first = json!({"id":"a","choices":[{"index":0,"delta":{"content":"one"}}]});
+    for (id, expected) in [("a", Ok(true)), ("b", Err(INVALID))] {
+        let last =
+            json!({"id":id,"choices":[{"index":0,"delta":{"content":"!"},"finish_reason":"stop"}]});
+        let body =
+            format!("data: {first}\n\ndata: {{\"choices\":[],\"usage\":{{}}}}\n\ndata: {last}\n\n");
+        let mut stream = wire::Stream::default();
+        let mut result = Ok(false);
+        for bytes in body.as_bytes().chunks(5) {
+            result = stream.feed(bytes);
+            if result != Ok(false) {
+                break;
+            }
+        }
+        assert_eq!(result, expected);
+        if expected.is_ok() {
+            assert_eq!(stream.finish().unwrap(), "one!");
+        }
+    }
+}
+
+#[test]
+fn one_choice_cannot_supply_both_a_message_and_a_delta() {
+    let dual = r#"{"choices":[{"message":{"content":"first"},"delta":{"content":"second"}}]}"#;
+    assert_eq!(wire::json_answer(dual.as_bytes()), Err(INVALID));
+    let body = format!("data: {dual}\n\ndata: [DONE]\n\n");
+    assert_eq!(wire::Stream::default().feed(body.as_bytes()), Err(INVALID));
+}
+
+#[test]
+fn http_answers_reject_invisible_controls_but_preserve_layout() {
+    for text in ["a\u{1b}b", "a\u{85}b", "\u{b}answer"] {
+        let reply = json!({"choices":[{"message":{"content":text}}]});
+        assert_eq!(
+            wire::json_answer(reply.to_string().as_bytes()),
+            Err(INVALID)
+        );
+    }
+    let body = br#"{"choices":[{"message":{"content":" a\r\n\tb "}}]}"#;
+    assert_eq!(wire::json_answer(body).unwrap(), "a\r\n\tb");
 }
 
 #[test]

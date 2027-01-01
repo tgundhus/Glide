@@ -1,4 +1,6 @@
 //! Local microphone sessions and offline speech recognition. Nothing here records to disk.
+mod accelerator;
+pub(crate) use accelerator::serve as serve_accelerator;
 mod continuous;
 mod hints;
 use crate::synth::Language;
@@ -45,6 +47,16 @@ pub(crate) struct Pack {
     mode: String,
 }
 
+impl Pack {
+    pub(crate) fn uses_hints(&self) -> bool {
+        self.mode != "fast"
+    }
+
+    pub(crate) fn is_turbo(&self) -> bool {
+        self.mode.starts_with("turbo-")
+    }
+}
+
 pub(crate) const TURBO: (&str, u64, &str) = (
     "ggml-large-v3-turbo-q8_0.bin",
     874188075,
@@ -55,7 +67,7 @@ pub(crate) const SMALL: (&str, u64, &str) = (
     264464607,
     "49C8FB02B65E6049D5FA6C04F81F53B867B5EC9540406812C643F177317F779F",
 );
-const WHISPER_DLLS: &[(&str, &str)] = &[
+pub(crate) const WHISPER_DLLS: &[(&str, &str)] = &[
     (
         "ggml-base-whisper.dll",
         "E6C362421B6D5A5C1B52341F88D3D72764DE29F05141748CC3FAAD2F6348063F",
@@ -73,7 +85,29 @@ const WHISPER_DLLS: &[(&str, &str)] = &[
         "07EC2FAC4946005BA7380F2C2E9CCFA3AD23007592D074AA698ED5DF6BFB4938",
     ),
 ];
-const VOSK_DLLS: &[(&str, &str)] = &[
+pub(crate) const VULKAN_DLLS: &[(&str, &str)] = &[
+    (
+        "ggml-base-whisper.dll",
+        "0FAFF6AB28A1E10DFC7319DC92608259D1F68AACB897B8DBFF60323DCE46BCB8",
+    ),
+    (
+        "ggml-cpu-whisper.dll",
+        "98120D5EBB99BEB37A319D9DE624FFDB61BFE528A9829F9A6A1A55AF3DAB06C5",
+    ),
+    (
+        "ggml-vulkan-whisper.dll",
+        "E325725C18B88BED00443A2CA4AC3D6FDB7587FB055B52C623DF3B04E87FB039",
+    ),
+    (
+        "ggml-whisper.dll",
+        "4566056B3A710FFDF89C7627AA3AB7A73FB0F78374E14F13198628DCBF27CC2D",
+    ),
+    (
+        "whisper.dll",
+        "56FE7C2E626FC0C981E87638D3E8C8BEC39DE8877636AC885929212B81DDB9ED",
+    ),
+];
+pub(crate) const VOSK_DLLS: &[(&str, &str)] = &[
     (
         "libgcc_s_seh-1.dll",
         "E16DE83D48247CDE2581EC36279102DDA00B7D7B36558CAD72164E3C4CAAE0A4",
@@ -146,61 +180,83 @@ pub(crate) const VOSK_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-pub(crate) fn installed(dir: &Path) -> Option<Pack> {
+pub(crate) fn status(dir: &Path) -> &'static str {
+    let Some(pack) = crate::profile::Profile::read()
+        .ok()
+        .and_then(|p| installed(dir, &p))
+    else {
+        return "Set up in Downloads";
+    };
+    accelerator::status(&pack)
+}
+
+pub(crate) fn installed(dir: &Path, profile: &crate::profile::Profile) -> Option<Pack> {
     if !dir.is_absolute() {
         return None;
     }
-    let profile = crate::veya::local_app_data()?.join("Clicky");
-    let models = profile.join("models");
-    let setting = match File::open(profile.join("glide.json")) {
-        Ok(f) => {
-            let value: serde_json::Value = serde_json::from_reader(f.take(1024 * 1024)).ok()?;
-            value
-                .get("VoiceMode")
-                .and_then(|m| m.as_str())
-                .map(str::to_owned)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return None,
+    let models = crate::veya::local_app_data()?.join(r"Clicky\models");
+    let setting = match profile.value.get("VoiceMode") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_str()?).filter(|mode| !mode.is_empty()),
     };
-    if let Some(pack) = whisper_pack(dir, &models, setting.as_deref()) {
+    if let Some(pack) = whisper_pack(dir, &models, setting) {
         return Some(pack);
     }
-    if setting.as_deref().is_some_and(|m| m != "fast") {
+    if !allow_vosk(setting, crate::downloads::recommend::english_ui()) {
         return None;
     }
     let model = std::env::var_os("CLICKY_VOICE_MODEL")
         .map(PathBuf::from)
         .unwrap_or_else(|| models.join("vosk-model-small-en-us-0.15"));
-    (model.is_absolute()
-        && VOSK_DLLS.iter().all(|(f, _)| dir.join(f).is_file())
-        && VOSK_FILES.iter().all(|(f, _)| model.join(f).is_file()))
-    .then(|| Pack {
-        model,
-        library: dir.to_owned(),
-        mode: "fast".to_owned(),
+    (model.is_absolute() && files_present(dir, VOSK_DLLS) && files_present(&model, VOSK_FILES))
+        .then(|| Pack {
+            model,
+            library: dir.to_owned(),
+            mode: "fast".to_owned(),
+        })
+}
+
+fn files_present(dir: &Path, files: &[(&str, &str)]) -> bool {
+    files.iter().all(|(file, _)| {
+        dir.join(file)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
     })
 }
 
-fn whisper_pack(dir: &Path, models: &Path, setting: Option<&str>) -> Option<Pack> {
+fn allow_vosk(setting: Option<&str>, english_ui: bool) -> bool {
+    setting == Some("fast") || (setting.is_none() && english_ui)
+}
+
+fn whisper_modes(setting: Option<&str>, supported: bool) -> Option<impl Iterator<Item = &str>> {
+    if !supported {
+        return None;
+    }
+    let (first, fallback) = match setting {
+        None => ("turbo-auto", Some("auto")),
+        Some(mode @ ("turbo-auto" | "turbo-en" | "turbo-no" | "auto" | "en" | "no")) => {
+            (mode, None)
+        }
+        _ => return None,
+    };
+    Some(std::iter::once(first).chain(fallback))
+}
+
+pub(crate) fn whisper_pack(dir: &Path, models: &Path, setting: Option<&str>) -> Option<Pack> {
     if !dir.is_absolute() {
         return None;
     }
-    for (turbo, (name, size, _)) in [(true, TURBO), (false, SMALL)] {
-        let mode = setting.unwrap_or(if turbo { "turbo-auto" } else { "auto" });
-        if !matches!(
-            (turbo, mode),
-            (true, "turbo-auto" | "turbo-en" | "turbo-no") | (false, "auto" | "en" | "no")
-        ) {
-            continue;
-        }
-        let library = dir.join("runtimes/win-x64");
-        if !WHISPER_DLLS
-            .iter()
-            .all(|(file, _)| library.join(file).is_file())
-        {
-            continue;
-        }
+    let modes = whisper_modes(setting, crate::downloads::recommend::whisper_supported())?;
+    let library = dir.join(r"runtimes\win-x64");
+    if !files_present(&library, WHISPER_DLLS) {
+        return None;
+    }
+    for mode in modes {
+        let (name, size, _) = if mode.starts_with("turbo-") {
+            TURBO
+        } else {
+            SMALL
+        };
         for model in [dir.join("models").join(name), models.join(name)] {
             if model
                 .metadata()
@@ -231,31 +287,44 @@ pub enum Progress {
     Transcribing,
 }
 
+// Abandon both the queued warm-up and the decode on every early return,
+// including a silent press or a microphone that failed to open.
+#[derive(Default)]
+struct DecodeGuard(Arc<AtomicBool>);
+
+impl Drop for DecodeGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 pub fn listen(
     pack: Pack,
     stop: &AtomicBool,
     cancel: &AtomicBool,
     hints: Hints,
     progress: impl Fn(Progress) -> Result<(), &'static str>,
-) -> Result<Transcript, String> {
+) -> Result<(Transcript, bool), String> {
     if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
         return Err(STOPPED.into());
     }
     // Load alongside capture, so a cold model doesn't drop the first words.
     let tx = decoder();
-    tx.try_send(Job::Warm(pack.clone())).map_err(|_| BUSY)?;
-    let pcm = capture(stop, cancel, &progress)?;
+    let aborted = DecodeGuard::default();
+    tx.try_send(Job::Warm(pack.clone(), aborted.0.clone()))
+        .map_err(|_| BUSY)?;
+    let mut scope = hints.scope;
+    let pcm = capture(stop, cancel, &mut scope, &progress)?;
     if !speech(&pcm) {
         return Err(QUIET.into());
     }
     progress(Progress::Transcribing)?;
     let (reply, rx) = mpsc::channel();
-    let aborted = Arc::new(AtomicBool::new(false));
     tx.try_send(Job::Decode {
         pack,
         pcm,
-        hints,
-        aborted: aborted.clone(),
+        hints: hints.bound(scope),
+        aborted: aborted.0.clone(),
         reply,
     })
     .map_err(|_| BUSY)?;
@@ -263,11 +332,15 @@ pub fn listen(
     loop {
         let result = rx.recv_timeout(Duration::from_millis(15));
         if cancel.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(40) {
-            aborted.store(true, Ordering::Release);
             return Err(STOPPED.into());
         }
+        continuous::observe(&mut scope, continuous::foreground);
         match result {
-            Ok(out) => return out.map_err(String::from),
+            Ok(out) => {
+                return out
+                    .map(|line| (line, scope.is_some()))
+                    .map_err(String::from);
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(FAILED.into()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -275,7 +348,7 @@ pub fn listen(
 }
 
 enum Job {
-    Warm(Pack),
+    Warm(Pack, Arc<AtomicBool>),
     Decode {
         pack: Pack,
         pcm: Vec<i16>,
@@ -285,6 +358,26 @@ enum Job {
     },
 }
 
+type DecoderCache = Option<(Pack, Result<accelerator::Decoder, &'static str>)>;
+
+fn warm(
+    model: &mut DecoderCache,
+    pack: Pack,
+    aborted: &AtomicBool,
+    load: impl FnOnce(&Pack, &AtomicBool) -> Result<accelerator::Decoder, &'static str>,
+) {
+    if aborted.load(Ordering::Acquire)
+        || matches!(model.as_ref(), Some((current, Ok(engine))) if current == &pack && !matches!(engine, accelerator::Decoder::Reset))
+    {
+        return;
+    }
+    drop(model.take());
+    let loaded = load(&pack, aborted);
+    if !aborted.load(Ordering::Acquire) {
+        *model = Some((pack, loaded));
+    }
+}
+
 // Only this thread owns native recognition objects. No decoder context is
 // shared across threads. Retain model weights only briefly between commands.
 fn decoder() -> &'static mpsc::SyncSender<Job> {
@@ -292,15 +385,11 @@ fn decoder() -> &'static mpsc::SyncSender<Job> {
     QUEUE.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(continuous::CAPACITY);
         std::thread::spawn(move || {
-            let mut model: Option<(Pack, Result<Model, &'static str>)> = None;
+            let mut model = None;
             loop {
                 match rx.recv_timeout(Duration::from_secs(120)) {
-                    Ok(Job::Warm(pack)) => {
-                        if !matches!(&model, Some((current, Ok(_))) if current == &pack) {
-                            drop(model.take());
-                            let loaded = Model::load(&pack);
-                            model = Some((pack, loaded));
-                        }
+                    Ok(Job::Warm(pack, aborted)) => {
+                        warm(&mut model, pack, &aborted, accelerator::Decoder::load);
                     }
                     Ok(Job::Decode {
                         pack,
@@ -313,11 +402,19 @@ fn decoder() -> &'static mpsc::SyncSender<Job> {
                             continue;
                         }
                         if model.is_none() {
-                            model = Some((pack.clone(), Model::load(&pack)));
+                            warm(
+                                &mut model,
+                                pack.clone(),
+                                &aborted,
+                                accelerator::Decoder::load,
+                            );
                         }
                         let result = match &mut model {
                             Some((current, loaded)) if *current == pack => match loaded {
-                                Ok(engine) => engine.recognize(&pack.mode, &pcm, &aborted, &hints),
+                                Ok(engine) => {
+                                    let hints = hints.for_decode(&aborted, &pack.mode);
+                                    engine.recognize(&pack, &pcm, &aborted, &hints)
+                                }
                                 Err(code) => Err(*code),
                             },
                             _ => Err(FAILED),
@@ -520,6 +617,7 @@ fn start_capture<T>(
 fn capture(
     stop: &AtomicBool,
     cancel: &AtomicBool,
+    scope: &mut continuous::Scope,
     progress: impl FnOnce(Progress) -> Result<(), &'static str>,
 ) -> Result<Vec<i16>, &'static str> {
     let mut device = start_capture(
@@ -536,6 +634,7 @@ fn capture(
         if start.elapsed() >= Duration::from_secs(31) {
             return Err("Command too long. Try a shorter phrase.");
         }
+        continuous::observe(scope, continuous::foreground);
         if stop.load(Ordering::Acquire) {
             device.collect(&mut pcm, true)?;
             return Ok(pcm);
@@ -548,7 +647,7 @@ fn capture(
     }
 }
 
-// Pin the shipped CPU runtime and hold file locks until the loader has
+// Pin the selected speech runtime and hold file locks until the loader has
 // resolved its imports. Never search the current directory, PATH or a profile.
 fn verified(path: &Path, digest: &str) -> Result<File, &'static str> {
     if !path.is_absolute() {
@@ -725,22 +824,19 @@ macro_rules! bind {
 mod meeting;
 impl Model {
     fn load(pack: &Pack) -> Result<Self, &'static str> {
+        Self::load_backend(pack, false)
+    }
+
+    fn load_backend(pack: &Pack, gpu: bool) -> Result<Self, &'static str> {
         let fast = pack.mode == "fast";
         let mut model = pack.model.clone();
         let _files = if fast {
             pin(&pack.model, VOSK_FILES)?
         } else {
-            if !(std::is_x86_feature_detected!("avx2")
-                && std::is_x86_feature_detected!("fma")
-                && std::is_x86_feature_detected!("f16c"))
-            {
+            if !crate::downloads::recommend::whisper_supported() {
                 return Err("Whisper requires AVX2, FMA and F16C.");
             }
-            let (name, size, digest) = if pack.mode.starts_with("turbo-") {
-                TURBO
-            } else {
-                SMALL
-            };
+            let (name, size, digest) = if pack.is_turbo() { TURBO } else { SMALL };
             // A damaged same-size installer copy must not mask a verified repair
             // from Downloads. Keep the selected model locked during startup.
             let locked = verified(&model, digest).or_else(|_| {
@@ -761,7 +857,14 @@ impl Model {
             vec![locked]
         };
         let path = CString::new(model.to_str().ok_or(FAILED)?).map_err(|_| FAILED)?;
-        let lib = Library::open(&pack.library, if fast { VOSK_DLLS } else { WHISPER_DLLS })?;
+        let files = if fast {
+            VOSK_DLLS
+        } else if gpu {
+            VULKAN_DLLS
+        } else {
+            WHISPER_DLLS
+        };
+        let lib = Library::open(&pack.library, files)?;
         type Init = unsafe extern "C" fn(Text) -> Handle;
         let (init, free) = if fast {
             let level = bind!(lib, c"vosk_set_log_level", unsafe extern "C" fn(i32));
@@ -786,7 +889,7 @@ impl Model {
                 if v.is_null() || CStr::from_ptr(v) != c"1.8.5" {
                     return Err(VERIFY);
                 }
-                set(quiet, null_mut());
+                set(if gpu { accelerator::detect } else { quiet }, null_mut());
             }
             (
                 bind!(lib, c"whisper_init_from_file", Init),
@@ -828,11 +931,14 @@ impl Model {
         let language = match mode.trim_start_matches("turbo-") {
             "no" => Some(Language::Norwegian),
             "en" | "fast" => Some(Language::English),
-            _ => match meeting::detected(self).ok().as_deref() {
-                Some("no" | "nb" | "nn") => Some(Language::Norwegian),
-                Some("en") => Some(Language::English),
-                _ => None,
-            },
+            _ => crate::reply::spoken_locale(
+                &text,
+                match meeting::detected(self).ok().as_deref() {
+                    Some("no" | "nb" | "nn") => Some(Language::Norwegian),
+                    Some("en") => Some(Language::English),
+                    _ => None,
+                },
+            ),
         };
         Ok(Transcript { text, language })
     }
@@ -949,7 +1055,7 @@ impl Model {
         } else {
             None
         };
-        // SAFETY: the pinned CPU runtime exports the exact ABI above. Only this thread
+        // SAFETY: the pinned runtime exports the exact ABI above. Only this thread
         // uses ctx. The cancellation token and 16 kHz PCM remain live through the
         // synchronous decode. Validate segment/token indexes before reading results.
         unsafe {
@@ -1035,6 +1141,60 @@ fn valid_text(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_locale_trusts_a_clear_opening_verb_over_conflicting_audio() {
+        use crate::reply::spoken_locale;
+        use Language::{English, Norwegian};
+        assert_eq!(
+            spoken_locale("Åpne i inboxen og les den siste meldingen.", Some(English)),
+            Some(Norwegian)
+        );
+        assert_eq!(
+            spoken_locale("Open Kalenderen", Some(Norwegian)),
+            Some(English)
+        );
+        assert_eq!(
+            spoken_locale("Send til Åse: Open the link", Some(Norwegian)),
+            Some(Norwegian)
+        );
+        assert_eq!(
+            spoken_locale("Could you show me my inbox?", None),
+            Some(English)
+        );
+        assert_eq!(
+            spoken_locale("Kan du åpne Teams?", Some(English)),
+            Some(Norwegian)
+        );
+        assert_eq!(spoken_locale("Will Smith", None), None);
+        assert_eq!(spoken_locale("Åse Lindvik", None), None);
+    }
+
+    #[test]
+    fn best_installed_skips_unusable_whisper_and_only_falls_back_for_english() {
+        assert!(
+            whisper_modes(None, true)
+                .unwrap()
+                .eq(["turbo-auto", "auto"])
+        );
+        assert!(whisper_modes(None, false).is_none());
+        assert!(allow_vosk(None, true));
+        assert!(!allow_vosk(None, false));
+    }
+
+    #[test]
+    fn explicit_speech_settings_never_switch_engines_or_languages() {
+        for mode in ["auto", "en", "no", "turbo-auto", "turbo-en", "turbo-no"] {
+            assert!(whisper_modes(Some(mode), true).unwrap().eq([mode]));
+            assert!(whisper_modes(Some(mode), false).is_none());
+            assert!(!allow_vosk(Some(mode), true));
+        }
+        assert!(whisper_modes(Some("fast"), true).is_none());
+        assert!(allow_vosk(Some("fast"), false));
+        assert!(whisper_modes(Some("unknown"), true).is_none());
+        assert!(!allow_vosk(Some("unknown"), true));
+    }
+
     #[test]
     fn rejects_noise_and_single_clicks() {
         let mut pcm = vec![0; FRAME * 8];
@@ -1076,8 +1236,28 @@ mod tests {
         let no = AtomicBool::new(false);
         let unexpected =
             |_| -> Result<(), &'static str> { panic!("cancelled input cannot report listening") };
-        assert_eq!(capture(&no, &yes, unexpected).unwrap_err(), STOPPED);
-        assert_eq!(capture(&yes, &no, unexpected).unwrap_err(), STOPPED);
+        assert_eq!(
+            capture(&no, &yes, &mut None, unexpected).unwrap_err(),
+            STOPPED
+        );
+        assert_eq!(
+            capture(&yes, &no, &mut None, unexpected).unwrap_err(),
+            STOPPED
+        );
+    }
+
+    #[test]
+    fn held_voice_commands_lose_bound_hints_after_any_target_change() {
+        let origin = Some((41, 72));
+        for changed in [None, Some((42, 72)), Some((41, 73))] {
+            let hints = Hints::default().bound(origin);
+            let mut scope = hints.scope;
+            continuous::observe(&mut scope, || origin);
+            assert_eq!(scope, origin);
+            continuous::observe(&mut scope, || changed);
+            continuous::observe(&mut scope, || panic!("already invalidated"));
+            assert!(hints.bound(scope).scope.is_none());
+        }
     }
 
     #[test]

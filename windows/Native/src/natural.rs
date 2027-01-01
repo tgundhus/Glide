@@ -27,6 +27,70 @@ pub fn thinking(text: &str) -> bool {
     ).is_match(text.trim())
 }
 
+// Stop and dictation boundaries must understand every supported command
+// lead-in, including punctuation inserted by the speech recognizer. Never
+// use this more permissive stripping to authorize an affirmative command.
+pub(crate) fn control_phrase(mut text: &str) -> &str {
+    let wake = re!(
+        r"^(?:(?:wait|vent|no|nei|actually|i mean|jeg mente)[ ,.:!…–—-]+)*(?:(?:hey|hei|hello)[ ,.:!…–—-]+)?glide[ ,.:!…–—-]+"
+    );
+    loop {
+        let next = [
+            courtesy(text),
+            crate::messages::courtesy(text),
+            wake.find(text).map_or(text, |m| &text[m.end()..]),
+        ]
+        .into_iter()
+        .min_by_key(|tail| tail.len())
+        .unwrap();
+        if next.is_empty() || next.len() >= text.len() {
+            return text;
+        }
+        text = next;
+    }
+}
+
+// A following utterance supplies literal text, even when it sounds like a
+// complete action or a short acknowledgement.
+pub(crate) fn dictation_intro(text: &str) -> bool {
+    let phrase = text
+        .trim()
+        .trim_end_matches([' ', '.', '!', '?', ',', '…', ':']);
+    dictation_verb(control_phrase(phrase)).is_some()
+}
+
+fn dictation_verb(phrase: &str) -> Option<&'static str> {
+    re!(
+        r"^(?:(write(?: down)?|type|dictate|paste)(?: (?:this|the following)(?: text| message| note)?)?|",
+        r"(?:skriv(?: ned)?|dikter|lim inn)(?: (?:dette|følgende|følgjande|denne (?:teksten|meldingen)|følgende (?:tekst|melding)))?)$"
+    ).captures(phrase).map(|m| if m.get(1).is_some() { "Type" } else { "Skriv" })
+}
+
+pub(crate) fn without_wake(text: &str) -> &str {
+    let wake = re!(r"^(?:(?:hey|hei|hello)[ ,.:!…–—-]+)?glide[ ,.:!…–—-]+");
+    wake.find(text).map_or(text, |m| &text[m.end()..])
+}
+
+// Only strip affirmative lead-ins here. A stop or correction that happens
+// to end with a dictation verb must not authorize writing into a field.
+pub(crate) fn split_dictation(intro: &str, body: &str) -> Option<String> {
+    let request = without_wake(intro.trim_end_matches([' ', ':']));
+    let verb = dictation_verb(courtesy(request))?;
+    // The note and list planners run before field insertion. Quoting is
+    // required even if the field parser would also accept the raw words.
+    let quoted = format!("{verb} «{body}»");
+    crate::navigation::Request::writes_literal(&quoted, body).then_some(quoted)
+}
+
+pub(crate) fn navigation_intro(text: &str) -> bool {
+    let phrase = text.trim_end_matches([' ', '.', '!', '?', ',', '…', ':']);
+    re!(
+        r"^(?:open|launch|start|go to|take me to|switch to|search for|look up|navigate to|",
+        r"åpne|gå til|søk etter|bytt til)$"
+    )
+    .is_match(courtesy(phrase))
+}
+
 // Used only while listening for another fragment. A short complete command,
 // an answer to a pending prompt and a finished quotation must never be joined.
 pub fn incomplete(text: &str) -> bool {
@@ -41,14 +105,16 @@ pub fn incomplete(text: &str) -> bool {
     {
         return false;
     }
+    if dictation_intro(phrase) || navigation_intro(phrase) {
+        return true;
+    }
     let stripped = courtesy(phrase);
     let phrase = if stripped.is_empty() {
         phrase
     } else {
         stripped
     };
-    if re!(r"^(?:open|launch|start|go to|take me to|switch to|search for|look up|navigate to|",
-        r"åpne|gå til|søk etter|bytt til|skriv|write|type|paste|lim inn|i want to|i['’]d like to|jeg vil|jeg ønsker å)$",
+    if re!(r"^(?:i want to|i['’]d like to|jeg vil|jeg ønsker å)$",
         r"|(?:^| )(?:take a note|a note|note to self|et notat|notat til meg selv|list with|liste med|",
         r"what is|how much is|hva er|(?:and|then) (?:open|write|type)|(?:og|så) (?:åpne|skriv))$"
     ).is_match(phrase){return true;}
@@ -212,6 +278,11 @@ fn calendar(text: &str) -> Option<String> {
 }
 
 fn alias(phrase: &str) -> Option<String> {
+    // A misheard search field would otherwise be treated as an app name.
+    // Keep the correction within a complete focus request.
+    if re!(r"^(?:sett fokus på|fokuser(?: på)?) søkefølget$").is_match(phrase) {
+        return Some("Sett fokus på søkefeltet".into());
+    }
     if let Some(view) = calendar(phrase) {
         return Some(view);
     }
@@ -228,7 +299,9 @@ fn alias(phrase: &str) -> Option<String> {
         r"(?: what(?:['’]s| is) (?:going on|happening|new|up))?(?: at| on| over at)?|hop over to|se på|sjekk ut|ta meg til) ",
         r"([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24})$"
     ).captures(phrase) {
-        return Some(format!("Open {}",&m[1]));
+        // Keep explicit web intent even if the Start catalog has a
+        // same-named product (for example, “Visit paint.net”).
+        return Some(format!("Visit {}",&m[1]));
     }
     if let Some(m)=re!(
         r"^(?:get back to|take me back to|back to|bring forward|hent frem|ta fram|tilbake til) (.+)$|",
@@ -329,6 +402,21 @@ mod tests {
     use crate::plan::{Step, parse};
 
     #[test]
+    fn a_misheard_search_field_is_never_an_app_or_a_message_edit() {
+        let phrase = normalize("Sett fokus på søkefølget.");
+        assert!(parse(&phrase).is_none());
+        assert!(crate::navigation::parse(&phrase).is_some());
+        for text in [
+            "Ikke sett fokus på søkefølget.",
+            "Skriv til Ada: Sett fokus på søkefølget.",
+            "Sett fokus på søkefølget og slett.",
+            "Åpne søkefølget",
+        ] {
+            assert_eq!(normalize(text), text);
+        }
+    }
+
+    #[test]
     fn asides_and_mid_sentence_pauses_are_distinct() {
         for phrase in [
             "Hmm, let me think.",
@@ -395,6 +483,33 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_request_never_becomes_an_installed_app_during_normalization() {
+        use crate::workflow::{Action, compile};
+        let apps = crate::catalog::synthetic_apps(&["Paint.NET"]);
+        let prefs = crate::Prefs::from_settings(None);
+        for request in [
+            "Visit paint.net",
+            "Please browse Paint.NET.",
+            "Besøk paint.net",
+            "Åpne paint punktum net i nettleseren",
+            "Open https://paint.net",
+        ] {
+            assert!(
+                matches!(compile(&normalize(request), &apps, &prefs).as_deref(),
+                    Some([Action::Site(url)]) if url == "https://paint.net/"),
+                "{request}"
+            );
+        }
+        for request in ["Open paint.net", "Hent opp paint punktum net"] {
+            assert!(
+                matches!(compile(&normalize(request), &apps, &prefs).as_deref(),
+                    Some([Action::App(app, None)]) if app.name == "Paint.NET"),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
     fn natural_aliases_keep_routing_local() {
         for (spoken, canonical) in [
             ("And find my calendar.", "find my calendar"),
@@ -406,7 +521,7 @@ mod tests {
             ("Jeg vil lese nyheter, åpne vg.no.", "åpne vg.no"),
             (
                 "Let's see what's going on at github.com.",
-                "Open github.com",
+                "Visit github.com",
             ),
             (
                 "Show me what's on my schedule for tomorrow.",

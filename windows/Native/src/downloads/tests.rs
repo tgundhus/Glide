@@ -6,6 +6,47 @@ const ABC: &str = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F2001
 const FILES: &[Pin] = &[("tokenizer/sample.json", 3, ABC)];
 
 #[test]
+fn corrupt_runtime_files_cannot_offer_a_download_or_claim_readiness() {
+    let root = fixture();
+    let library = root.join(r"runtimes\win-x64");
+    fs::create_dir_all(&library).unwrap();
+    for (base, files) in [(&root, voice::VOSK_DLLS), (&library, voice::WHISPER_DLLS)] {
+        for (name, _) in files {
+            fs::write(base.join(name), b"truncated").unwrap();
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    // First remove the ONNX runtime from consideration, then offer a file
+    // with the correct length but the wrong contents.
+    for populated in [false, true] {
+        if populated {
+            File::create(root.join("onnxruntime.dll"))
+                .unwrap()
+                .set_len(16_462_648)
+                .unwrap();
+        }
+        let results = audit::scan(&root, &cancel, |_, status| {
+            assert_eq!(status, audit::Status::BrokenRuntime);
+        })
+        .unwrap();
+        assert_eq!(results.len(), packs().len());
+        for &pack in packs() {
+            assert!(results.contains(&(pack, audit::Status::BrokenRuntime)));
+        }
+    }
+    assert_eq!(
+        install(Pack::English, &root, &cancel, |_, _| panic!()).unwrap_err(),
+        RUNTIME_REPAIR
+    );
+    cancel.store(true, Ordering::Release);
+    assert_eq!(
+        install(Pack::Meeting, &root, &cancel, |_, _| panic!()).unwrap_err(),
+        CANCELLED
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn bilingual_install_never_replaces_a_damaged_existing_model_without_repair() {
     let cancel = AtomicBool::new(false);
     let dir = fixture();
@@ -17,7 +58,7 @@ fn bilingual_install_never_replaces_a_damaged_existing_model_without_repair() {
         path,
         read_only: None,
     };
-    let error = job(&cancel, &mut |_| {})
+    let error = job(&cancel, &mut |_, _| {})
         .install_checkpoint(Pack::English, &dir, location, false)
         .unwrap_err();
     assert!(error.contains("repair"));
@@ -25,7 +66,7 @@ fn bilingual_install_never_replaces_a_damaged_existing_model_without_repair() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn fixture() -> PathBuf {
+pub(super) fn fixture() -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
@@ -51,7 +92,7 @@ fn archive_file(stage: &stage::Stage, entries: &[(&str, &[u8])]) -> File {
     file
 }
 
-fn job<'a>(cancel: &'a AtomicBool, progress: &'a mut dyn FnMut(String)) -> Job<'a> {
+fn job<'a>(cancel: &'a AtomicBool, progress: &'a mut dyn FnMut(String, Option<u8>)) -> Job<'a> {
     Job {
         cancel,
         progress,
@@ -66,7 +107,7 @@ fn installs_only_the_pinned_offline_checkpoint() {
     let stage = stage::Stage::new(&path, 3).unwrap();
     let archive = archive_file(&stage, &[("tokenizer/sample.json", b"abc")]);
     let cancel = AtomicBool::new(false);
-    archive::checkpoint(&mut job(&cancel, &mut |_| {}), archive, &stage, FILES).unwrap();
+    archive::checkpoint(&mut job(&cancel, &mut |_, _| {}), archive, &stage, FILES).unwrap();
     assert!(!path.exists());
     stage.publish(false).unwrap();
     assert_eq!(
@@ -91,7 +132,7 @@ fn rejects_changed_unpinned_and_oversized_files_before_publication() {
         let stage = stage::Stage::new(&path, 3).unwrap();
         let archive = archive_file(&stage, files);
         assert!(
-            archive::checkpoint(&mut job(&cancel, &mut |_| {}), archive, &stage, FILES).is_err()
+            archive::checkpoint(&mut job(&cancel, &mut |_, _| {}), archive, &stage, FILES).is_err()
         );
         assert!(!path.exists());
     }
@@ -107,7 +148,7 @@ fn cancellation_discards_staging_and_preserves_existing_model() {
     fs::write(&path, b"previous").unwrap();
     let archive = archive_file(&stage, &[("tokenizer/sample.json", b"abc")]);
     let cancel = AtomicBool::new(false);
-    let mut progress = |_: String| cancel.store(true, Ordering::Release);
+    let mut progress = |_: String, _| cancel.store(true, Ordering::Release);
     assert_eq!(
         archive::checkpoint(&mut job(&cancel, &mut progress), archive, &stage, FILES).unwrap_err(),
         CANCELLED
@@ -139,7 +180,7 @@ fn verified_file_replacement_is_atomic_and_handles_are_released() {
     let stage = stage::Stage::new(&file, 3).unwrap();
     fs::write(&file, b"before").unwrap();
     let cancel = AtomicBool::new(false);
-    let mut quiet = |_: String| {};
+    let mut quiet = |_: String, _| {};
     let mut job = job(&cancel, &mut quiet);
     job.copy(
         &b"abc"[..],
@@ -202,4 +243,60 @@ fn manifests_are_bounded_and_release_pins_match_the_engines() {
         Some("Glide local reply voices")
     );
     assert!(!assets::NOTICE.ends_with('\n') && !assets::ATTRIBUTION.ends_with('\n'));
+}
+
+/// Optional real-archive smoke check. Both output folders are unique to this
+/// test. Never install into, replace or delete any of the user's own models.
+#[test]
+fn fresh_guided_setup_matches_and_extracts_both_supplied_checkpoints() {
+    let Some(dir) = std::env::var_os("GLIDE_TEST_SETUP_BUNDLE_DIR") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let missing = packs()
+        .iter()
+        .map(|&p| (p, audit::Status::Missing))
+        .collect::<Vec<_>>();
+    let plan = recommend::plan(dir, "turbo-no", &missing);
+    assert_eq!(plan.unavailable, None);
+    assert_eq!(
+        plan.packs,
+        [Pack::Multilingual, Pack::WhisperTurbo, Pack::ReplyVoices]
+    );
+    assert_eq!(
+        plan.network_bytes,
+        voice::TURBO.1 + REPLY.iter().map(|asset| asset.size).sum::<u64>()
+    );
+    let root = fixture();
+    let mut extracted = 0;
+    for pack in [Pack::English, Pack::Multilingual] {
+        let (relative, _, files, _) = checkpoint(pack);
+        let path = root.join(relative);
+        let mut progress = Vec::new();
+        let stop = AtomicBool::new(false);
+        let mut report = |_: String, pct: Option<u8>| progress.extend(pct);
+        Job {
+            cancel: &stop,
+            progress: &mut report,
+            deadline: Instant::now() + Duration::from_secs(120),
+        }
+        .install_checkpoint(
+            pack,
+            dir,
+            Location {
+                path: path.clone(),
+                read_only: None,
+            },
+            true,
+        )
+        .unwrap();
+        assert!(progress.is_sorted());
+        assert_eq!(progress.last(), Some(&100));
+        for &(name, _, _) in files {
+            extracted += fs::metadata(path.join(name)).unwrap().len();
+        }
+    }
+    assert_eq!(plan.local_bytes, extracted);
+    eprintln!("Guided setup verified {extracted} bytes from the two offline archives.");
+    fs::remove_dir_all(root).unwrap();
 }

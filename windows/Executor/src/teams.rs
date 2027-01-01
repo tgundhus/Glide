@@ -21,6 +21,7 @@ pub(crate) struct Message {
     window: isize,
     pid: u32,
     recipient: String,
+    row: String,
     editor: String,
     scope: String,
     body: String,
@@ -42,10 +43,11 @@ pub(crate) fn person(recipient: &str) -> bool {
             .any(|p| p.eq_ignore_ascii_case("and") || p.eq_ignore_ascii_case("og"))
 }
 
+fn valid_scope(scope: &str) -> bool {
+    scope.len() == 64 && scope.bytes().all(|b| matches!(b,b'0'..=b'9'|b'A'..=b'F'))
+}
 fn identity(recipient: &str, scope: &str) -> bool {
-    person(recipient)
-        && scope.len() == 64
-        && scope.bytes().all(|b| matches!(b,b'0'..=b'9'|b'A'..=b'F'))
+    person(recipient) && valid_scope(scope)
 }
 
 pub(crate) fn plain_body(body: &str) -> bool {
@@ -64,6 +66,7 @@ impl Message {
                 .unwrap()
         });
         if !identity(&self.recipient, &self.scope)
+            || !row_id(&self.row)
             || !self.editor.is_ascii()
             || !ID.is_match(&self.editor)
             || self.body.is_empty() != check_only
@@ -79,11 +82,29 @@ impl Message {
         hash.update(self.window.to_le_bytes());
         hash.update(self.pid.to_le_bytes());
         hash.update(renderer.to_le_bytes());
-        for field in [&self.recipient[..], &self.editor, &self.body, title] {
+        for field in [
+            &self.recipient[..],
+            &self.row,
+            &self.editor,
+            &self.body,
+            title,
+        ] {
             hash.update(field.len().to_le_bytes());
             hash.update(field);
         }
         hash.finalize().into()
+    }
+
+    fn bound_row(&self, key: &str, label: &str, offscreen: bool, found: bool) -> ComResult<bool> {
+        if !row_candidate(&self.recipient, label, found)? {
+            return Ok(false);
+        }
+        // A second match outside the viewport is still ambiguous. A single
+        // match must be the same visible row that the shell resolved.
+        if offscreen || key != self.row {
+            return Err(E_FAIL.into());
+        }
+        Ok(true)
     }
 }
 
@@ -94,6 +115,7 @@ fn valid_title(title: &str, recipient: &str) -> bool {
 }
 
 mod status;
+mod view;
 use status::presence;
 
 // UIA's substring filter also finds groups and people with longer names.
@@ -226,21 +248,23 @@ fn inspect(
             &message.recipient.as_str().into(),
             PropertyConditionFlags_MatchSubstring,
         )?;
-        let contacts = client.CreateOrCondition(
-            &role(UIA_TreeItemControlTypeId)?,
-            &role(UIA_ListItemControlTypeId)?,
-        )?;
+        let sidebar = client.CreateAndCondition(&role(UIA_TreeItemControlTypeId)?, &named)?;
         let controls = client.CreateOrConditionFromNativeArray(&[
-            Some(client.CreateAndCondition(&contacts, &named)?),
+            Some(client.CreateAndCondition(&role(UIA_ListItemControlTypeId)?, &named)?),
             Some(id(TAB)?),
             Some(id(&message.editor)?),
             Some(client.CreateAndCondition(&role(UIA_ButtonControlTypeId)?, &name("Send")?)?),
         ])?;
-        let visible = client.CreateAndConditionFromNativeArray(&[
-            Some(controls),
-            Some(client.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?),
-            Some(client.CreatePropertyCondition(UIA_IsPasswordPropertyId, &false.into())?),
-        ])?;
+        // Include offscreen sidebar matches in the same cached query. Only
+        // the visible editor, tab, header and button may be acted on.
+        let visible = client.CreateAndCondition(
+            &controls,
+            &client.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?,
+        )?;
+        let filter = client.CreateAndCondition(
+            &client.CreateOrCondition(&visible, &sidebar)?,
+            &client.CreatePropertyCondition(UIA_IsPasswordPropertyId, &false.into())?,
+        )?;
         let cache = client.CreateCacheRequest()?;
         for property in [
             UIA_ControlTypePropertyId,
@@ -248,11 +272,12 @@ fn inspect(
             UIA_NamePropertyId,
             UIA_ProcessIdPropertyId,
             UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
             UIA_ClassNamePropertyId,
         ] {
             cache.AddProperty(property)?;
         }
-        let items = root.FindAllBuildCache(TreeScope_Descendants, &visible, &cache)?;
+        let items = root.FindAllBuildCache(TreeScope_Descendants, &filter, &cache)?;
         let count = items.Length()?;
         if !(4..=64).contains(&count) {
             return Err(E_FAIL.into());
@@ -289,11 +314,13 @@ fn inspect(
                 }
                 kind if kind == UIA_TreeItemControlTypeId
                     && key.starts_with("menur")
-                    && row_candidate(&message.recipient, &label, row.is_some())? =>
+                    && message.bound_row(
+                        &key,
+                        &label,
+                        item.CachedIsOffscreen()?.as_bool(),
+                        row.is_some(),
+                    )? =>
                 {
-                    if !row_id(&key) {
-                        return Err(E_FAIL.into());
-                    }
                     row = Some(label);
                 }
                 kind if kind == UIA_TabItemControlTypeId && key == TAB => {
@@ -351,6 +378,7 @@ fn inspect(
                     editor.CurrentBoundingRectangle()?,
                     send.as_ref().ok_or(E_FAIL)?.CurrentBoundingRectangle()?,
                 )
+            || root.CurrentName()? != title.as_str()
         {
             return Err(E_FAIL.into());
         }
@@ -416,6 +444,7 @@ fn bind(target: &Target, message: &Message, sending: bool) -> Result<Bound, Fail
 pub(crate) fn check(
     target: Target,
     recipient: String,
+    row: String,
     editor: String,
     scope: String,
 ) -> Result<(), Failure> {
@@ -423,6 +452,7 @@ pub(crate) fn check(
         window: target.window,
         pid: target.pid,
         recipient,
+        row,
         editor,
         scope,
         body: String::new(),
@@ -462,12 +492,104 @@ fn row_id(key: &str) -> bool {
     })
 }
 
+fn navigation_scope<'a>(title: &'a str, scope: &str) -> ComResult<Option<&'a str>> {
+    let (_, _, chat) = view::parse(title).ok_or(E_FAIL)?;
+    if format!("{:X}", Sha256::digest(title.as_bytes())) != scope {
+        return Err(E_FAIL.into());
+    }
+    Ok(chat)
+}
+
+fn chat_tab(
+    client: &IUIAutomation2,
+    target: &Target,
+    scope: &str,
+) -> ComResult<(u32, IUIAutomationElement)> {
+    // SAFETY: Resolve only the fixed Teams tab on the checked, account-bound
+    // shell. A meeting, unknown view or already selected Chat cannot qualify.
+    unsafe {
+        let root = client.ElementFromHandle(target.hwnd())?;
+        let title = root.CurrentName()?.to_string();
+        if root.CurrentProcessId()? as u32 != target.pid
+            || root.CurrentNativeWindowHandle()? != target.hwnd()
+            || navigation_scope(&title, scope)?.is_some()
+        {
+            return Err(E_FAIL.into());
+        }
+        let items = root.FindAll(
+            TreeScope_Descendants,
+            &client.CreatePropertyCondition(UIA_AutomationIdPropertyId, &TAB.into())?,
+        )?;
+        if items.Length()? != 1 {
+            return Err(E_FAIL.into());
+        }
+        let tab = items.GetElement(0)?;
+        let pid = tab.CurrentProcessId()?;
+        if pid <= 0
+            || pid as u32 == target.pid
+            || tab.CurrentControlType()? != UIA_TabItemControlTypeId
+            || tab.CurrentAutomationId()? != TAB
+            || !tab.CurrentIsEnabled()?.as_bool()
+            || !tab.CurrentIsControlElement()?.as_bool()
+            || tab.CurrentIsPassword()?.as_bool()
+            || tab.CurrentIsOffscreen()?.as_bool()
+            || tab
+                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )?
+                .CurrentIsSelected()?
+                .as_bool()
+            || root.CurrentName()? != title.as_str()
+        {
+            return Err(E_FAIL.into());
+        }
+        Ok((pid as u32, tab))
+    }
+}
+
+pub(crate) fn open_chat_tab(target: Target, scope: &str) -> Result<(), Failure> {
+    if !valid_scope(scope) {
+        return Err(Failure::Denied);
+    }
+    let _host = host_process(&target)?;
+    let client = button::automation_client().map_err(|_| Failure::Failed)?;
+    let resolve = || chat_tab(&client, &target, scope).map_err(|_| Failure::Changed);
+    let (pid, initial) = resolve()?;
+    let _renderer = activate::webview_process(pid)?;
+    target.check()?;
+    let (current_pid, current) = resolve()?;
+    // SAFETY: Only select the twice-verified tab. No keyboard or click fallback.
+    unsafe {
+        if pid != current_pid
+            || !client
+                .CompareElements(&initial, &current)
+                .map_err(|_| Failure::Changed)?
+                .as_bool()
+        {
+            return Err(Failure::Changed);
+        }
+        let pattern = current
+            .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            .map_err(|_| Failure::Changed)?;
+        target.check()?;
+        pattern.Select().map_err(|_| Failure::TeamsUnverified)?;
+    }
+    target.check().map_err(|_| Failure::TeamsUnverified)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowAction {
+    Reveal,
+    Select,
+}
+
 fn sidebar_rows(
     client: &IUIAutomation2,
     root: &IUIAutomationElement,
     recipient: &str,
 ) -> ComResult<(IUIAutomationElementArray, i32)> {
-    // SAFETY: Query only visible non-password rows and the tab, caching both properties.
+    // SAFETY: Include offscreen rows in duplicate detection. chat_row verifies
+    // visibility independently for the tab and intended operation.
     unsafe {
         let role = client.CreatePropertyCondition(
             UIA_ControlTypePropertyId,
@@ -488,7 +610,6 @@ fn sidebar_rows(
                     &client.CreateAndCondition(&role, &label)?,
                     &client.CreatePropertyCondition(UIA_AutomationIdPropertyId, &TAB.into())?,
                 )?),
-                Some(client.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?),
                 Some(client.CreatePropertyCondition(UIA_IsPasswordPropertyId, &false.into())?),
             ])?,
             &cache,
@@ -507,19 +628,17 @@ fn chat_row(
     recipient: &str,
     row: &str,
     scope: &str,
+    action: RowAction,
 ) -> ComResult<(u32, IUIAutomationElement, String)> {
     // SAFETY: Look up a unique live tree item within the checked Teams HWND,
     // never by screen coordinates or by a name found inside the conversation.
     unsafe {
         let root = client.ElementFromHandle(target.hwnd())?;
         let title = root.CurrentName()?.to_string();
-        let current = title.split(" | ").nth(1).ok_or(E_FAIL)?;
+        let current = navigation_scope(&title, scope)?.ok_or(E_FAIL)?;
         if root.CurrentProcessId()? as u32 != target.pid
             || root.CurrentNativeWindowHandle()? != target.hwnd()
-            || !valid_title(&title, current)
-            || current.is_empty()
-            || current == recipient
-            || format!("{:X}", Sha256::digest(title.as_bytes())) != scope
+            || action == RowAction::Select && current == recipient
         {
             return Err(E_FAIL.into());
         }
@@ -547,6 +666,7 @@ fn chat_row(
         if pid <= 0
             || pid as u32 == target.pid
             || tab.CurrentProcessId()? != pid
+            || tab.CurrentIsOffscreen()?.as_bool()
             || tab.CurrentAutomationId()? != TAB
             || tab.CurrentControlType()? != UIA_TabItemControlTypeId
             || !tab.CurrentIsEnabled()?.as_bool()
@@ -558,6 +678,7 @@ fn chat_row(
                 .as_bool()
             || item.CurrentControlType()? != UIA_TreeItemControlTypeId
             || item.CurrentAutomationId()? != row
+            || item.CurrentIsOffscreen()?.as_bool() != (action == RowAction::Reveal)
             || !item.CurrentIsEnabled()?.as_bool()
             || !item.CurrentIsControlElement()?.as_bool()
             || !row_candidate(recipient, &name, false)?
@@ -568,7 +689,9 @@ fn chat_row(
         let walker = client.ControlViewWalker()?;
         let mut parent = walker.GetParentElement(&item)?;
         for _ in 0..6 {
-            if parent.CurrentProcessId()? != pid || parent.CurrentIsOffscreen()?.as_bool() {
+            if parent.CurrentProcessId()? != pid
+                || (action == RowAction::Select && parent.CurrentIsOffscreen()?.as_bool())
+            {
                 return Err(E_FAIL.into());
             }
             let kind = parent.CurrentControlType()?;
@@ -580,6 +703,9 @@ fn chat_row(
                         .split_whitespace()
                         .any(|class| class == "fui-Tree")
             {
+                if parent.CurrentIsOffscreen()?.as_bool() || root.CurrentName()? != title.as_str() {
+                    return Err(E_FAIL.into());
+                }
                 return Ok((pid as u32, item, name));
             }
             parent = walker.GetParentElement(&parent)?;
@@ -607,11 +733,12 @@ fn legacy_supported(
     }
 }
 
-pub(crate) fn select(
+pub(crate) fn row_action(
     target: Target,
     recipient: &str,
     row: &str,
     scope: &str,
+    action: RowAction,
 ) -> Result<(), Failure> {
     if !identity(recipient, scope) || !row_id(row) {
         return Err(Failure::Denied);
@@ -619,7 +746,7 @@ pub(crate) fn select(
     let _host = host_process(&target)?;
     let client = button::automation_client().map_err(|_| Failure::Failed)?;
     let resolve =
-        || chat_row(&client, &target, recipient, row, scope).map_err(|_| Failure::Changed);
+        || chat_row(&client, &target, recipient, row, scope, action).map_err(|_| Failure::Changed);
     let (pid, initial, label) = resolve()?;
     let _renderer = activate::webview_process(pid)?;
     target.check()?;
@@ -636,7 +763,15 @@ pub(crate) fn select(
         {
             return Err(Failure::Changed);
         }
-        if let Ok(pattern) = current
+        if action == RowAction::Reveal {
+            let scroll = current
+                .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+                .map_err(|_| Failure::Changed)?;
+            target.check()?;
+            scroll
+                .ScrollIntoView()
+                .map_err(|_| Failure::TeamsUnverified)?;
+        } else if let Ok(pattern) = current
             .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         {
             if pattern
@@ -777,6 +912,23 @@ mod tests {
     const TITLE: &str = "Chat | Alex Morgan | Org | Account | Microsoft Teams";
 
     #[test]
+    fn chat_navigation_scope_rejects_stale_or_unknown_views() {
+        let title = "Kalender | Org | work | Microsoft Teams";
+        let scope = format!("{:X}", Sha256::digest(title.as_bytes()));
+        assert_eq!(navigation_scope(title, &scope).unwrap(), None);
+        assert!(navigation_scope(&title.replace("work", "personal"), &scope).is_err());
+        assert!(navigation_scope(TITLE, &scope).is_err());
+        let other = "Meeting | Org | work | Microsoft Teams";
+        let other_scope = format!("{:X}", Sha256::digest(other.as_bytes()));
+        assert!(navigation_scope(other, &other_scope).is_err());
+        let chat_scope = format!("{:X}", Sha256::digest(TITLE.as_bytes()));
+        assert_eq!(
+            navigation_scope(TITLE, &chat_scope).unwrap(),
+            Some("Alex Morgan")
+        );
+    }
+
+    #[test]
     #[ignore = "Read-only Teams host and chat tab check. Requires GLIDE_TEST_TEAMS_HWND."]
     fn live_host_without_actions() {
         crate::probe_window("GLIDE_TEST_TEAMS_HWND", |target| {
@@ -891,7 +1043,8 @@ mod tests {
                 if valid_title(&title, &name) {
                     return Ok(());
                 }
-                let (pid, item, label) = chat_row(&client, &target, &name, &id, &scope)?;
+                let (pid, item, label) =
+                    chat_row(&client, &target, &name, &id, &scope, RowAction::Select)?;
                 let _renderer = activate::webview_process(pid).map_err(|_| E_FAIL)?;
                 let selection = item
                     .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
@@ -943,10 +1096,28 @@ mod tests {
             window: 1,
             pid: 2,
             recipient: "Alex Morgan".into(),
+            row: "menur7i".into(),
             editor: "new-message-11111111-2222-3333-4444-555555555555".into(),
             scope: format!("{:X}", Sha256::digest(TITLE.as_bytes())),
             body: "kommer du inn?".into(),
         }
+    }
+
+    #[test]
+    fn final_inspection_rejects_offscreen_duplicates_and_replaced_rows() {
+        let m = message();
+        let label = "Chat Alex Morgan Away Draft";
+        assert!(m.bound_row("menur7i", label, false, false).unwrap());
+        for found in [false, true] {
+            assert!(m.bound_row("menur7j", label, true, found).is_err());
+            assert!(m.bound_row("menur7j", label, false, found).is_err());
+            assert!(m.bound_row("menur7i", label, true, found).is_err());
+            assert!(
+                !m.bound_row("menur7j", "Chat Alex Morgan Smith Busy", true, found)
+                    .unwrap()
+            );
+        }
+        assert!(m.bound_row("menur7i", label, false, true).is_err());
     }
 
     #[test]
@@ -1054,6 +1225,9 @@ mod tests {
             assert_eq!(item.validate(false), Err(Failure::Denied));
         }
         let mut item = message();
+        item.row = "menur".into();
+        assert_eq!(item.validate(false), Err(Failure::Denied));
+        let mut item = message();
         item.editor.push('0');
         assert_eq!(item.validate(false), Err(Failure::Denied));
         let mut item = message();
@@ -1131,6 +1305,10 @@ mod tests {
             },
             Message {
                 body: "Another message".into(),
+                ..message()
+            },
+            Message {
+                row: "menur7j".into(),
                 ..message()
             },
             Message {
