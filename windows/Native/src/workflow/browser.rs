@@ -88,38 +88,51 @@ impl Snapshot {
         })
     }
 
-    fn confirms(&self, effect: Effect, after: &Self) -> bool {
-        if self.document.is_none() || after.document.is_none() {
-            return false;
-        }
+    fn target_tab(&self, effect: Effect, after: &Self) -> bool {
         let count = self.tabs.len();
-        let changed_page = self.document != after.document;
-        let same_tab = self.selected == after.selected;
         match effect {
             // Browsers can insert a tab next to its opener or at the end.
             Effect::NewTab => {
-                changed_page
-                    && after.tabs.len() == count + 1
+                after.tabs.len() == count + 1
                     && !self.tabs.contains(&after.tabs[after.selected])
                     && self.tabs[..after.selected] == after.tabs[..after.selected]
                     && self.tabs[after.selected..] == after.tabs[after.selected + 1..]
             }
             _ if self.tabs != after.tabs => false,
-            Effect::Next => {
-                changed_page && count > 1 && after.selected == (self.selected + 1) % count
-            }
-            Effect::Previous => {
-                changed_page && count > 1 && after.selected == (self.selected + count - 1) % count
-            }
-            Effect::Document => same_tab && changed_page,
+            Effect::Next => count > 1 && after.selected == (self.selected + 1) % count,
+            Effect::Previous => count > 1 && after.selected == (self.selected + count - 1) % count,
+            _ => self.selected == after.selected,
+        }
+    }
+
+    fn confirms(&self, effect: Effect, after: &Self) -> bool {
+        if self.document.is_none() || after.document.is_none() || !self.target_tab(effect, after) {
+            return false;
+        }
+        match effect {
             Effect::Scroll(increase) | Effect::Zoom(increase) => {
-                same_tab
-                    && !changed_page
+                self.document == after.document
                     && self
                         .metric
                         .zip(after.metric)
                         .is_some_and(|(old, new)| if increase { new > old } else { new < old })
             }
+            _ => self.document != after.document,
+        }
+    }
+
+    fn contradicts(&self, effect: Effect, after: &Self, confirmed: Option<&Self>) -> bool {
+        if confirmed.is_some_and(|first| first.active_tab() != after.active_tab()) {
+            return true;
+        }
+        // Tab selection and the displayed document can update independently.
+        // Only the source and the intended destination can explain that lag.
+        if self.active_tab() != after.active_tab() && !self.target_tab(effect, after) {
+            return true;
+        }
+        match effect {
+            Effect::Scroll(_) | Effect::Zoom(_) => self.document != after.document,
+            _ => confirmed.is_some() && self.document == after.document,
         }
     }
 }
@@ -357,9 +370,18 @@ fn verified(
     if matches!(effect, Effect::Next | Effect::Previous) && before.tabs.len() < 2 {
         return Err("I couldn’t verify another tab. No shortcut was sent.".into());
     }
+    if let Effect::Scroll(down) = effect
+        && before.metric == Some(if down { 100.0 } else { 0.0 })
+    {
+        let edge = if down { "bottom" } else { "top" };
+        return Err(format!(
+            "Already at the {edge} of the page. No shortcut was sent."
+        ));
+    }
     send()?;
     let deadline = Instant::now() + Duration::from_millis(1800);
-    let mut previous = None;
+    let mut confirmed: Option<Snapshot> = None;
+    let mut consecutive = false;
     loop {
         cancelled(stop)?;
         let remaining = deadline
@@ -373,24 +395,35 @@ fn verified(
         if Instant::now() >= deadline {
             return Err(AFTER.into());
         }
-        // Tab selection and the displayed document can update independently.
-        // Require the same completed transition twice before handing off.
-        if let Some(after) = current.as_ref() {
-            if before.confirms(effect, after) {
-                if previous.as_ref() == Some(after) {
-                    return after.page().ok_or_else(|| AFTER.into());
-                }
-            } else if before.tabs[before.selected] != after.tabs[after.selected]
-                && before.document != after.document
-            {
-                // A different destination is evidence to stop, even if the
-                // user subsequently navigates to the expected tab by hand.
+        // Missing observations interrupt the pair, but cannot erase evidence
+        // that the shortcut already reached its destination.
+        let adjacent = consecutive;
+        consecutive = false;
+        if let Some(after) = current {
+            if before.contradicts(effect, &after, confirmed.as_ref()) {
                 return Err(AFTER.into());
             }
+            if before.confirms(effect, &after) {
+                if adjacent && confirmed.as_ref() == Some(&after) {
+                    return after.page().ok_or_else(|| AFTER.into());
+                }
+                confirmed = Some(after);
+                consecutive = true;
+            }
         }
-        previous = current;
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+pub(super) fn requires_proof(next: Option<&Action>) -> bool {
+    matches!(
+        next,
+        Some(Action::Browser(_) | Action::Click(_) | Action::Point(_) | Action::Note(_))
+    )
+}
+
+pub(super) fn verifiable(key: &str) -> bool {
+    Effect::for_key(key).is_some()
 }
 
 pub(super) fn run(
@@ -402,10 +435,7 @@ pub(super) fn run(
     send: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<Page>, String> {
     cancelled(stop)?;
-    if !matches!(
-        next,
-        Some(Action::Browser(_) | Action::Click(_) | Action::Point(_) | Action::Note(_))
-    ) {
+    if !requires_proof(next) {
         recheck(expected, target, stop)?;
         send()?;
         return Ok(None);
@@ -533,7 +563,10 @@ mod tests {
     fn only_observations_repeat_until_the_destination_is_stable() {
         let mut observations = [
             Some(snapshot("abc", 0, "one")),
+            Some(snapshot("abc", 0, "one")),
             Some(snapshot("abc", 1, "one")),
+            None,
+            Some(snapshot("abc", 1, "two")),
             None,
             Some(snapshot("abc", 1, "two")),
             Some(snapshot("abc", 1, "two")),
@@ -553,6 +586,113 @@ mod tests {
         .unwrap();
         assert_eq!(sends, 1);
         assert_eq!(observations.len(), 0);
+    }
+
+    fn stops_before_recovery<const N: usize>(effect: Effect, observations: [Option<Snapshot>; N]) {
+        let mut observations = observations.into_iter();
+        let mut sends = 0;
+        let result = verified(
+            None,
+            effect,
+            &AtomicBool::new(false),
+            |_| Ok(observations.next().unwrap()),
+            || {
+                sends += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err(), AFTER);
+        assert_eq!(sends, 1);
+        assert_eq!(observations.len(), 2);
+    }
+
+    #[test]
+    fn an_unexpected_tab_stops_handoff_even_with_the_old_document() {
+        stops_before_recovery(
+            Effect::Next,
+            [
+                Some(snapshot("abc", 0, "one")),
+                Some(snapshot("abc", 2, "one")),
+                Some(snapshot("abc", 1, "two")),
+                Some(snapshot("abc", 1, "two")),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_return_to_the_source_stops_handoff_even_after_a_missing_observation() {
+        for (effect, selected) in [(Effect::Next, 1), (Effect::Document, 0)] {
+            stops_before_recovery(
+                effect,
+                [
+                    Some(snapshot("abc", 0, "one")),
+                    Some(snapshot("abc", selected, "two")),
+                    None,
+                    Some(snapshot("abc", 0, "one")),
+                    Some(snapshot("abc", selected, "two")),
+                    Some(snapshot("abc", selected, "two")),
+                ],
+            );
+        }
+    }
+
+    fn measured(page: &str, metric: f64) -> Snapshot {
+        Snapshot {
+            metric: Some(metric),
+            ..snapshot("abc", 0, page)
+        }
+    }
+
+    #[test]
+    fn a_page_change_during_zoom_or_scroll_stops_handoff() {
+        for effect in [Effect::Scroll(true), Effect::Zoom(true)] {
+            stops_before_recovery(
+                effect,
+                [
+                    Some(measured("one", 10.)),
+                    Some(measured("other", 20.)),
+                    Some(measured("one", 20.)),
+                    Some(measured("one", 20.)),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn scrolling_past_a_page_edge_skips_input_and_polling() {
+        for (down, edge, name) in [(true, 100., "bottom"), (false, 0., "top")] {
+            let mut reads = 0;
+            let mut sends = 0;
+            let result = verified(
+                None,
+                Effect::Scroll(down),
+                &AtomicBool::new(false),
+                |_| {
+                    reads += 1;
+                    Ok(Some(measured("one", edge)))
+                },
+                || {
+                    sends += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!((reads, sends), (1, 0));
+            assert!(result.unwrap_err().contains(name));
+            let mut valid = [
+                measured("one", edge),
+                measured("one", 50.),
+                measured("one", 50.),
+            ]
+            .into_iter();
+            verified(
+                None,
+                Effect::Scroll(!down),
+                &AtomicBool::new(false),
+                |_| Ok(valid.next()),
+                || Ok(()),
+            )
+            .unwrap();
+        }
     }
 
     #[test]

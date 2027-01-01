@@ -21,6 +21,24 @@ pub(crate) fn synthetic_apps(names: &[&str]) -> Catalog {
 }
 
 #[test]
+fn shortcut_plans_use_the_executable_instead_of_the_start_label() {
+    let apps = Catalog::index(
+        vec![
+            desktop("Work Browser", r"C:\Fixture\MSedge.EXE"),
+            desktop("Brave", r"C:\Fixture\editor.exe"),
+        ],
+        |_| None,
+    );
+    let prefs = crate::Prefs::from_settings(Some(&json!({})));
+    let compile = |text| crate::workflow::compile(text, &apps, &prefs);
+    assert!(compile("Open Work Browser then next tab").is_some());
+    assert!(compile("Open Brave").is_some());
+    assert!(compile("Open Brave then next tab").is_none());
+    assert!(compile("Open Brave then open Work Browser then next tab").is_some());
+    assert!(compile("Open Work Browser then open Calculator then next tab").is_none());
+}
+
+#[test]
 fn fast_lookup_requires_an_exact_unambiguous_start_entry() {
     let mut catalog = Catalog::index(
         vec![

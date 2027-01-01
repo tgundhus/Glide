@@ -710,14 +710,14 @@ impl Host {
         {
             return Err("I couldn’t verify the installed apps. Try the app’s name.".into());
         }
-        let mut actions = workflow::resolve(steps, &self.catalog, &self.prefs);
+        let mut actions = workflow::resolve(steps, &self.catalog, &self.prefs)?;
         if actions.is_none()
             && self.pending.is_some()
             && (self.prefs.desktop_mail || self.prefs.anonymous)
             && steps.iter().any(|step| step.mail_view().is_some())
             && self.await_catalog(stop)?
         {
-            actions = workflow::resolve(steps, &self.catalog, &self.prefs);
+            actions = workflow::resolve(steps, &self.catalog, &self.prefs)?;
         }
         Ok(actions)
     }
@@ -2082,6 +2082,50 @@ mod tests {
             "next tab then zoom in then delete",
         ] {
             assert!(direct_plan(phrase).is_none(), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn find_must_end_a_dependent_sequence_before_any_shortcut_runs() {
+        let mut host = catalog_host(&[]);
+        host.prefs = Prefs::from_settings(Some(&json!({})));
+        for phrase in [
+            "Next tab then find on page then zoom in",
+            "Neste fane og så søk på siden og så zoom inn",
+        ] {
+            let steps = plan::parse(phrase).unwrap();
+            let error = host
+                .resolve_steps(&steps, &AtomicBool::new(false))
+                .unwrap_err();
+            assert!(error.contains("Find"), "{error}");
+            assert!(workflow::compile(phrase, &host.catalog, &host.prefs).is_none());
+        }
+        for phrase in [
+            "Next tab then find on page",
+            "Find on page then open Calculator",
+        ] {
+            assert!(
+                workflow::compile(phrase, &host.catalog, &host.prefs).is_some(),
+                "{phrase}"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_scrolling_can_finish_but_cannot_prove_a_following_control() {
+        let mut host = catalog_host(&[]);
+        host.prefs = Prefs::from_settings(Some(&json!({})));
+        let steps = plan::parse("Open Calculator then scroll down then point to Help").unwrap();
+        assert!(host.resolve_steps(&steps, &AtomicBool::new(false)).is_err());
+        for phrase in [
+            "Open Calculator then scroll down",
+            "Scroll down then point to Help",
+            "Open Calculator then scroll down then open Notepad",
+        ] {
+            assert!(
+                workflow::compile(phrase, &host.catalog, &host.prefs).is_some(),
+                "{phrase}"
+            );
         }
     }
 

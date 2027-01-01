@@ -89,11 +89,11 @@ Windows source paths below are relative to `windows/` except for the Worker.
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `Native/src/main.rs`, `session.rs`, `session/status.rs`, `ui.rs`, `pointer.rs` | ~90, ~2,150, ~70, ~890, ~670 | Rust entry point, task sessions, local status, command bar and companion |
+| `Native/src/main.rs`, `session.rs`, `session/status.rs`, `ui.rs`, `pointer.rs` | ~90, ~2,200, ~70, ~890, ~670 | Rust entry point, task sessions, local status, command bar and companion |
 | `Native/src/session/facts.rs` | ~680 | Local date and time answers, active app identification and version follow-ups |
-| `Native/src/natural.rs`, `plan.rs`, `calculator.rs`, `workflow.rs` | ~560, ~1,050, ~350, ~270 | English and Norwegian commands, local sums and action sequences |
-| `Native/src/workflow/browser.rs` | ~410 | Verify stable tab, document, scroll and zoom changes before dependent actions |
-| `Native/src/catalog.rs`, `catalog/{roles,windows_live,tests}.rs` | ~580, ~730, ~460, ~860 | Start entries, unambiguous roles, live window selection and synthetic bilingual routing checks |
+| `Native/src/natural.rs`, `plan.rs`, `calculator.rs`, `workflow.rs` | ~560, ~1,050, ~350, ~360 | English and Norwegian commands, local sums and action sequences |
+| `Native/src/workflow/browser.rs` | ~810 | Verify stable tab, document, scroll and zoom changes before dependent actions |
+| `Native/src/catalog.rs`, `catalog/{roles,windows_live,tests}.rs` | ~580, ~730, ~490, ~880 | Start entries, unambiguous roles, live window selection and synthetic bilingual routing checks |
 | `Native/src/screen.rs`, `navigation.rs`, `planning.rs` | ~980, ~830, ~200 | Live controls, local navigation and reviewed proposals |
 | `Native/src/navigation/{intent,choice,snapshot}.rs` | ~260, ~1,130, ~390 | Bilingual control requests, ranking and filtered UI Automation observations |
 | `Native/src/voice.rs`, `voice/{continuous,hints}.rs`, `veya.rs`, `executor.rs` | ~1,130, ~970, ~200, ~860, ~530 | Speech recognition and segmentation, local vocabulary, language-aware model requests and helper transport |

@@ -89,19 +89,22 @@ pub(crate) fn class(window: HWND) -> Option<String> {
         .flatten()
 }
 
+fn shortcut_class(process: &str) -> Option<&'static str> {
+    match process {
+        "firefox" => Some("MozillaWindowClass"),
+        "msedge" | "chrome" | "brave" | "opera" | "vivaldi" | "arc" => Some("Chrome_WidgetWin_1"),
+        _ => None,
+    }
+}
+
 pub fn browser(target: &Target) -> bool {
     let window = HWND(target.window as _);
-    let Some(class) = class(window) else {
+    let Some(expected) = shortcut_class(&target.process) else {
         return false;
     };
-    let matches = match target.process.as_str() {
-        "firefox" => class == "MozillaWindowClass",
-        "msedge" | "chrome" | "brave" | "opera" | "vivaldi" | "arc" => {
-            class == "Chrome_WidgetWin_1"
-        }
-        _ => false,
-    };
-    matches && eligible(window, false) && foreground().as_ref() == Some(target)
+    class(window).as_deref() == Some(expected)
+        && eligible(window, false)
+        && foreground().as_ref() == Some(target)
 }
 
 pub(crate) fn eligible(window: HWND, minimized: bool) -> bool {
@@ -204,6 +207,28 @@ fn is_calculator(path: &str) -> bool {
 }
 
 impl App {
+    // This only rules out impossible plans. The live window and the executor
+    // independently check the actual process and window class at dispatch.
+    pub(crate) fn supports_browser_shortcuts(&self) -> bool {
+        let file = match &self.source {
+            Source::Builtin(_) => return false,
+            Source::Favorite(path) => path,
+            Source::Installed(entry) if entry.package.is_empty() => &entry.target,
+            // Packaged entries have no executable path in the Start index.
+            Source::Installed(_) => {
+                let name = self.name.to_ascii_lowercase();
+                return matches!(
+                    name.as_str(),
+                    "microsoft edge" | "google chrome" | "mozilla firefox"
+                ) || shortcut_class(&name).is_some();
+            }
+        };
+        Path::new(file)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| shortcut_class(&stem.to_ascii_lowercase()).is_some())
+    }
+
     fn inspect(&self, window: HWND, minimized: bool) -> Option<Target> {
         if !eligible(window, minimized) {
             return None;

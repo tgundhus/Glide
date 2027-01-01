@@ -37,10 +37,55 @@ pub enum Action {
 // Compile all app identities and reject uncertain transitions before launching the first app.
 pub fn compile(text: &str, apps: &Catalog, prefs: &crate::Prefs) -> Option<Vec<Action>> {
     let steps = plan::parse_with_catalog(text, |label| apps.has_direct_name(label))?;
-    resolve(&steps, apps, prefs)
+    resolve(&steps, apps, prefs).ok().flatten()
 }
 
-pub fn resolve(steps: &[Step], apps: &Catalog, prefs: &crate::Prefs) -> Option<Vec<Action>> {
+pub fn resolve(
+    steps: &[Step],
+    apps: &Catalog,
+    prefs: &crate::Prefs,
+) -> Result<Option<Vec<Action>>, &'static str> {
+    let Some(actions) = bind(steps, apps, prefs) else {
+        return Ok(None);
+    };
+    if actions.len() == 1
+        || !actions
+            .iter()
+            .any(|step| matches!(step, Action::Browser(_)))
+    {
+        return Ok(Some(actions));
+    }
+    // An unknown foreground is checked live. Once a plan names a destination,
+    // reject shortcuts we cannot verify there before any app is launched.
+    let mut browser_possible = true;
+    let mut allow_tab_keys = true;
+    for (index, action) in actions.iter().enumerate() {
+        match action {
+            Action::App(app, _) => {
+                browser_possible = app.supports_browser_shortcuts();
+                allow_tab_keys = true;
+            }
+            Action::View(..) | Action::Note(_) => browser_possible = false,
+            Action::Point(_) | Action::Click(_) => allow_tab_keys = false,
+            Action::Browser(key) => {
+                let dependent = browser::requires_proof(actions.get(index + 1));
+                if dependent && !browser::verifiable(key) {
+                    return Err("Use Find as the last step. I can’t verify the next action.");
+                }
+                let scroll = matches!(key.as_str(), "scroll_up" | "scroll_down");
+                if (!scroll && !allow_tab_keys) || (!browser_possible && (!scroll || dependent)) {
+                    return Err(
+                        "I can’t verify that shortcut here. Try it on its own in a browser.",
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(actions))
+}
+
+fn bind(steps: &[Step], apps: &Catalog, prefs: &crate::Prefs) -> Option<Vec<Action>> {
     let mut result = Vec::with_capacity(steps.len());
     for (index, step) in steps.iter().enumerate() {
         let action = match step {
@@ -59,14 +104,7 @@ pub fn resolve(steps: &[Step], apps: &Catalog, prefs: &crate::Prefs) -> Option<V
             Step::Mail | Step::Calendar { .. } if prefs.desktop_mail && prefs.context => {
                 Action::View(apps.outlook()?, step.mail_view()?)
             }
-            Step::Browser(key)
-                if prefs.context && (matches!(key.as_str(),"scroll_up"|"scroll_down") ||
-                    result.iter().rev().find(|s|!matches!(s,Action::Browser(_))).is_none_or(
-                        |s|matches!(s,Action::App(app,_) if matches!(app.name.to_ascii_lowercase().as_str(),
-                            "microsoft edge"|"chrome"|"google chrome"|"firefox"|"mozilla firefox"|"brave"|"vivaldi"|"opera"|"arc")))) =>
-            {
-                Action::Browser(key.clone())
-            }
+            Step::Browser(key) if prefs.context => Action::Browser(key.clone()),
             Step::Note(text)
                 if prefs.context
                     && matches!(result.last(),Some(Action::App(app, _)) if app.action["builtin"]["name"]=="notepad")
@@ -75,7 +113,9 @@ pub fn resolve(steps: &[Step], apps: &Catalog, prefs: &crate::Prefs) -> Option<V
                 Action::Note(text.clone())
             }
             Step::Click(label)
-                if prefs.context && plan::direct_press(label) && !matches!(result.last(), Some(Action::Site(_))) =>
+                if prefs.context
+                    && plan::direct_press(label)
+                    && !matches!(result.last(), Some(Action::Site(_))) =>
             {
                 Action::Click(label.clone())
             }
