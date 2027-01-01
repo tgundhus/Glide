@@ -825,6 +825,18 @@ impl Host {
         } else {
             None
         };
+        // Reading history must not race a new observation of the current
+        // chat or site. Only opted-in app history needs the Start index.
+        if quick.is_none()
+            && fact.is_none()
+            && let Some(request) = self.memory.request(text)
+        {
+            if request.needs_catalog {
+                self.refresh_catalog();
+            }
+            self.chat.clear();
+            return Ok(Reply::Done(self.memory.query(request)));
+        }
         // Reading the local clock never requires an app scan or foreground evidence.
         if !matches!(fact, Some((facts::Fact::Clock | facts::Fact::Date, _))) {
             self.refresh_catalog();
@@ -847,10 +859,6 @@ impl Host {
             self.chat.clear();
             self.read_answer(input, text, &answer, stop);
             return Ok(Reply::Done(answer));
-        }
-        if let Some(status) = self.memory.query(text) {
-            self.chat.clear();
-            return Ok(Reply::Done(status));
         }
         if let Some(choices) = natural::news(text) {
             // “First” now refers to the local site list, never an older
@@ -1445,6 +1453,30 @@ mod tests {
             memory: Memory::default(),
             meeting: meeting::Assistant::default(),
             pending_review: None,
+        }
+    }
+
+    #[test]
+    fn history_reads_do_not_start_discovery_or_reuse_a_provider_choice() {
+        let mut host = catalog_host(&[]);
+        let stop = AtomicBool::new(false);
+        for (request, expected) in [
+            ("Show recent sites", "chat and site"),
+            (
+                "Hei Glide, hvem snakket jeg sist med på Teams?",
+                "chat and site",
+            ),
+            ("Which apps do I use most?", "app history"),
+            ("Kan du vise siste nettsider?", "chat and site"),
+        ] {
+            host.chat = chat::Chat::awaiting_choice();
+            let reply = host.submit(request.into(), 11, 22, Input::Typed, &stop);
+            assert!(
+                matches!(reply, Ok(Reply::Done(text)) if text.contains(expected)),
+                "{request}"
+            );
+            assert!(host.pending.is_none(), "{request}");
+            assert!(host.chat.expires_in().is_none());
         }
     }
 
