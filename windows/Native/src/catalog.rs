@@ -194,6 +194,9 @@ impl Catalog {
     pub(crate) fn replace_apps(&mut self, mut snapshot: Self) {
         snapshot.favorites = std::mem::take(&mut self.favorites);
         snapshot.duplicate_favorites = std::mem::take(&mut self.duplicate_favorites);
+        if !snapshot.favorites.is_empty() || !snapshot.duplicate_favorites.is_empty() {
+            snapshot.refresh_options();
+        }
         *self = snapshot;
     }
 
@@ -249,20 +252,27 @@ impl Catalog {
                 && !result.conflicts(role.id, &app)
             {
                 result.roles.insert(role.id, app);
-                result
-                    .role_options
-                    .push((role.id.to_owned(), role.description.to_owned()));
-                // Append in catalog order, independent of role-group order.
-                if let Some(&key) = roles::related(role.id).first() {
-                    result
-                        .shortlists
-                        .entry(key)
-                        .or_default()
-                        .push((role.id.to_owned(), role.description.to_owned()));
-                }
             }
         }
+        result.refresh_options();
         result
+    }
+
+    // A favorite can make a role unavailable without changing Start. Keep
+    // the original binding so removing the conflict restores its position.
+    fn refresh_options(&mut self) {
+        self.role_options.clear();
+        self.shortlists.clear();
+        for role in roles::ALL {
+            if self.bound_role(role.id).is_none() {
+                continue;
+            }
+            let option = (role.id.to_owned(), role.description.to_owned());
+            if let Some(&key) = roles::related(role.id).first() {
+                self.shortlists.entry(key).or_default().push(option.clone());
+            }
+            self.role_options.push(option);
+        }
     }
 
     fn packaged(&self, id: &str) -> Option<&Entry> {
@@ -415,6 +425,7 @@ impl Catalog {
     }
 
     pub fn import(&mut self, profile: &Value) {
+        let had_favorites = !self.favorites.is_empty() || !self.duplicate_favorites.is_empty();
         self.favorites.clear();
         self.duplicate_favorites.clear();
         let mut seen = HashSet::new();
@@ -448,6 +459,9 @@ impl Catalog {
                     action: json!({"favorite":{"name":name,"path":path,"fingerprint":hash}}),
                 },
             );
+        }
+        if had_favorites || !self.favorites.is_empty() || !self.duplicate_favorites.is_empty() {
+            self.refresh_options();
         }
     }
 

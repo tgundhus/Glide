@@ -273,6 +273,33 @@ fn late_favorite_cannot_become_the_destination_of_a_cached_role() {
 }
 
 #[test]
+fn ranking_lists_follow_favorite_edits_and_background_scans() {
+    let snapshot = || synthetic_apps(&["OneNote", "Excel"]);
+    let mut catalog = snapshot();
+    let original = catalog.role_options.clone();
+    let original_groups = catalog.shortlists.clone();
+    let is_offered = |catalog: &Catalog| {
+        catalog
+            .role_options
+            .iter()
+            .chain(catalog.shortlists.values().flatten())
+            .any(|(id, _)| id == "notes")
+    };
+    assert!(is_offered(&catalog));
+    let favorite = json!({"Name":"Notes","Path":r"C:\Apps\Notes.exe","Fingerprint":"B".repeat(64)});
+    for entries in [json!([favorite]), json!([favorite, favorite])] {
+        catalog.import(&json!({"Favorites":entries}));
+        assert!(!is_offered(&catalog));
+        catalog.replace_apps(snapshot());
+        assert!(!is_offered(&catalog));
+        assert!(catalog.bound_role("notes").is_none());
+        catalog.import(&Value::Null);
+        assert_eq!(catalog.role_options, original);
+        assert_eq!(catalog.shortlists, original_groups);
+    }
+}
+
+#[test]
 fn unverified_default_does_not_make_the_only_other_browser_the_default() {
     let edge = desktop("Microsoft Edge", r"C:\Apps\msedge.exe");
     for handler in [Err(()), Ok(Some(r"C:\Other\firefox.exe".to_owned()))] {
