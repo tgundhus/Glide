@@ -160,10 +160,17 @@ impl Frame {
         min: f64,
         anonymous: bool,
         multilingual: bool,
+        language: Option<crate::synth::Language>,
     ) -> Result<Option<String>, &'static str> {
+        use crate::synth::Language;
         let valid = |model: &str, hit: bool| {
-            (model == "english" || (multilingual && model == "multilingual"))
-                && (!anonymous || !hit)
+            // Explicit hints take precedence when both checkpoints are installed.
+            let routed = match model {
+                "english" => !multilingual || language != Some(Language::Norwegian),
+                "multilingual" => multilingual && language != Some(Language::English),
+                _ => false,
+            };
+            routed && (!anonymous || !hit)
         };
         match self {
             Self::Selection {
@@ -219,7 +226,13 @@ fn frame(input: &mut BufReader<impl Read>, id: u64) -> Option<Frame> {
         .take((LIMIT + 2) as u64)
         .read_until(b'\n', &mut line)
         .ok()?;
-    if line.pop() != Some(b'\n') || line.len() > LIMIT || !input.buffer().is_empty() {
+    if line.pop() != Some(b'\n') || !input.buffer().is_empty() {
+        return None;
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.len() > LIMIT {
         return None;
     }
     let reply: Frame = serde_json::from_slice(&line).ok()?;
@@ -456,7 +469,13 @@ impl Client {
                 _ => None,
             };
         }
-        let result = reply.decision(options, min_confidence, self.anonymous, self.multilingual);
+        let result = reply.decision(
+            options,
+            min_confidence,
+            self.anonymous,
+            self.multilingual,
+            language,
+        );
         if matches!(result, Err(INVALID)) {
             self.stop();
         }
@@ -671,15 +690,73 @@ mod tests {
     }
 
     #[test]
+    fn replies_require_named_fields() {
+        for (id, line) in [
+            (0, "[true,1]\n"),
+            (1, "[1,true]\n"),
+            (
+                1,
+                "[1,\"english\",false,1,\"selected\",\"access\",0.95,0.85]\n",
+            ),
+        ] {
+            assert!(frame(&mut BufReader::new(line.as_bytes()), id).is_none());
+        }
+    }
+
+    #[test]
+    fn reply_limit_excludes_the_entire_line_ending() {
+        for ending in ["\n", "\r\n"] {
+            for size in [LIMIT, LIMIT + 1] {
+                let mut bytes = br#"{"id":4,"cleared":true}"#.to_vec();
+                bytes.resize(size, b' ');
+                bytes.extend_from_slice(ending.as_bytes());
+                let reply = frame(&mut BufReader::new(&bytes[..]), 4);
+                assert_eq!(reply.is_some(), size == LIMIT, "{size} {ending:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn replies_respect_explicit_language_and_english_only_fallback() {
+        use crate::synth::Language::{English, Norwegian};
+        let decode = |model: &str, installed: bool, language: Option<crate::synth::Language>| {
+            let reply = json!({"id":1,"model":model,"cached":false,"passes":1,"reason":"no_match"});
+            serde_json::from_value::<Frame>(reply).unwrap().decision(
+                &catalog(),
+                0.8,
+                false,
+                installed,
+                language,
+            )
+        };
+        assert_eq!(decode("english", false, Some(Norwegian)), Ok(None));
+        assert_eq!(decode("english", true, Some(English)), Ok(None));
+        assert_eq!(decode("multilingual", true, Some(Norwegian)), Ok(None));
+        assert_eq!(decode("multilingual", true, None), Ok(None));
+        assert_eq!(decode("english", true, Some(Norwegian)), Err(INVALID));
+        assert_eq!(decode("multilingual", true, Some(English)), Err(INVALID));
+    }
+
+    #[test]
     fn only_decisions_for_live_labels_above_threshold_are_accepted() {
         let good = json!({"id":1,"model":"english","cached":false,"choice":"access",
             "confidence":0.95,"margin":0.85,"passes":1,"reason":"selected"});
         let decode = |reply| {
-            serde_json::from_value::<Frame>(reply)
-                .unwrap()
-                .decision(&catalog(), 0.8, true, false)
+            serde_json::from_value::<Frame>(reply).unwrap().decision(
+                &catalog(),
+                0.8,
+                true,
+                false,
+                None,
+            )
         };
         assert_eq!(decode(good.clone()).unwrap().as_deref(), Some("access"));
+        let selected = serde_json::from_value::<Frame>(good.clone()).unwrap();
+        let norwegian = Some(crate::synth::Language::Norwegian);
+        assert_eq!(
+            selected.decision(&catalog(), 0.8, true, true, norwegian),
+            Err(INVALID)
+        );
         for (key, value) in [
             ("cached", json!(true)),
             ("passes", json!(2)),
@@ -733,7 +810,7 @@ mod tests {
             assert!(matches!(&result, Frame::Selection{cached,..} if *cached==hit));
             assert_eq!(
                 result
-                    .decision(&options, 0.75, false, client.multilingual)
+                    .decision(&options, 0.75, false, client.multilingual, None)
                     .unwrap()
                     .as_deref(),
                 Some("payment")
