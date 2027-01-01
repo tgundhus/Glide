@@ -7,6 +7,7 @@ pub(crate) mod windows_live;
 
 use items::{Entry, next_item, start_items};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
@@ -353,12 +354,16 @@ impl Catalog {
         self.role_query(text).is_some()
     }
 
-    fn role_query<'a>(&self, text: &'a str) -> Option<(&'a str, Option<&'static str>)> {
+    fn role_query<'a>(&self, text: &'a str) -> Option<(Cow<'a, str>, Option<&'static str>)> {
         let text = text.trim().trim_end_matches(['.', '!', '?']).trim_end();
-        let mut lower = text.to_lowercase();
-        if lower.contains("  ") {
-            lower = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-        }
+        // Rank the same words we checked locally. Repeated dictation spaces
+        // should not invalidate a previous decision for this exact catalog.
+        let text = if text.contains("  ") {
+            Cow::Owned(text.split_whitespace().collect::<Vec<_>>().join(" "))
+        } else {
+            Cow::Borrowed(text)
+        };
+        let lower = text.to_lowercase();
         if !self.can_suggest_role(&lower) {
             return None;
         }
@@ -411,7 +416,7 @@ impl Catalog {
             .and_then(|&key| self.shortlists.get(key))
             .unwrap_or(&self.role_options);
         let answer = client.choose_in(
-            text,
+            &text,
             "Which kind of app is this request about?",
             options,
             0.75,

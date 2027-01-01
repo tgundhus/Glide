@@ -715,7 +715,7 @@ fn punctuated_role_queries_keep_the_same_identity_hint_and_worker_input() {
             let spoken = format!("{text}{suffix}");
             assert_eq!(
                 catalog.role_query(&spoken),
-                Some((text, Some(role))),
+                Some((text.replace("  ", " ").into(), Some(role))),
                 "{spoken}"
             );
         }
@@ -791,7 +791,7 @@ fn real_bilingual_desktop_routes() {
         let mut abstained = 0;
         for (text, expected) in cases {
             let mut first = None;
-            let spoken = format!("{text}.");
+            let spoken = format!("{}.", text.replace(' ', "  "));
             for repeat in [false, true] {
                 let text = if repeat { spoken.as_str() } else { text };
                 let start = Instant::now();
