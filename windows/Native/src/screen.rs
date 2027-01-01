@@ -242,19 +242,32 @@ pub(crate) fn direct_control(requested: &str, name: &str) -> bool {
     crate::plan::direct_press(requested) && valid_label(name) && matches_label(requested, name)
 }
 
-pub(crate) fn matches_label(requested: &str, name: &str) -> bool {
-    // Ignore only ellipses and actual key chords. A parenthesis containing arbitrary
-    // words can change the meaning of a control and must not be stripped.
+fn key_hint(suffix: &str) -> bool {
     static KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?i)\A\((?:(?:Ctrl|Shift|Alt|Win)[+-]){1,4}(?:[a-z0-9]|F(?:[1-9]|1[0-9]|2[0-4])|Enter|Space|Tab|Esc|Backspace|Delete|Up|Down|Left|Right)\)\z"
     ).unwrap()
     });
+    KEY.is_match(suffix)
+}
+
+// Only discard an actual key chord when ranking a visible label. Keep the
+// complete UIA name for presentation and verification.
+pub(crate) fn without_key_hint(name: &str) -> &str {
+    if let Some(at) = name.rfind('(')
+        && key_hint(&name[at..])
+    {
+        return name[..at].trim_end();
+    }
+    name
+}
+
+pub(crate) fn matches_label(requested: &str, name: &str) -> bool {
     name.to_lowercase()
         .strip_prefix(&requested.to_lowercase())
         .is_some_and(|rest| {
             let suffix = rest.trim_start();
-            matches!(suffix, "" | "..." | "…") || KEY.is_match(suffix)
+            matches!(suffix, "" | "..." | "…") || key_hint(suffix)
         })
 }
 

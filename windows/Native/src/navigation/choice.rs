@@ -9,14 +9,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 fn terms(goal: &Goal, text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(|s| {
+        .enumerate()
+        .filter_map(|(index, s)| {
             let word = s.to_lowercase();
+            // "A" in "Column A" distinguishes fields. Only a leading
+            // article is disposable.
+            if index == 0 && matches!(word.as_str(), "a" | "an") {
+                return None;
+            }
             // Normalize only known Norwegian forms for reviewed location
             // and field proposals. Keep the UIA label intact for verification.
             if !matches!(goal.effect, Some(Effect::Focus | Effect::Point)) {
-                return word;
+                return Some(word);
             }
-            match word.as_str() {
+            let normalized = match word.as_str() {
                 "søkefelt" | "søkefeltet" | "søkeboks" | "søkeboksen" | "søkelinje"
                 | "søkelinjen" => "søk",
                 "innstillingene" => "innstillinger",
@@ -27,18 +33,18 @@ fn terms(goal: &Goal, text: &str) -> Vec<String> {
                 "historikken" => "historikk",
                 "filteret" => "filter",
                 "navnet" => "navn",
+                "fornavnet" => "fornavn",
+                "etternavnet" => "etternavn",
                 "tittelen" => "tittel",
                 "beskrivelsen" => "beskrivelse",
-                _ => return word,
-            }
-            .to_owned()
+                _ => return Some(word),
+            };
+            Some(normalized.to_owned())
         })
         .filter(|s| {
             !matches!(
                 s.as_str(),
                 "the"
-                    | "a"
-                    | "an"
                     | "tab"
                     | "box"
                     | "field"
@@ -61,6 +67,9 @@ fn safe(node: &Node) -> bool {
 }
 
 fn fits(goal: &Goal, node: &Node) -> bool {
+    if node.focus_only && goal.effect != Some(Effect::Focus) {
+        return false;
+    }
     match goal.effect {
         None => matches!(node.effect, Effect::Select | Effect::Expand | Effect::Press),
         Some(Effect::Point) => true,
@@ -103,6 +112,10 @@ fn common_label(word: &str) -> Option<&'static str> {
         "title" | "tittel" => "title",
         "description" | "beskrivelse" | "skildring" => "description",
         "name" | "navn" | "namn" => "name",
+        "fornavn" | "førenamn" => "first name",
+        "etternavn" | "etternamn" | "surname" => "last name",
+        "postnummer" | "postcode" => "postal code",
+        "poststed" | "poststad" => "postal town",
         _ => return None,
     })
 }
@@ -134,7 +147,15 @@ fn search_scope(words: &[String]) -> Option<&'static str> {
         [verb, prep, scope]
             if matches!(
                 (verb.as_str(), prep.as_str()),
-                ("search", "for" | "in") | ("søk", "etter" | "i")
+                ("search", "for" | "in" | "all") | ("søk", "etter" | "i" | "alle")
+            ) =>
+        {
+            scope.as_str()
+        }
+        [verb, prep, all, scope]
+            if matches!(
+                (verb.as_str(), prep.as_str(), all.as_str()),
+                ("search", "for" | "in", "all") | ("søk", "etter" | "i", "alle")
             ) =>
         {
             scope.as_str()
@@ -164,20 +185,36 @@ fn known_target(words: &[String], scope: Option<&str>) -> Option<&'static str> {
     {
         return Some("search");
     }
-    let [word] = words else { return None };
-    common_label(word)
+    match words {
+        [word] => common_label(word),
+        [first, second] => match (first.as_str(), second.as_str()) {
+            ("first" | "given", "name") => Some("first name"),
+            ("last" | "family", "name") => Some("last name"),
+            ("full", "name") | ("fullt", "navn" | "namn") => Some("full name"),
+            ("postal" | "zip" | "post", "code") => Some("postal code"),
+            ("postal", "town") => Some("postal town"),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn priority(goal: &Goal, wanted: &[String], scope: Option<&str>, node: &Node) -> Option<Priority> {
     let direct = fits(goal, node);
     let intermediate = goal.effect != Some(Effect::Point)
         && matches!(node.effect, Effect::Expand | Effect::Select);
-    if wanted.is_empty() || !(direct || intermediate) {
+    if node.focus_only || wanted.is_empty() || !(direct || intermediate) {
         return None;
     }
-    let visible = terms(goal, &node.label);
-    let overlap = wanted.iter().filter(|term| visible.contains(term)).count();
     let reviewable = direct && matches!(goal.effect, Some(Effect::Point | Effect::Focus));
+    let visible = terms(
+        goal,
+        if reviewable {
+            screen::without_key_hint(&node.label)
+        } else {
+            &node.label
+        },
+    );
     let visible_scope = if reviewable {
         search_scope(&visible)
     } else {
@@ -187,25 +224,28 @@ fn priority(goal: &Goal, wanted: &[String], scope: Option<&str>, node: &Node) ->
     // destinations with different meanings cannot be translations.
     if reviewable
         && let Some(target) = known_target(wanted, scope)
-        && known_target(&visible, visible_scope).is_some_and(|actual| actual != target)
+        && let Some(actual) = known_target(&visible, visible_scope)
     {
-        return None;
+        if actual != target {
+            return None;
+        }
+        if target != "search" && wanted != visible {
+            return Some(Priority::Localized);
+        }
+        // "Product search history" contains every requested word but
+        // describes a different control. Require the full search scope.
+        if scope.is_some() && scope != visible_scope {
+            return None;
+        }
     }
     // A reviewed location or field can be named in another language. Permit
     // a translation, but reject partial matches that drop distinguishing words.
+    let overlap = wanted.iter().filter(|term| visible.contains(term)).count();
     if overlap == wanted.len() && direct {
         return Some(Priority::Literal);
     }
-    if reviewable && let Some(scope) = scope {
-        if let Some(actual) = visible_scope {
-            return (actual == scope).then_some(Priority::Localized);
-        }
-        if visible
-            .iter()
-            .any(|term| common_label(term) == Some("search"))
-        {
-            return None;
-        }
+    if reviewable && scope.is_some() && scope == visible_scope {
+        return Some(Priority::Localized);
     }
     if overlap != 0 {
         None
@@ -259,13 +299,18 @@ fn ranked(
 pub(super) fn exact(goal: &Goal, nodes: &[Node]) -> Result<Option<Node>, String> {
     let mut matches = nodes
         .iter()
-        .filter(|n| screen::matches_label(&goal.subject, &n.label));
-    let Some(node) = matches.next() else {
+        .filter(|n| screen::matches_label(&goal.subject, &n.label))
+        .peekable();
+    if matches.peek().is_none() {
         return Ok(None);
-    };
-    if !fits(goal, node) || matches.next().is_some() {
-        return Err("I couldn't verify one matching control for this step.".into());
     }
+    // A search field and its submit button often share a label. Only an
+    // explicit focus request can discard the button to break this tie.
+    let mut candidates = matches.filter(|n| goal.effect != Some(Effect::Focus) || fits(goal, n));
+    let node = match (candidates.next(), candidates.next()) {
+        (Some(node), None) if fits(goal, node) => node,
+        _ => return Err("I couldn't verify one matching control for this step.".into()),
+    };
     let mut found = node.clone();
     if goal.effect == Some(Effect::Point) {
         found.done = false;
@@ -440,7 +485,33 @@ mod tests {
             id: label.into(),
             effect,
             done: false,
+            focus_only: false,
             bounds: [10, 20, 30, 40],
+        }
+    }
+
+    #[test]
+    fn explicit_focus_requires_one_field_even_beside_a_matching_button() {
+        let mut goal = Goal {
+            text: "Focus Search".into(),
+            subject: "Search".into(),
+            effect: Some(Effect::Focus),
+        };
+        let field = control("Search", Effect::Focus);
+        let mut button = control("Search", Effect::Press);
+        button.id = "submit".into();
+        let mut nodes = [button.clone(), field.clone()];
+        assert_eq!(exact(&goal, &nodes).unwrap(), Some(field.clone()));
+        nodes.reverse();
+        assert_eq!(exact(&goal, &nodes).unwrap(), Some(field.clone()));
+        assert!(exact(&goal, &[button]).is_err());
+        assert_eq!(exact(&goal, &[]).unwrap(), None);
+        let mut second = field;
+        second.id = "another".into();
+        assert!(exact(&goal, &[nodes[0].clone(), nodes[1].clone(), second]).is_err());
+        for effect in [None, Some(Effect::Point), Some(Effect::Press)] {
+            goal.effect = effect;
+            assert!(exact(&goal, &nodes).is_err());
         }
     }
 
@@ -691,6 +762,130 @@ mod tests {
     }
 
     #[test]
+    fn familiar_search_prepositions_are_local_only_for_complete_scopes() {
+        use super::super::intent::{Intent, parse};
+        for (text, label) in [
+            ("Focus search in downloads", "Søk i nedlastingene"),
+            ("Find search in the bookmarks", "Søk i bokmerker"),
+            ("Fokuser på søk i historikken", "History search"),
+            ("Pek på søk i dokumenter", "Search documents"),
+        ] {
+            let Some(Intent::Navigate(goals)) = parse(text) else {
+                panic!("{text}");
+            };
+            let goal = &goals[0];
+            assert!(scoped_search(goal), "{text}");
+            assert!(reaches(goal, &control(label, Effect::Focus)), "{text}");
+            assert!(!reaches(goal, &control("Search products", Effect::Focus)));
+        }
+        for command in [
+            "Focus search in Teams",
+            "Focus history in settings",
+            "Focus search in my files",
+            "Fokuser på søk i meldinger",
+            "Select search in settings",
+            "Expand search in settings",
+            "Find search in title in history",
+        ] {
+            assert!(parse(command).is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn shortcut_suffixes_cannot_hide_mismatched_destinations() {
+        let goal = Goal {
+            text: "Find History".into(),
+            subject: "History".into(),
+            effect: Some(Effect::Point),
+        };
+        let good = control("Historikk (Ctrl+H)", Effect::Press);
+        let wrong = control("Nedlastinger (Ctrl+J)", Effect::Press);
+        assert!(!reaches(&goal, &wrong));
+        let mut nodes: Vec<_> = (0..20)
+            .map(|i| control(&format!("Section {i}"), Effect::Press))
+            .collect();
+        nodes.extend([wrong, good.clone()]);
+        let ranked = ranked(&goal, &nodes, &HashSet::new(), 8);
+        assert_eq!(ranked[0].1.label, good.label);
+        assert_eq!(ranked[0].1.id, good.id);
+        assert!(reaches(&goal, &ranked[0].1));
+    }
+
+    #[test]
+    fn scoped_search_does_not_accept_extra_subjects_as_literal_matches() {
+        let goal = Goal {
+            text: "Focus product search".into(),
+            subject: "product search".into(),
+            effect: Some(Effect::Focus),
+        };
+        let nodes = [
+            "Product search history",
+            "Search product reviews",
+            "Product search (orders)",
+        ]
+        .map(|label| control(label, Effect::Focus));
+        for node in &nodes {
+            assert!(!reaches(&goal, node), "{}", node.label);
+        }
+        assert!(ranked(&goal, &nodes, &HashSet::new(), 16).is_empty());
+        for label in [
+            "Search product (Ctrl+F)",
+            "Search all products",
+            "Søk i alle produktene",
+        ] {
+            assert!(reaches(&goal, &control(label, Effect::Focus)), "{label}");
+        }
+    }
+
+    #[test]
+    fn field_identifiers_must_survive_article_filtering() {
+        let goal = Goal {
+            text: "Focus column A".into(),
+            subject: "column A".into(),
+            effect: Some(Effect::Focus),
+        };
+        let wrong = control("Column B", Effect::Focus);
+        assert!(!reaches(&goal, &wrong));
+        assert!(
+            local_with(
+                &goal,
+                &[wrong],
+                &HashSet::new(),
+                &AtomicBool::new(false),
+                |_| panic!("wrong field")
+            )
+            .is_none()
+        );
+        assert!(reaches(&goal, &control("Column A field", Effect::Focus)));
+    }
+
+    #[test]
+    fn names_and_address_fields_keep_distinguishing_words_across_languages() {
+        use super::super::intent::{Intent, parse};
+        for (text, right, wrong) in [
+            ("Focus the first name field", "Fornavn", "Etternavn"),
+            ("Fokuser på etternavn", "Last name", "First name"),
+            ("Focus the full name field", "Fullt navn", "Fornavn"),
+            ("Fokuser på fornavn", "Given name", "Surname"),
+            ("Focus the postal code field", "Postnummer", "Poststed"),
+        ] {
+            let Some(Intent::Navigate(goals)) = parse(text) else {
+                panic!("{text}")
+            };
+            let goal = &goals[0];
+            let label = control(right, Effect::Focus);
+            let other = control(wrong, Effect::Focus);
+            assert!(!reaches(goal, &other), "{text}");
+            let mut nodes: Vec<_> = (0..20)
+                .map(|i| control(&format!("Section {i}"), Effect::Focus))
+                .collect();
+            nodes.extend([other, label.clone()]);
+            assert_eq!(ranked(goal, &nodes, &HashSet::new(), 8)[0].1, label);
+            assert!(reaches(goal, &label));
+        }
+    }
+
+    #[test]
     fn conflicting_search_scopes_skip_inference_and_cannot_prove_the_goal() {
         let goal = Goal {
             text: "Focus the product search field".into(),
@@ -757,6 +952,7 @@ mod tests {
                 id: format!("1.{index}"),
                 effect: Effect::Expand,
                 done: false,
+                focus_only: false,
                 bounds: [10, 20, 30, 40],
             })
             .collect::<Vec<_>>();
@@ -775,6 +971,7 @@ mod tests {
                 id: format!("2.{index}"),
                 effect: Effect::Focus,
                 done: false,
+                focus_only: false,
                 bounds: [40, 50, 70, 90],
             });
         }
@@ -803,6 +1000,7 @@ mod tests {
             id: label.into(),
             effect: Effect::Focus,
             done: false,
+            focus_only: false,
             bounds: [1, 2, 3, 4],
         });
         let all = controls.iter().map(|node| node.id.clone()).collect();
@@ -856,6 +1054,7 @@ mod tests {
                 id: label.into(),
                 effect,
                 done: false,
+                focus_only: false,
                 bounds: [1, 2, 3, 4],
             });
             assert!(exact(&goal, &nodes).unwrap().is_none());
@@ -900,6 +1099,7 @@ mod tests {
             id: "42.1".into(),
             effect: Effect::Focus,
             done: false,
+            focus_only: false,
             bounds: [10, 20, 30, 40],
         };
         assert!(ranked(&goal, std::slice::from_ref(&control), &HashSet::new(), 8).is_empty());

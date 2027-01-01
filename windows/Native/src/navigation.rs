@@ -69,6 +69,8 @@ struct Node {
     bounds: [i32; 4],
     effect: Effect,
     done: bool,
+    // A field sharing a name with a button is eligible only for exact focus.
+    focus_only: bool,
 }
 
 // Local-only identity for the surface whose changing labels were approved.
@@ -295,7 +297,8 @@ pub(crate) fn run<'a>(
             )
         }
         Intent::List => {
-            let nodes = snapshot::read(&target, true)?;
+            let mut nodes = snapshot::read(&target, true)?;
+            nodes.retain(|node| !node.focus_only);
             current(&target, stop)?;
             if nodes.is_empty() {
                 return Err(MISSING.into());
@@ -430,6 +433,7 @@ fn unchanged(original: &Node, now: &[Node]) -> bool {
             && n.label == original.label
             && n.role == original.role
             && n.bounds == original.bounds
+            && n.focus_only == original.focus_only
             && (original.effect == Effect::Point || n == original)
     })
 }
@@ -712,6 +716,7 @@ mod tests {
             id: "42.7".into(),
             effect: Effect::Press,
             done: false,
+            focus_only: false,
             bounds: [-40, 10, -20, 25],
         };
         let mut control = screen::Control {
@@ -739,6 +744,7 @@ mod tests {
             id: "42.7".into(),
             effect: Effect::Expand,
             done: false,
+            focus_only: false,
             bounds: [5, 10, 20, 25],
         };
         let opened = Node {
@@ -751,6 +757,7 @@ mod tests {
             id: "42.8".into(),
             effect: Effect::Focus,
             done: false,
+            focus_only: false,
             bounds: [5, 30, 20, 45],
         };
         let until = Instant::now() + Duration::from_secs(2);
@@ -783,6 +790,7 @@ mod tests {
             id: "42.7".into(),
             effect: Effect::Expand,
             done: false,
+            focus_only: false,
             bounds: [5, 10, 20, 25],
         };
         assert!(!proved(&node, &[]));
