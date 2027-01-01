@@ -48,6 +48,29 @@ fn the_dated_view_satisfies_a_repeated_calendar_destination() {
 }
 
 #[test]
+fn inbox_calendar_and_day_need_only_two_verified_views() {
+    for text in [
+        "Open my email, open my calendar and show me today's meetings",
+        "Åpne innboksen, åpne kalenderen og vis meg dagens avtaler",
+    ] {
+        assert_eq!(
+            parse(text),
+            Some(vec![Mail, Calendar { today: true }]),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        parse("Open my calendar and tell me what appointments I have today"),
+        Some(vec![Calendar { today: true }])
+    );
+    assert_eq!(
+        parse("Check my calendar today and then open my calendar"),
+        Some(vec![Calendar { today: true }, Calendar { today: false }])
+    );
+    assert!(parse("Open my email, open my calendar and invite everyone").is_none());
+}
+
+#[test]
 fn browser_pairs_and_spoken_inbox_require_the_entire_command() {
     for text in [
         "neste fane og zoom inn",

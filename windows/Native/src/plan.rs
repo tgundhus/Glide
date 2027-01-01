@@ -1008,5 +1008,17 @@ pub(crate) fn parse_with_catalog(
         list_item = matches!(join.as_str(), "" | "and" | "og" | "and also" | "as well as");
         remaining = lead(remaining[split.end()..].trim_start());
     }
+    // A dated calendar already opens that view. The full parser can reach
+    // this pair after an inbox or via a longer phrase outside quick_views.
+    let views = steps.strip_prefix(&[Step::Mail]).unwrap_or(&steps);
+    if matches!(
+        views,
+        [
+            Step::Calendar { today: false },
+            Step::Calendar { today: true }
+        ]
+    ) {
+        steps.remove(steps.len() - 2);
+    }
     Some(steps)
 }
