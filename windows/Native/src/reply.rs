@@ -175,11 +175,22 @@ fn reply_language(question: &str, answer: &str, detected: Option<Language>) -> O
 // A destination may contain balanced parentheses. The first unmatched
 // close ends the link, even when another parenthetical immediately follows.
 fn spoken_labels(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("](") {
+        return text.into();
+    }
     static LINK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\[([^\[\]\r\n]*)\]\(\s*(<)?(?:https?://|www\.)").unwrap()
     });
-    static TITLE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"^(?:[ \t]+(?:"[^"\r\n]*"[ \t]*)?)?\)"#).unwrap());
+    // A title can wrap to the next line. Never consume a blank line or
+    // the start of a separate paragraph when a link is incomplete.
+    static TITLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(?:[ \t]+|[ \t]*\r?\n[ \t]*)",
+            r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?"#,
+            r"[ \t]*(?:\r?\n[ \t]*)?\)",
+        ))
+        .unwrap()
+    });
     let mut spoken = String::new();
     let mut start = 0;
     for link in LINK.captures_iter(text) {
@@ -226,7 +237,8 @@ fn spoken_labels(text: &str) -> std::borrow::Cow<'_, str> {
         }
         spoken.push_str(&link[1]);
         start = prefix.end() + end;
-        if text[start..].starts_with(['(', '[']) {
+        if text[start..].starts_with(['(', '[']) || text[start..].starts_with(char::is_alphanumeric)
+        {
             spoken.push(' ');
         }
     }
@@ -239,14 +251,13 @@ fn spoken_labels(text: &str) -> std::borrow::Cow<'_, str> {
 
 // The worker accepts at most 240 UTF-16 code units per phrase. Prefer a
 // sentence boundary, then a space, and never cut a surrogate pair.
-fn phrases(text: &str) -> Vec<String> {
+fn split_phrases(labels: &str) -> Vec<String> {
     static PLAIN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[\p{Cc}\p{Cf}<>\[\]*_\x60]").unwrap());
     // Square brackets can be part of a query, including repeated filters.
     static URL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)(?:https?://|www\.)[^\s<>]+").unwrap());
-    let labels = spoken_labels(text);
-    let spoken = URL.replace_all(&labels, |link: &regex::Captures<'_>| {
+    let spoken = URL.replace_all(labels, |link: &regex::Captures<'_>| {
         let url = &link[0];
         let mut depth = 0;
         let mut end = 0;
@@ -371,7 +382,9 @@ impl Speaker {
         {
             return;
         }
-        let Some(language) = reply_language(question, answer, detected) else {
+        // Hidden citation titles must not decide which voice reads the label.
+        let answer = spoken_labels(answer);
+        let Some(language) = reply_language(question, &answer, detected) else {
             return;
         };
         if self.wake.is_none() {
@@ -398,7 +411,7 @@ impl Speaker {
             }),
             dir: dir.to_owned(),
             language,
-            answer: answer.to_owned(),
+            answer: answer.into_owned(),
             cancel: cancel.clone(),
         });
         self.cancel = Some(cancel);
@@ -432,7 +445,7 @@ fn run(rx: Receiver<()>, pending: Arc<Mutex<Option<Job>>>, playback: Arc<Playbac
         let Some(job) = pending.lock().ok().and_then(|mut slot| slot.take()) else {
             continue;
         };
-        let parts = phrases(&job.answer);
+        let parts = split_phrases(&job.answer);
         if parts.is_empty() || job.cancel.load(Ordering::Acquire) {
             continue;
         }
@@ -736,6 +749,10 @@ mod tests {
     use super::*;
     use Language::*;
 
+    fn phrases(text: &str) -> Vec<String> {
+        split_phrases(&spoken_labels(text))
+    }
+
     #[test]
     fn choose_the_spoken_language_and_ignore_quoted_controls_and_names() {
         for text in [
@@ -1029,6 +1046,53 @@ mod tests {
             phrases("Open [https://example.com/a?x=42](https://example.com/b)."),
             ["Open example.com."]
         );
+    }
+
+    #[test]
+    fn wrapped_citation_titles_are_not_read_out_or_joined_to_the_next_word() {
+        for title in [
+            "\n  \"See the next page\"",
+            "\r\n  \"See the next page\"",
+            " 'See the next page'",
+            " (See the next page)",
+        ] {
+            let text = format!("Les [her](https://example.org/guide{title})nå.");
+            assert_eq!(phrases(&text), ["Les her nå."], "{title:?}");
+            let text = format!("Se [her](<https://example.org/a(b>{title}). Ferdig.");
+            assert_eq!(phrases(&text), ["Se her.", "Ferdig."], "{title:?}");
+        }
+        assert_eq!(
+            phrases("Les [her](https://example.org/a)først. Deretter [der](https://example.org)."),
+            ["Les her først.", "Deretter der."]
+        );
+        assert_eq!(
+            phrases("Read [here](https://example.org/item) (optional)."),
+            ["Read here (optional)."]
+        );
+        let incomplete = "Read [here](https://example.org/item\n\n\"New paragraph\")";
+        assert_eq!(spoken_labels(incomplete), incomplete);
+    }
+
+    #[test]
+    fn a_hidden_citation_title_cannot_switch_the_queued_voice() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let mut speaker = Speaker {
+            gate: None,
+            wake: Some(tx),
+            pending: Default::default(),
+            cancel: None,
+            playback: Default::default(),
+        };
+        speaker.speak(
+            Path::new(r"C:\Glide\runtime"),
+            "Hva er svaret?",
+            "[42](https://example.org/item (Here is the answer))",
+            Some(English),
+        );
+        let pending = speaker.pending.lock().unwrap();
+        let job = pending.as_ref().unwrap();
+        assert_eq!(job.language, Norwegian);
+        assert_eq!(job.answer, "42");
     }
 
     #[test]
