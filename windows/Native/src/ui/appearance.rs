@@ -144,6 +144,7 @@ impl Panel {
         unsafe {
             let contrast = high_contrast();
             self.contrast.set(contrast);
+            self.scroll.layout(self);
             let dark = i32::from(!contrast);
             DwmSetWindowAttribute(
                 self.hwnd,
@@ -310,6 +311,7 @@ impl Panel {
                 self.result,
                 if expanded { SW_SHOWNOACTIVATE } else { SW_HIDE },
             );
+            self.scroll.layout(self);
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -387,17 +389,11 @@ impl Panel {
             let dc = BeginPaint(self.hwnd, &mut ps);
             let brush = self.edit_color(dc) as HBRUSH;
             FillRect(dc, &ps.rcPaint, brush);
-            DrawIconEx(
-                dc,
-                self.px(10),
-                self.px(11),
-                self.icon,
-                self.px(30),
-                self.px(30),
-                0,
-                null_mut(),
-                DI_NORMAL,
-            );
+            let (x, y, size) = (self.px(10), self.px(11), self.px(30));
+            if !crate::pointer::mascot::Image::paint(&mut self.mascot.borrow_mut(), dc, x, y, size)
+            {
+                DrawIconEx(dc, x, y, self.icon, size, size, 0, null_mut(), DI_NORMAL);
+            }
             if GetWindowTextLengthW(self.result) > 0 {
                 let mut line = RECT {
                     left: self.px(16),

@@ -3,6 +3,7 @@
 mod paint;
 
 use crate::Prefs;
+pub(crate) use paint::{BufferedRow, rounded};
 use std::{
     cell::Cell,
     ptr::{null, null_mut},
@@ -235,11 +236,14 @@ impl Panel<'_> {
                 Spoken => !self.replies_ready,
                 _ => continue,
             };
-            let label = if paused { item.paused_title() } else { title };
-            let name: Vec<_> = label.encode_utf16().chain([0]).collect();
             let control = self.child(item);
             // SAFETY: the panel owns the controls and Windows copies the label synchronously.
             unsafe {
+                if (IsWindowEnabled(control) == 0) == paused {
+                    continue;
+                }
+                let label = if paused { item.paused_title() } else { title };
+                let name: Vec<_> = label.encode_utf16().chain([0]).collect();
                 EnableWindow(control, i32::from(!paused));
                 SetWindowTextW(control, name.as_ptr());
                 InvalidateRect(control, null(), 0);
@@ -412,6 +416,10 @@ unsafe extern "system" fn row_proc(
                     let dc = BeginPaint(hwnd, &mut ps);
                     panel.draw(hwnd, dc, &ROWS[index]);
                     EndPaint(hwnd, &ps);
+                    return 0;
+                }
+                WM_PRINTCLIENT => {
+                    panel.draw(hwnd, wp as HDC, &ROWS[index]);
                     return 0;
                 }
                 WM_MOUSEMOVE if panel.hover.replace(hwnd) != hwnd => {
@@ -604,7 +612,7 @@ fn settings_navigation_has_distinct_keyboard_buttons_with_full_labels() {
         unsafe {
             let mut frame = RECT::default();
             assert_ne!(GetWindowRect(panel.hwnd, &mut frame), 0);
-            for dpi in [96, 144] {
+            for dpi in [96, 120, 144, 168, 192] {
                 panel.dpi.set(dpi);
                 panel.layout(frame, false);
                 let dc = CreateCompatibleDC(null_mut());

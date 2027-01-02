@@ -89,7 +89,8 @@ Windows source paths below are relative to `windows/` except for the Worker.
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `Native/src/main.rs`, `session.rs`, `session/status.rs`, `ui.rs`, `pointer.rs` | ~90, ~2,200, ~70, ~890, ~670 | Rust entry point, task sessions, local status, command bar and companion |
+| `Native/src/main.rs`, `session.rs`, `session/status.rs`, `ui.rs`, `pointer.rs` | ~90, ~2,200, ~70, ~1,140, ~570 | Rust entry point, task sessions, local status, command bar and companion |
+| `Native/src/pointer/mascot.rs`, `ui/appearance.rs`, `ui/scrollbar.rs` | ~230, ~490, ~320 | Shared mascot scaling, command bar rendering and result scrollbar |
 | `Native/src/session/facts.rs` | ~680 | Local date and time answers, active app identification and version follow-ups |
 | `Native/src/natural.rs`, `plan.rs`, `calculator.rs`, `workflow.rs` | ~560, ~1,050, ~350, ~360 | English and Norwegian commands, local sums and action sequences |
 | `Native/src/workflow/browser.rs` | ~810 | Verify stable tab, document, scroll and zoom changes before dependent actions |
@@ -97,7 +98,7 @@ Windows source paths below are relative to `windows/` except for the Worker.
 | `Native/src/screen.rs`, `navigation.rs`, `planning.rs` | ~980, ~830, ~200 | Live controls, local navigation and reviewed proposals |
 | `Native/src/navigation/{intent,choice,snapshot}.rs` | ~260, ~1,130, ~390 | Bilingual control requests, ranking and filtered UI Automation observations |
 | `Native/src/voice.rs`, `voice/{continuous,hints}.rs`, `veya.rs`, `executor.rs` | ~1,130, ~1,830, ~200, ~860, ~530 | Speech recognition and segmentation, local vocabulary, language-aware model requests and helper transport |
-| `Native/src/settings_ui.rs`, `settings_ui/paint.rs`, `profile.rs` | ~660, ~310, ~210 | Quick settings, rendering and profile writes |
+| `Native/src/settings_ui.rs`, `settings_ui/paint.rs`, `profile.rs` | ~720, ~420, ~210 | Quick settings, rendering and profile writes |
 | `Native/src/advanced.rs`, `advanced/{widgets,providers,apps,jobs}.rs` | ~880, ~590, ~650, ~350, ~270 | Full native settings, masked tokens, shortcuts, approved apps and asynchronous jobs |
 | `Native/src/aliases.rs`, `advanced/vocabulary.rs` | ~470, ~290 | Strict reviewed JSON imports, encrypted spelling hints and staged Apps edits. Hints never authorize a target |
 | `Native/src/downloads.rs`, `memory.rs` | ~610, ~700 | Verified pack installation and opt-in local activity history |

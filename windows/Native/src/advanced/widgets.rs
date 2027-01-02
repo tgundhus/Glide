@@ -531,7 +531,8 @@ impl Panel<'_> {
             return;
         };
         let r = row.rcItem;
-        let dc = row.hDC;
+        let buffer = crate::settings_ui::BufferedRow::new(row.hDC, &r);
+        let dc = buffer.dc;
         let px = |n| self.px(n);
         let hot = row.itemState & (ODS_HOTLIGHT | ODS_SELECTED | ODS_FOCUS) != 0;
         let on = matches!(style, Primary | Tab(true));
@@ -551,8 +552,6 @@ impl Panel<'_> {
             let saved = SaveDC(dc);
             let brush = self.colors(dc, false) as HBRUSH;
             FillRect(dc, &r, brush);
-            SelectObject(dc, brush);
-            SelectObject(dc, GetStockObject(NULL_PEN));
             if hot || on || (!menu && matches!(style, Choice | Action)) {
                 let bg = if on {
                     self.color(COLOR_HIGHLIGHT, 0xffbd97)
@@ -561,8 +560,7 @@ impl Panel<'_> {
                 } else {
                     self.color(COLOR_WINDOW, 0x403c39)
                 };
-                SetDCBrushColor(dc, bg);
-                RoundRect(dc, r.left, r.top, r.right, r.bottom, px(14), px(14));
+                crate::settings_ui::rounded(dc, r, px(14), bg, GetDCBrushColor(dc));
             }
             SetBkMode(dc, TRANSPARENT as i32);
             let label = |s: &str, left: i32, right: i32, align, color, bold: bool| {

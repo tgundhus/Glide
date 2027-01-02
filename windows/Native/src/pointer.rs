@@ -1,5 +1,7 @@
 //! Click-through cursor companion. Windows owns the sprite after upload. Only its
 //! position changes on a normal frame, independently of UI and inference work.
+pub(crate) mod mascot;
+
 use std::{
     ptr::{null, null_mut},
     sync::{
@@ -11,7 +13,7 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, POINT, SIZE},
+        Foundation::{HWND, POINT},
         Graphics::{Dwm::DwmFlush, Gdi::*},
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
@@ -317,87 +319,7 @@ impl Overlay {
     }
 
     fn resize(&mut self, sprite: Sprite) -> bool {
-        let size = sprite.size;
-        // SAFETY: The icon and memory DC are private to this call. The bitmap
-        // is top-down BGRA and cleared before DrawIconEx writes its alpha.
-        // Restore the selected object before releasing all temporary handles.
-        let uploaded = unsafe {
-            let Some(frame) = icon_frame() else {
-                return false;
-            };
-            // ICO frames are byte packed. The Win32 decoder requires DWORD alignment.
-            let mut aligned = vec![0u32; frame.len().div_ceil(4)];
-            std::ptr::copy_nonoverlapping(frame.as_ptr(), aligned.as_mut_ptr().cast(), frame.len());
-            let icon = CreateIconFromResourceEx(
-                aligned.as_ptr().cast(),
-                frame.len() as u32,
-                1,
-                0x30000,
-                size,
-                size,
-                0,
-            );
-            if icon.is_null() {
-                return false;
-            }
-            let dc = CreateCompatibleDC(null_mut());
-            if dc.is_null() {
-                DestroyIcon(icon);
-                return false;
-            }
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: size,
-                    biHeight: -size,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = null_mut();
-            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            let mut ok = false;
-            if !bitmap.is_null() {
-                let old = SelectObject(dc, bitmap);
-                if !old.is_null() {
-                    let buffer = bits.cast::<u32>();
-                    let len = (size * size) as usize;
-                    buffer.write_bytes(0, len);
-                    let blend = BLENDFUNCTION {
-                        BlendOp: AC_SRC_OVER as u8,
-                        BlendFlags: 0,
-                        SourceConstantAlpha: 255,
-                        AlphaFormat: AC_SRC_ALPHA as u8,
-                    };
-                    let dimensions = SIZE { cx: size, cy: size };
-                    if DrawIconEx(dc, 0, 0, icon, size, size, 0, null_mut(), DI_NORMAL) != 0
-                        && GdiFlush() != 0
-                    {
-                        // GDI is flushed before direct access to this 32-bit DIB.
-                        sprite.orient(std::slice::from_raw_parts_mut(buffer, len));
-                        ok = UpdateLayeredWindow(
-                            self.window,
-                            null_mut(),
-                            null(),
-                            &dimensions,
-                            dc,
-                            &POINT::default(),
-                            0,
-                            &blend,
-                            ULW_ALPHA,
-                        ) != 0;
-                    }
-                    SelectObject(dc, old);
-                }
-                DeleteObject(bitmap);
-            }
-            DeleteDC(dc);
-            DestroyIcon(icon);
-            ok
-        };
+        let uploaded = mascot::Image::new(sprite).is_some_and(|image| image.upload(self.window));
         if uploaded {
             self.sprite = sprite;
             self.pixel = None;
@@ -527,22 +449,6 @@ fn animation_enabled() -> bool {
     enabled != 0
 }
 
-// Read the largest 32-bit PNG frame embedded in the same ICO as the tray.
-fn icon_frame() -> Option<&'static [u8]> {
-    const BYTES: &[u8] = include_bytes!("../assets/Glide.ico");
-    let count = u16::from_le_bytes(BYTES.get(4..6)?.try_into().ok()?) as usize;
-    let entry = BYTES
-        .get(6..6 + 16 * count)?
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .filter(|row| row[6..8] == [32, 0])
-        .max_by_key(|row| if row[0] == 0 { 256 } else { row[0] as u16 })?;
-    let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
-    let start = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
-    BYTES.get(start..start.checked_add(size)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,8 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn target_sprite_points_inwards_and_uses_glide_artwork() {
-        assert!(icon_frame().unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+    fn target_sprite_points_inwards() {
         for (x, y, expected) in [
             (-50, -50, [1, 2, 3, 4]),
             (-1, -50, [2, 1, 4, 3]),
