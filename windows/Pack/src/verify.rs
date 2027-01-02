@@ -12,6 +12,23 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use zip::ZipArchive;
 
+fn check_worker_version(output: &[u8]) -> Result<()> {
+    let expected = format!("veya-worker {}\n", crate::VEYA_VERSION);
+    if output != expected.as_bytes() {
+        return Err(format!("Expected Veya worker {}", crate::VEYA_VERSION).into());
+    }
+    Ok(())
+}
+
+#[test]
+fn worker_version_must_match_the_release() {
+    let expected = format!("veya-worker {}\n", crate::VEYA_VERSION);
+    check_worker_version(expected.as_bytes()).unwrap();
+    assert!(check_worker_version(b"veya-worker 0.1.0\n").is_err());
+    assert!(check_worker_version(b"").is_err());
+    assert!(check_worker_version(format!("{expected}extra").as_bytes()).is_err());
+}
+
 const REQUIRED: &[&str] = &[
     "Glide.exe",
     "Glide.ico",
@@ -398,6 +415,15 @@ impl Stage {
             }
         }
         self.run("--check-install", 0)?;
+        let worker = Command::new(runtime.join("veya-worker.exe"))
+            .arg("--version")
+            .current_dir(&runtime)
+            .creation_flags(0x0800_0000)
+            .output()?;
+        if !worker.status.success() {
+            return Err("Veya worker version check failed".into());
+        }
+        check_worker_version(&worker.stdout)?;
         if check_model {
             self.run("--check-model", 0)?;
         }

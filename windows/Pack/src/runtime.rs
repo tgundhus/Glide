@@ -352,7 +352,15 @@ fn crate_notices(windows: &Path, veya: &Path, directory: &Path) -> Result<()> {
             .ok_or("Missing package folder")?;
         writeln!(out, "{name} {version} - {license}")?;
         let files = if name == "veya-core" && source.is_empty() && license == "Apache-2.0" {
-            writeln!(out, "https://github.com/tgundhus/Veya/tree/main/veya-rust")?;
+            if version != crate::VEYA_VERSION {
+                return Err(
+                    format!("Expected Veya {}, found {version}", crate::VEYA_VERSION).into(),
+                );
+            }
+            writeln!(
+                out,
+                "https://github.com/tgundhus/Veya/tree/v{version}/veya-rust"
+            )?;
             vec!["../LICENSE"]
         } else if name == "laya-onnx" && license == "Apache-2.0" {
             let rev = laya

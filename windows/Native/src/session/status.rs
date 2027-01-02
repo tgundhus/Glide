@@ -45,8 +45,9 @@ impl Host {
             ""
         };
         Reply::Done(format!(
-            "Glide {}{privacy}\nVeya  ·  {state}\nActions  ·  {actions}  ·  {apps}\nVoice  ·  {speech}\nProvider setting  ·  {provider}",
-            env!("CARGO_PKG_VERSION")
+            "Glide {}{privacy}\nVeya {}  ·  {state}\nActions  ·  {actions}  ·  {apps}\nVoice  ·  {speech}\nProvider setting  ·  {provider}",
+            env!("CARGO_PKG_VERSION"),
+            include_str!("../../../VEYA_VERSION").trim()
         ))
     }
 }

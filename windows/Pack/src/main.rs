@@ -19,6 +19,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const INSTALLER: &str = "Glide-Native-Setup-x64.exe";
 const RELEASE: &str = "Glide-Windows-x64.zip";
+const VEYA_VERSION: &str = include_str!("../../VEYA_VERSION").trim_ascii();
 const HELP: &str = "\
 glide-pack prepare [build options] [--with-installer]
 glide-pack prepare [build options] --signed-helpers DIR --require-signed CERT_SHA256
@@ -101,7 +102,7 @@ impl Options {
             signed_helpers: None,
             publisher: None,
             stage: cache.join(temporary_name()),
-            output: root.join("releases/Glide-rc6"),
+            output: root.join("releases/Glide-rc7"),
             bundle: None,
             archive: None,
             installer: false,
