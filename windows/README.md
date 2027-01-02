@@ -1,8 +1,8 @@
 # Glide for Windows
 
-**0.9.0-rc.7 · Windows 11 x64**
+**0.9.0-rc.8 · Windows 11 x64**
 
-Glide is a Rust desktop companion for English and Norwegian commands. You can open apps, navigate visible controls and prepare drafts locally. Voice models, meeting transcription and an AI provider are optional. Glide includes the [Veya 0.1.0 RC 5 worker](https://github.com/tgundhus/Veya/releases/tag/v0.1.0-rc.5) and execution helper.
+Glide is a Rust desktop companion for English and Norwegian commands. You can open apps, navigate visible controls and prepare drafts locally. Voice models, meeting transcription and an AI provider are optional. Glide includes the [Veya 0.1.0 RC 6 worker](https://github.com/tgundhus/Veya/releases/tag/v0.1.0-rc.6) and execution helper.
 
 Use the Windows ZIP from [GitHub Releases](https://github.com/tgundhus/Glide/releases) for a ready-to-run copy. To compile a source archive, see [Build and verify](#build-and-verify).
 
@@ -162,7 +162,7 @@ To use names, opt in during recording setup and keep the participant indicators 
 
 ## Build and verify
 
-Use Windows x64, stable Rust with the MSVC toolchain and rust-docs, C++ build tools and the Windows SDK resource compiler. The installer’s file hash checks require Inno Setup 6.5 or later. Keep the matching [Veya revision for RC 7](https://github.com/tgundhus/Veya/tree/v0.1.0-rc.5) at `../Laya-Pro` or pass an absolute path with `--veya-root`. Cache the locked Cargo dependencies before building offline. Run these commands from the Glide repository root.
+Use Windows x64, stable Rust with the MSVC toolchain and rust-docs, C++ build tools and the Windows SDK resource compiler. The installer’s file hash checks require Inno Setup 6.5 or later. Keep the matching [Veya revision for RC 8](https://github.com/tgundhus/Veya/tree/v0.1.0-rc.6) at `../Laya-Pro` or pass an absolute path with `--veya-root`. Cache the locked Cargo dependencies before building offline. Run these commands from the Glide repository root.
 
 ### Prepare the native dependency cache
 
@@ -191,7 +191,7 @@ Copy-Item -LiteralPath $vk -Destination $dest -Recurse -ErrorAction Stop
 
 Leave `runtimes\win-x64` intact for CPU fallback. The packager checks both sets of files against the pinned hashes. An incomplete GPU directory fails the build. Omit that directory for CPU-only distribution.
 
-### Package and verify RC 7 for private testing
+### Package and verify RC 8 for private testing
 
 Set `$deps` to the absolute path of the verified native cache. Choose a fresh output directory on a volume supporting hard links. The Rust packager verifies each ZIP before publishing it and its SHA-256 sidecar. The last command repeats verification against a trusted release. Install Veya English locally or set `$env:CLICKY_VEYA_MODEL` to the absolute path of an extracted Veya English model directory before packaging.
 
