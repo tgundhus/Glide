@@ -2,6 +2,7 @@
 //! Worker calls go through channels. No model or desktop operations run in the message pump.
 mod appearance;
 mod draft;
+mod scrollbar;
 mod setup;
 pub(crate) mod shortcut;
 mod tray;
@@ -118,9 +119,11 @@ struct Panel {
     hwnd: HWND,
     edit: HWND,
     result: HWND,
+    scroll: scrollbar::Rail,
     buttons: [HWND; 4],
     tips: Cell<HWND>,
     icon: HICON,
+    mascot: RefCell<Option<crate::pointer::mascot::Image>>,
     dpi: Cell<i32>,
     fonts: Cell<[HFONT; 3]>,
     contrast: Cell<bool>,
@@ -664,6 +667,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return DefWindowProcW(hwnd, msg, wp, lp);
         };
         match msg {
+            WM_COMMAND if wp >> 16 == EN_VSCROLL as usize && lp as HWND == panel.result => {
+                panel.scroll.refresh();
+            }
             WM_COMMAND if wp >> 16 == EN_CHANGE as usize && lp as HWND == panel.edit => {
                 let edited_voice = panel.voice_draft.take().is_some();
                 if matches!(panel.setup_hint.take(), setup::Hint::Visible) || edited_voice {
@@ -854,7 +860,7 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
         let result = child(
             w!("EDIT"),
             w!(""),
-            (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL,
+            (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL | WS_CLIPSIBLINGS,
             91,
         );
         let buttons = [w!("Talk"), w!("Run"), w!("Settings"), w!("Hide")];
@@ -874,9 +880,11 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
             hwnd,
             edit,
             result,
+            scroll: scrollbar::Rail::new(hwnd, instance),
             buttons,
             tips: Cell::new(null_mut()),
             icon: window.icon,
+            mascot: RefCell::default(),
             dpi: Cell::new(GetDpiForWindow(hwnd).max(96) as i32),
             fonts: Cell::new([null_mut(); 3]),
             contrast: Cell::new(false),
@@ -944,6 +952,8 @@ fn window(tx: Sender<Request>, rx: Receiver<Reply>, prefs: Option<Prefs>) -> Res
             draft::check_hidden_voice(&panel);
             #[cfg(test)]
             check_hidden_reviews(&panel);
+            #[cfg(test)]
+            scrollbar::check_hidden(&panel);
             if ok {
                 Ok(())
             } else {
