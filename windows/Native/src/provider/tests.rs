@@ -21,6 +21,61 @@ fn question() -> [Value; 2] {
     ]
 }
 
+#[test]
+#[ignore = "requires a local chat server, GLIDE_TEST_PORT and GLIDE_TEST_MODEL"]
+fn local_answer_latency() {
+    use crate::questions::{History, Route};
+    use std::env;
+
+    let port: u16 = env::var("GLIDE_TEST_PORT").unwrap().parse().unwrap();
+    let profile = json!({
+        "Client": "server",
+        "LocalEndpoint": format!("http://127.0.0.1:{port}/v1/chat/completions"),
+        "LocalModel": env::var("GLIDE_TEST_MODEL").unwrap(),
+    });
+    let target = crate::catalog::Target {
+        window: 1,
+        pid: 42,
+        process: "demo".into(),
+    };
+    let cancel = AtomicBool::new(false);
+    let measure = |question: &str| {
+        let mut history = History::default();
+        let start = Instant::now();
+        let (route, _) = history
+            .scoped_route(question, &target, "local", false, || None)
+            .unwrap();
+        assert_eq!(route, Route::Text, "{question}");
+        let messages = history.messages(question, &target, "local", false, false);
+        let answer = ask(&profile, &messages, &cancel).unwrap();
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("{ms:.2} ms  {question}  {answer:?}");
+        ms
+    };
+    eprintln!("Warmup");
+    measure("What is the capital of France?");
+    measure("Hva er to pluss to?");
+
+    eprintln!("Measured questions");
+    let mut times = [
+        "What is the capital of Finland? Answer with the city only.",
+        "Hva er hovedstaden i Danmark?",
+        "Which keyboard shortcut pastes text in Windows? Answer with the shortcut only.",
+        "Hva er hurtigtasten for fet tekst i den engelske versjonen av Word?",
+        "What is the final price of a $200 desk after a 15% discount?",
+        "Hvor mange minutter er det fra klokka 13.40 til 14.15 samme dag?",
+        "How many bytes are in a kibibyte? Answer with just a number.",
+        "Hvilken planet er nærmest sola?",
+        "Why is a backup on a separate drive useful if my laptop drive breaks? Answer in one sentence.",
+        "Hvorfor er en sikkerhetskopi nyttig ved en diskfeil?",
+        "How do I undo the last edit in a Windows text editor? Give a keyboard shortcut and one menu alternative.",
+        "Hva er hurtigtasten for å finne et ord på en nettside i Windows?",
+    ].map(measure);
+    times.sort_by(f64::total_cmp);
+    let mid = times.len() / 2;
+    eprintln!("Median {:.2} ms", (times[mid - 1] + times[mid]) / 2.0);
+}
+
 fn visual() -> [Value; 2] {
     let mut messages = question();
     messages[1]["content"] = json!([
