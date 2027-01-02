@@ -125,6 +125,31 @@ Both local history options require opt-in and window recognition. **Remember app
 
 Whisper uses saved spellings first. With the matching history options enabled, it can also use up to four recent names from the verified chat workspace and four apps still in the Start menu. Glide checks the active window for each utterance. If it cannot verify a direct chat, it skips contact hints. Website domains, chat messages and meeting names never enter this vocabulary. The vocabulary stays local. Glide verifies the recipient in the app before drafting or sending.
 
+### Compare CPU and CUDA for local answers
+
+If you already have a CUDA build of `llama-server.exe` and a compatible GGUF model, you can compare both modes on your PC. In PowerShell, start the server on an unused loopback port. The example uses llama.cpp b11900 and eight CPU threads.
+
+```powershell
+$model = (Resolve-Path -LiteralPath (Read-Host 'Path to your GGUF model')).Path
+$common = @('--model', $model, '--alias', 'glide-eval', '--offline', '--host', '127.0.0.1', '--port', '8080',
+    '--no-webui', '--no-slots', '--no-cache-prompt', '--cache-ram', '0', '--no-cache-idle-slots',
+    '--cors-origins', 'localhost', '--no-cors-credentials', '--verbosity', '4', '--parallel', '1', '--ctx-size', '4096',
+    '--threads', '8', '--threads-batch', '8', '--temp', '0', '--seed', '42', '--n-predict', '256')
+llama-server.exe @common --device none -ngl 0 --no-op-offload --no-kv-offload
+```
+
+Once the model loads, run this optional test from the Glide repository root in a second PowerShell window. It sends only fixed English and Norwegian text to the local server. It uses no saved profile, chat history or screenshots.
+
+```powershell
+$env:GLIDE_TEST_PORT = '8080'
+$env:GLIDE_TEST_MODEL = 'glide-eval'
+cargo test --offline --locked --release --manifest-path windows/Native/Cargo.toml provider::tests::local_answer_latency -- --ignored --exact --nocapture
+```
+
+Stop the server with **Ctrl+C**. In the same server window, run `llama-server.exe @common --device CUDA0 -ngl 999`. Check the server log for the number of layers on the GPU and repeat the test. After two warmups it reports median time from routing through the complete validated answer. Compare the 12 answers for correctness and length as well as elapsed time.
+
+To use the running server in Glide, choose **Provider → Local server**, enter `http://127.0.0.1:8080/v1/chat/completions` and set the model ID to `glide-eval`. Veya’s local command decisions run separately.
+
 ## Meeting Assistant
 
 Get the participants’ consent. Bring a single supported desktop call into view with its controls visible, say **Record my meeting** and check the detected app. Glide captures audio from the selected call process and the microphone separately. Use the recording indicator or say **Stop recording** to finish. You can name the app, as in “Stop recording Teams” or “Stopp Teams-opptaket”. If you name another app, Glide warns that the recording is still running.

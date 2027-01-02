@@ -107,7 +107,7 @@ Windows source paths below are relative to `windows/` except for the Worker.
 | `Native/src/meeting/{request,tracks}.rs` | ~350, ~460 | Local meeting commands and recovery of the microphone and call WAV files after interrupted writes |
 | `Native/src/chat.rs`, `chat/response.rs`, `questions.rs` | ~610, ~45, ~1,360 | Question routing, shared reply validation, foreground checks and scoped in-memory history |
 | `Native/src/client.rs`, `client/{models,process,trust,wire}.rs` | ~600, ~430, ~480, ~400, ~750 | Verified CLI providers, model selection, attachments and transport |
-| `Native/src/provider.rs`, `provider/{wire,winhttp,tests}.rs` | ~220, ~320, ~320, ~620 | Loopback and gateway questions, streamed responses and fixtures |
+| `Native/src/provider.rs`, `provider/{wire,winhttp,tests}.rs` | ~220, ~320, ~320, ~680 | Loopback and gateway questions, streamed responses and fixtures |
 | `Native/src/visual.rs`, `visual/{identity,frame}.rs` | ~280, ~310, ~280 | Window identity, single-window capture and JPEG encoding |
 | `Native/src/reply.rs`, `synth.rs`, `synth/{voices,phonemes,model}.rs` | ~1,220, ~150, ~260, ~220, ~280 | Speech playback, isolated Piper worker, verified packs and ONNX inference |
 | `Executor/src/main.rs`, `protocol.rs`, `input.rs` | ~210, ~680, ~370 | Bounded transport, approved actions and verified input |
