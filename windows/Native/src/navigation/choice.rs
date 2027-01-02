@@ -361,6 +361,22 @@ fn local_with(
     {
         return None;
     }
+    // A missing, failed or abstaining worker allows only this narrow review.
+    // Never infer a press, selection or translation.
+    let node = &list[0].1;
+    let fallback = first == Priority::Literal
+        && matches!(goal.effect, Some(Effect::Expand | Effect::Focus))
+        && Some(node.effect) == goal.effect
+        && {
+            let visible = terms(goal, &node.label);
+            let wanted = terms(goal, &goal.subject);
+            visible.len() == wanted.len() + 1
+                && (visible.starts_with(&wanted) || visible.ends_with(&wanted))
+        };
+    // With one option, selection and abstention propose the same review.
+    if list.len() == 1 && fallback {
+        return (!stop.load(Ordering::Acquire)).then(|| node.clone());
+    }
     let options = list
         .iter()
         .enumerate()
@@ -376,22 +392,7 @@ fn local_with(
         return None;
     }
     let Some(winner) = winner else {
-        // A missing, failed or abstaining worker allows the same narrow
-        // review proposal. Never infer a press, selection or translation.
-        let node = &list[0].1;
-        if first == Priority::Literal
-            && matches!(goal.effect, Some(Effect::Expand | Effect::Focus))
-            && node.effect == goal.effect?
-        {
-            let visible = terms(goal, &node.label);
-            let wanted = terms(goal, &goal.subject);
-            if visible.len() == wanted.len() + 1
-                && (visible.starts_with(&wanted) || visible.ends_with(&wanted))
-            {
-                return Some(node.clone());
-            }
-        }
-        return None;
+        return fallback.then(|| node.clone());
     };
     let index = options.iter().position(|(id, _)| *id == winner)?;
     let (priority, node) = &list[index];
@@ -550,6 +551,29 @@ mod tests {
                 .is_none()
             );
             assert!(local_with(&goal, &nodes, &used, &stop, |_| panic!("cancelled")).is_none());
+        }
+    }
+
+    #[test]
+    fn only_literal_review_does_not_start_a_model() {
+        let used = HashSet::new();
+        let stop = AtomicBool::new(false);
+        for (effect, subject, label) in [
+            (Effect::Focus, "Search", "Search products"),
+            (Effect::Focus, "Søk", "Søk produkter"),
+            (Effect::Expand, "Details", "More details"),
+        ] {
+            let goal = Goal {
+                text: format!("{} {subject}", effect.name()),
+                subject: subject.into(),
+                effect: Some(effect),
+            };
+            let nodes = [control(label, effect), control("Address", effect)];
+            assert!(exact(&goal, &nodes).unwrap().is_none());
+            assert_eq!(
+                local(&goal, &nodes, &used, || panic!("one review"), None, &stop),
+                Some(nodes[0].clone())
+            );
         }
     }
 
@@ -1040,7 +1064,7 @@ mod tests {
                 "Search",
                 Effect::Focus,
                 "field",
-                ["Search products", "Address"],
+                ["Search products", "Advanced"],
             ),
         ] {
             let goal = Goal {
