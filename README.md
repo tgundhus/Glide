@@ -18,7 +18,7 @@ That’s the standard I’m building toward. The everyday commands run on your P
 
 ## Try it
 
-**Windows 11 x64 · RC 6.** Look for `Glide-Windows-x64.zip` and its SHA-256 checksum in [GitHub Releases](https://github.com/tgundhus/Glide/releases). The Windows ZIP includes the portable app, installer and both Veya language packs. GitHub’s automatic source archives require a [separate build](windows/README.md#build-and-verify).
+**Windows 11 x64 · RC 7.** Look for `Glide-Windows-x64.zip` and its SHA-256 checksum in [GitHub Releases](https://github.com/tgundhus/Glide/releases). The Windows ZIP includes the portable app, installer, [Veya 0.1.0 RC 5](https://github.com/tgundhus/Veya/releases/tag/v0.1.0-rc.5) and both Veya language packs. GitHub’s automatic source archives require a [separate build](windows/README.md#build-and-verify).
 
 Start with the [download and signature checks](windows/README.md#first-run).
 

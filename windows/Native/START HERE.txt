@@ -1,5 +1,5 @@
-Glide for Windows    0.9.0 RC 6
-Windows 11 x64   |   Portable Rust edition
+Glide for Windows    0.9.0 RC 7
+Windows 11 x64   |   Portable Rust edition   |   Veya 0.1.0-rc.5
 
 First launch
 

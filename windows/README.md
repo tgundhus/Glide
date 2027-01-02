@@ -1,8 +1,8 @@
 # Glide for Windows
 
-**0.9.0-rc.6 · Windows 11 x64**
+**0.9.0-rc.7 · Windows 11 x64**
 
-Glide is a Rust desktop companion for English and Norwegian commands. You can open apps, navigate visible controls and prepare drafts locally. Voice models, meeting transcription and an AI provider are optional. The app, Veya worker and execution helper ship together.
+Glide is a Rust desktop companion for English and Norwegian commands. You can open apps, navigate visible controls and prepare drafts locally. Voice models, meeting transcription and an AI provider are optional. Glide includes the [Veya 0.1.0 RC 5 worker](https://github.com/tgundhus/Veya/releases/tag/v0.1.0-rc.5) and execution helper.
 
 Use the Windows ZIP from [GitHub Releases](https://github.com/tgundhus/Glide/releases) for a ready-to-run copy. To compile a source archive, see [Build and verify](#build-and-verify).
 
@@ -40,7 +40,7 @@ Type **Set up Glide** or **Sett opp Glide** in the bar, or choose **Settings →
 
 | Pack | What to choose |
 |---|---|
-| Veya English or Veya multilingual | Installs from the supplied archive. The bilingual release carries both. Choose **Veya multilingual** for Norwegian. This also installs or verifies the required English model. Glide supplies the possible choices to Veya and verifies the selected target locally. |
+| Veya English or Veya multilingual | Installs verified model weights from the supplied archives. The worker updates with Glide. Type **Glide status** to check the bundled version. Choose **Veya multilingual** for Norwegian. This also installs or verifies the required English model. Glide supplies the possible choices to Veya and verifies the selected target locally. |
 | Whisper Large v3 Turbo or Whisper Small | Under **Voice**, choose **Automatic**, **English** or **Norwegian**. Pick a fixed language if short commands are being misidentified. Both require a CPU with AVX2, FMA and F16C. |
 | Vosk English | A smaller option for short English commands. |
 | Reply voices | Enable **Read answers aloud** to hear local English and Norwegian replies to voice questions. |
@@ -137,7 +137,7 @@ To use names, opt in during recording setup and keep the participant indicators 
 
 ## Build and verify
 
-Use Windows x64, stable Rust with the MSVC toolchain and rust-docs, C++ build tools and the Windows SDK resource compiler. The installer’s file hash checks require Inno Setup 6.5 or later. Keep the matching [Veya revision for RC 6](https://github.com/tgundhus/Veya/tree/38b9c38706aa0a1fdf5dc48e99c331fa5ecc1796) at `../Laya-Pro` or pass an absolute path with `--veya-root`. Cache the locked Cargo dependencies before building offline. Run these commands from the Glide repository root.
+Use Windows x64, stable Rust with the MSVC toolchain and rust-docs, C++ build tools and the Windows SDK resource compiler. The installer’s file hash checks require Inno Setup 6.5 or later. Keep the matching [Veya revision for RC 7](https://github.com/tgundhus/Veya/tree/v0.1.0-rc.5) at `../Laya-Pro` or pass an absolute path with `--veya-root`. Cache the locked Cargo dependencies before building offline. Run these commands from the Glide repository root.
 
 ### Prepare the native dependency cache
 
@@ -166,12 +166,12 @@ Copy-Item -LiteralPath $vk -Destination $dest -Recurse -ErrorAction Stop
 
 Leave `runtimes\win-x64` intact for CPU fallback. The packager checks both sets of files against the pinned hashes. An incomplete GPU directory fails the build. Omit that directory for CPU-only distribution.
 
-### Package and verify RC 6 for private testing
+### Package and verify RC 7 for private testing
 
 Set `$deps` to the absolute path of the verified native cache. Choose a fresh output directory on a volume supporting hard links. The Rust packager verifies each ZIP before publishing it and its SHA-256 sidecar. The last command repeats verification against a trusted release. Install Veya English locally or set `$env:CLICKY_VEYA_MODEL` to the absolute path of an extracted Veya English model directory before packaging.
 
 ```powershell
-$release = Join-Path $PWD 'releases\Glide-rc6'
+$release = Join-Path $PWD 'releases\Glide-rc7'
 $archive = Join-Path $release 'Glide-Windows-x64.zip'
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- release --models Bilingual --with-installer --deps $deps --output $release
 cargo run --offline --locked --release --manifest-path windows/Pack/Cargo.toml -- verify --archive $archive --with-installer --check-model
@@ -184,6 +184,20 @@ Use `prepare` in place of `release` and omit `--output` for a local staging buil
 The executable’s `--check-install` mode checks hidden Windows controls, helper identity and a local mail/calendar plan. `--check-model` adds English inference. `--check-bilingual` requires both models and also checks a Norwegian decision. With Glide closed, `Glide.exe --install-veya-bilingual` installs missing local packs from `runtime/` and runs both checks. It never downloads or replaces a damaged model. Exit code 3 means Glide was open. Use **Repair** in Downloads to replace damaged files. These checks do not establish speech accuracy, message delivery or meeting attribution. See the [release review](GLIDE-REVIEW.md) for live acceptance criteria and [product direction](PRODUCT.md) for interaction requirements.
 
 ### Sign a distribution build
+
+Before signing, compare [the bundled worker version](VEYA_VERSION) with the
+most recently published Veya release, including release candidates. Run this
+check from the repository root with GitHub CLI. If the versions differ, update
+the Veya checkout, version pin and guide together and retest both languages.
+Glide checks the source version at build time and the worker's actual version
+in the finished archive. Installed copies keep their signed worker until the
+next Glide upgrade.
+
+```powershell
+$published = gh release list --repo tgundhus/Veya --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName'
+$expected = 'v' + (Get-Content -LiteralPath windows/VEYA_VERSION -Raw).Trim()
+if ($LASTEXITCODE -ne 0 -or $published -cne $expected) { throw "Check Veya release $expected" }
+```
 
 Public Windows builds use [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/how-to-signing-integrations) with a public-trust certificate profile. Use the x64 Windows SDK SignTool and Microsoft's matching x64 signing client. Set `$signTool`, `$dlib` and `$metadata` to absolute paths for SignTool, `Azure.CodeSigning.Dlib.dll` and the service metadata JSON. Keep account configuration outside version control. Sign in with the approved Azure identity. Use PowerShell 7.3 or newer and stop on any error.
 
@@ -207,7 +221,7 @@ $first = Join-Path $PWD '.tmp/glide-sign/first'
 $second = Join-Path $PWD '.tmp/glide-sign/second'
 $bundle = Join-Path $second 'Glide'
 $runtime = Join-Path $first 'Glide/runtime'
-$release = Join-Path $PWD 'releases/Glide-signed-rc6'
+$release = Join-Path $PWD 'releases/Glide-signed-rc7'
 & $pack prepare --stage $first --deps $deps --models Bilingual
 ```
 

@@ -48,6 +48,7 @@ pub(super) fn check_version() -> Result<[u16; 4]> {
             .lines()
             .any(|line| line.trim() == format!("VALUE \"FileVersion\", \"{numeric}\""))
         || !numeric.starts_with(&format!("{}.", version.split('-').next().unwrap()))
+        || !guide.contains(&format!("Veya {}", crate::VEYA_VERSION))
         || !guide
             .lines()
             .next()
